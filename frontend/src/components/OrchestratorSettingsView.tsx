@@ -145,6 +145,10 @@ export function OrchestratorSettingsView({
                       <span className={p.authenticated ? "text-tide-ready" : "text-tide-amber"}>
                         {p.status === "cooldown"
                           ? "Em cooldown (5h)"
+                          : p.usage?.quota?.primary_percent_remaining != null
+                          ? `${Math.round(p.usage.quota.primary_percent_remaining)}% livre${
+                              p.usage.quota.stale ? " (cache)" : ""
+                            }`
                           : p.authenticated
                           ? "OAuth conectado"
                           : "Aguardando login"}
@@ -154,6 +158,25 @@ export function OrchestratorSettingsView({
                         {ecoActive}/5
                       </span>
                     </div>
+                    {p.usage?.quota?.primary_percent_remaining != null && (
+                      <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-abyss">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            p.usage.quota.primary_percent_remaining <= 15
+                              ? "bg-rose-500"
+                              : p.usage.quota.primary_percent_remaining <= 35
+                              ? "bg-tide-amber"
+                              : "bg-tide-ready"
+                          }`}
+                          style={{
+                            width: `${Math.max(
+                              2,
+                              Math.min(100, Math.round(p.usage.quota.primary_percent_remaining))
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    )}
                   </motion.div>
                 </Reorder.Item>
               );

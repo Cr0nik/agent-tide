@@ -19,6 +19,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Settings,
   SlidersHorizontal,
   Trash2,
@@ -57,13 +58,35 @@ interface SidebarProps {
   onAddProject: (path: string, name?: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onInspectSubscription: (providerId: string) => void;
+  onRefreshUsage: (provider?: string) => Promise<void>;
 }
 
 function formatShortCountdown(seconds: number): string {
   if (seconds <= 0) return "";
-  const h = Math.floor(seconds / 3600);
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
   const m = Math.floor((seconds % 3600) / 60);
-  return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m`;
+  return "<1m";
+}
+
+function formatResetEta(iso?: string | null): string {
+  if (!iso) return "";
+  const ms = new Date(iso).getTime() - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return formatShortCountdown(Math.floor(ms / 1000));
+}
+
+function quotaToneClass(remainingPct: number): { text: string; bar: string } {
+  if (remainingPct <= 15) {
+    return { text: "text-rose-400", bar: "bg-rose-500" };
+  }
+  if (remainingPct <= 35) {
+    return { text: "text-tide-amber", bar: "bg-tide-amber" };
+  }
+  return { text: "text-tide-ready", bar: "bg-tide-ready" };
 }
 
 function formatCompactTokens(n: number): string {
@@ -108,10 +131,12 @@ export function Sidebar({
   onAddProject,
   onDeleteProject,
   onInspectSubscription,
+  onRefreshUsage,
 }: SidebarProps) {
   const [filterProjectPath, setFilterProjectPath] = useState<string | null>(null);
   const [customPath, setCustomPath] = useState("");
   const [tick, setTick] = useState(0);
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
 
   // Conversation management: inline rename, portal context menu, drag-and-drop reorder
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
@@ -701,7 +726,28 @@ export function Sidebar({
               <Activity className="h-3 w-3 text-tide-light" />
               Uso das Assinaturas
             </span>
-            <span className="text-[10px] text-slate-500">janela 5h</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[10px] text-slate-500">
+                {providers.some((p) => p.usage?.official_quota_verified) ? "real" : "5h / 7d"}
+              </span>
+              <button
+                type="button"
+                disabled={refreshingUsage}
+                onClick={async () => {
+                  setRefreshingUsage(true);
+                  try {
+                    await onRefreshUsage();
+                  } finally {
+                    setRefreshingUsage(false);
+                  }
+                }}
+                className="rounded-md p-0.5 text-slate-500 hover:bg-elevated hover:text-tide-light transition-colors disabled:opacity-50"
+                title="Atualizar cota real das 3 assinaturas"
+                aria-label="Atualizar cota real das assinaturas"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshingUsage ? "animate-spin" : ""}`} />
+              </button>
+            </div>
           </div>
 
           <div className="space-y-1.5">
@@ -713,9 +759,32 @@ export function Sidebar({
               const isCooldown = p.status === "cooldown" && liveSec > 0;
               const isReady = p.status === "ready" || p.status === "active";
 
+              const quota = p.usage?.quota;
+              const hasRealQuota =
+                quota != null &&
+                quota.primary_percent_remaining != null &&
+                quota.windows.length > 0;
+              const remPct = hasRealQuota ? quota.primary_percent_remaining! : null;
+              const primaryWins = (quota?.windows ?? []).filter(
+                (w) => w.group === "primary" || w.kind === "session" || w.kind === "weekly"
+              );
+              const win5h = primaryWins.find((w) => w.kind === "session" && w.group !== "secondary");
+              const win7d = primaryWins.find((w) => w.kind === "weekly" && w.group !== "secondary");
+              const limitingWin = quota?.windows.find(
+                (w) => w.id === quota.primary_limiting_window_id
+              );
+              const paceMarkerPct =
+                limitingWin?.pace?.status !== "unknown"
+                  ? limitingWin?.pace?.time_remaining_percent
+                  : undefined;
+              const resetEta = formatResetEta(quota?.primary_resets_at);
+              const tone = remPct != null ? quotaToneClass(remPct) : null;
+
               const fillPct = isCooldown
                 ? Math.max(8, Math.round((liveSec / (5 * 3600)) * 100))
-                : Math.min(100, calls5h > 0 ? Math.max(12, calls5h * 6) : 0);
+                : remPct != null
+                ? Math.max(2, Math.min(100, Math.round(remPct)))
+                : 0;
 
               return (
                 <button
@@ -725,28 +794,41 @@ export function Sidebar({
                   className="group w-full rounded-xl border border-tide-light/10 bg-surface/80 px-2.5 py-2 text-left hover:border-tide-light/25 hover:bg-elevated/80 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-slate-200 min-w-0">
                       <span
-                        className={`h-2 w-2 rounded-full ${
-                          isReady
-                            ? "bg-tide-ready shadow-[0_0_6px_rgba(94,234,212,0.5)]"
-                            : isCooldown
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          isCooldown
                             ? "bg-tide-cooldown"
+                            : remPct != null && remPct <= 0
+                            ? "bg-rose-500"
+                            : isReady || quota?.status === "fresh"
+                            ? "bg-tide-ready shadow-[0_0_6px_rgba(94,234,212,0.5)]"
                             : "bg-tide-amber"
                         }`}
                       />
-                      {p.display_name}
+                      <span className="truncate">{p.display_name}</span>
+                      {quota?.stale && (
+                        <span className="rounded bg-slate-800 px-1 py-px text-[9px] font-mono text-slate-400">
+                          cache
+                        </span>
+                      )}
                     </span>
 
                     {isCooldown ? (
-                      <span className="inline-flex items-center gap-1 font-mono text-[10px] text-tide-amber">
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px] text-tide-amber shrink-0">
                         <Clock className="h-2.5 w-2.5" />
                         {formatShortCountdown(liveSec)}
                       </span>
-                    ) : !p.authenticated ? (
-                      <span className="text-[10px] text-tide-amber">Fazer login</span>
+                    ) : remPct != null && tone ? (
+                      <span className={`font-mono text-[10px] font-semibold shrink-0 ${tone.text}`}>
+                        {Math.round(remPct)}% livre
+                      </span>
+                    ) : quota?.auth_status === "expired_refreshable" ? (
+                      <span className="text-[10px] text-tide-amber shrink-0">Renovar OAuth</span>
+                    ) : !p.authenticated || quota?.status === "auth_required" ? (
+                      <span className="text-[10px] text-tide-amber shrink-0">Fazer login</span>
                     ) : (
-                      <span className="font-mono text-[10px] text-slate-400">
+                      <span className="font-mono text-[10px] text-slate-400 shrink-0">
                         {calls5h} {calls5h === 1 ? "uso" : "usos"}
                         {tokens5h > 0 ? ` · ${formatCompactTokens(tokens5h)}` : ""}
                         {calls5h === 0 && sim5h > 0 ? ` (${sim5h} sim)` : ""}
@@ -754,18 +836,40 @@ export function Sidebar({
                     )}
                   </div>
 
-                  <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-abyss">
+                  <div className="relative mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-abyss">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
                         isCooldown
                           ? "bg-tide-amber/80"
+                          : tone
+                          ? tone.bar
                           : isReady
-                          ? "bg-tide-action"
-                          : "bg-slate-700"
+                          ? "bg-slate-600"
+                          : "bg-slate-800"
                       }`}
                       style={{ width: `${fillPct}%` }}
                     />
+                    {paceMarkerPct != null && paceMarkerPct > 0 && paceMarkerPct < 100 && !isCooldown && (
+                      <div
+                        className="absolute top-0 bottom-0 w-[1.5px] bg-white/75"
+                        style={{ left: `${Math.min(99, Math.max(1, paceMarkerPct))}%` }}
+                        title={`Tempo restante do ciclo: ${Math.round(paceMarkerPct)}%`}
+                      />
+                    )}
                   </div>
+
+                  {hasRealQuota && (
+                    <div className="mt-1 flex items-center justify-between gap-1 font-mono text-[9.5px] text-slate-400">
+                      <span className="truncate">
+                        {win5h?.percent_remaining != null && `5h ${Math.round(win5h.percent_remaining)}%`}
+                        {win5h?.percent_remaining != null && win7d?.percent_remaining != null && " · "}
+                        {win7d?.percent_remaining != null && `7d ${Math.round(win7d.percent_remaining)}%`}
+                      </span>
+                      {resetEta && (
+                        <span className="shrink-0 text-slate-500">↻ {resetEta}</span>
+                      )}
+                    </div>
+                  )}
                 </button>
               );
             })}

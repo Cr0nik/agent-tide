@@ -30,6 +30,10 @@ def get_db_path() -> Path:
     return get_data_dir() / "agent_tide.db"
 
 
+def get_quota_cache_path() -> Path:
+    return get_data_dir() / "quota_cache.json"
+
+
 def get_config_dir() -> Path:
     return get_repo_root() / "config"
 

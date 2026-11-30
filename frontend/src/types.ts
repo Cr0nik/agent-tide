@@ -30,6 +30,111 @@ export interface ProfileSpec {
   escalation: { model: string; effort: string };
 }
 
+export type QuotaStatus =
+  | "fresh"
+  | "stale"
+  | "unavailable"
+  | "auth_required"
+  | "rate_limited"
+  | "error";
+
+export type QuotaAuthStatus = "usable" | "expired_refreshable" | "unusable";
+
+export interface QuotaPace {
+  status: "ahead" | "on_pace" | "behind" | "unknown";
+  reason?: string;
+  time_remaining_percent?: number;
+  elapsed_percent?: number;
+  reserve_percent_points?: number;
+  burn_multiple?: number;
+  projected_exhausted_at?: string;
+  projection_confidence?: "early" | "established";
+  cycle_basis?: "starts_at_resets_at" | "window_seconds";
+  cycle_seconds?: number;
+}
+
+export interface QuotaWindow {
+  id: string;
+  label: string;
+  group?: "primary" | "secondary" | "model" | "credits";
+  kind: "session" | "weekly" | "monthly" | "model" | "credits" | "unknown";
+  percent_used?: number;
+  percent_remaining?: number;
+  resets_at?: string | null;
+  reset_text?: string | null;
+  window_seconds?: number;
+  spent_usd?: number | null;
+  limit_usd?: number | null;
+  used_credits?: number;
+  limit_credits?: number;
+  remaining_credits?: number;
+  credit_unit?: string;
+  pace?: QuotaPace;
+}
+
+export interface EffectiveRunway {
+  status: "exhausted_now" | "projected_exhaustion" | "through_reset" | "unknown";
+  usable_runway_seconds?: number;
+  projected_exhausted_at?: string;
+  limiting_window_id?: string;
+  projection_confidence?: "early" | "established";
+  unmeasurable_window_ids?: string[];
+}
+
+export interface EffectivePaceSummary {
+  status: "ahead" | "on_pace" | "behind" | "mixed" | "unknown";
+  ahead_window_ids?: string[];
+  behind_window_ids?: string[];
+  on_pace_window_ids?: string[];
+  unknown_window_ids?: string[];
+  worst_reserve_percent_points?: number;
+  worst_reserve_window_id?: string;
+}
+
+export interface BoundConflict {
+  exhausted_window_ids: string[];
+  live_window_ids: string[];
+}
+
+export interface EffectiveAvailability {
+  scope: string;
+  status: "known" | "unknown";
+  effective_percent_remaining?: number;
+  bounded_by: string[];
+  limiting_window_ids?: string[];
+  bound_conflict?: BoundConflict;
+  pace?: EffectivePaceSummary;
+  runway?: EffectiveRunway;
+}
+
+export interface ProviderQuotaSnapshot {
+  provider: string;
+  status: QuotaStatus;
+  stale: boolean;
+  source: string;
+  auth_status?: QuotaAuthStatus | null;
+  plan?: string | null;
+  refreshed_at?: string | null;
+  error?: string | null;
+  retry_after?: string | null;
+  remedy_command?: string | null;
+  reused?: boolean;
+  primary_percent_remaining?: number | null;
+  primary_percent_used?: number | null;
+  primary_limiting_window_id?: string | null;
+  primary_resets_at?: string | null;
+  primary_runway?: EffectiveRunway | null;
+  primary_pace?: EffectivePaceSummary | null;
+  windows: QuotaWindow[];
+  effective_availability?: EffectiveAvailability[];
+  credits?: {
+    remaining?: number | null;
+    unlimited?: boolean | null;
+    unit?: string;
+  } | null;
+  sources_tried?: string[];
+}
+
 export interface ProviderUsage {
   window_5h_calls: number;
   window_5h_tokens: number;
@@ -41,6 +146,7 @@ export interface ProviderUsage {
   last_model: string;
   last_used_at: string | null;
   official_quota_verified: boolean;
+  quota?: ProviderQuotaSnapshot;
 }
 
 export interface OrchestratorSettings {

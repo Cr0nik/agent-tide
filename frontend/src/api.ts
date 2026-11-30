@@ -42,6 +42,14 @@ export const api = {
       `/providers?refresh=${refresh ? "true" : "false"}`
     ),
 
+  refreshUsage: (provider?: string) =>
+    req<{ order: string[]; providers: ProviderInfo[] }>(
+      provider
+        ? `/usage/refresh?provider=${encodeURIComponent(provider)}`
+        : "/usage/refresh",
+      { method: "POST" }
+    ),
+
   setProviderOrder: (order: string[]) =>
     req<{ order: string[]; providers: ProviderInfo[] }>("/providers/order", {
       method: "PUT",

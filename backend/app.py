@@ -112,10 +112,14 @@ def create_app(
 
     # ---- Providers ----
     @app.get("/api/providers")
-    def get_providers(refresh: bool = False) -> dict[str, Any]:
+    def get_providers(refresh: bool = False, refresh_quota: bool | None = None) -> dict[str, Any]:
         return {
             "order": orch.get_provider_order(),
-            "providers": orch.list_providers_status(refresh=refresh),
+            "providers": orch.list_providers_status(
+                refresh=refresh,
+                include_quota=True,
+                refresh_quota=refresh_quota,
+            ),
         }
 
     @app.put("/api/providers/order")
@@ -156,8 +160,12 @@ def create_app(
         )
 
     @app.get("/api/usage/summary")
-    def get_usage_summary() -> dict[str, Any]:
-        providers = orch.list_providers_status(refresh=False)
+    def get_usage_summary(refresh: bool = False) -> dict[str, Any]:
+        providers = orch.list_providers_status(
+            refresh=False,
+            include_quota=True,
+            refresh_quota=refresh,
+        )
         return {
             "providers": [
                 {
@@ -171,6 +179,16 @@ def create_app(
                 }
                 for p in providers
             ]
+        }
+
+    @app.post("/api/usage/refresh")
+    def post_refresh_usage(provider: str | None = None) -> dict[str, Any]:
+        if provider and provider not in orch.adapters:
+            raise HTTPException(status_code=404, detail=f"Provedor '{provider}' desconhecido.")
+        providers = orch.refresh_quotas(provider=provider)
+        return {
+            "order": orch.get_provider_order(),
+            "providers": providers,
         }
 
     # ---- Orchestrated Runs ----

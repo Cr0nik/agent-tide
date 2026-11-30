@@ -21,6 +21,7 @@ from backend.orchestrator.cooldown import CooldownManager
 from backend.orchestrator.critique_gate import CritiqueGateResult, validate_and_parse_plan
 from backend.orchestrator.git_guard import GitGuard
 from backend.orchestrator.models import load_providers_config
+from backend.orchestrator.quota_service import QuotaService
 from backend.paths import get_data_dir, get_master_rules_path, get_user_home
 from backend.scripts.register_stack import register_all_stacks
 from backend.scripts.sync_rules import sync_all_rules
@@ -66,6 +67,7 @@ class OrchestratorEngine:
         home_dir: Path | None = None,
         providers_config: dict[str, Any] | None = None,
         mock_adapter: MockCLIAdapter | None = None,
+        quota_service: QuotaService | None = None,
         dry_run_step_delay_s: float = 0.0,
     ) -> None:
         self.store = store or StateStore()
@@ -79,6 +81,10 @@ class OrchestratorEngine:
         self.bus = EventBus()
         self.mock_adapter = mock_adapter or MockCLIAdapter()
         self.dry_run_step_delay_s = dry_run_step_delay_s
+        self.quota = quota_service or QuotaService(
+            home_dir=self.home_dir,
+            cache_path=self.store.db_path.parent / "quota_cache.json",
+        )
 
         pconfigs = self.config.get("providers") or {}
         self.adapters: dict[str, BaseCLIAdapter] = {
@@ -150,7 +156,13 @@ class OrchestratorEngine:
         self._emit("settings.updated", payload=save_payload)
         return self.get_orchestrator_settings()
 
-    def list_providers_status(self, *, refresh: bool = False) -> list[dict[str, Any]]:
+    def list_providers_status(
+        self,
+        *,
+        refresh: bool = False,
+        include_quota: bool = True,
+        refresh_quota: bool | None = None,
+    ) -> list[dict[str, Any]]:
         order = self.get_provider_order()
         runs = self.store.list_runs(limit=5)
         active_providers = {
@@ -159,6 +171,11 @@ class OrchestratorEngine:
             if r["status"] in {"planning", "critique_gate", "cross_review", "executing", "failover"}
             and r.get("active_provider")
         }
+
+        quotas: dict[str, dict[str, Any]] = {}
+        if include_quota:
+            force_q = refresh if refresh_quota is None else refresh_quota
+            quotas = self.quota.get_all_quotas(order, force_refresh=force_q)
 
         items: list[dict[str, Any]] = []
         for pname in order:
@@ -188,9 +205,22 @@ class OrchestratorEngine:
             pf["cooldown_until"] = cd["cooldown_until"]
             pf["remaining_seconds"] = cd["remaining_seconds"]
             pf["cooldown_reason"] = cd["reason"]
-            pf["usage"] = self.store.get_usage_summary(pname)
+            usage = self.store.get_usage_summary(pname)
+            if include_quota and pname in quotas:
+                qsnap = quotas[pname]
+                usage["quota"] = qsnap
+                usage["official_quota_verified"] = bool(
+                    qsnap.get("status") == "fresh" and qsnap.get("windows")
+                )
+            pf["usage"] = usage
             items.append(pf)
         return items
+
+    def refresh_quotas(self, provider: str | None = None) -> list[dict[str, Any]]:
+        if provider:
+            self.quota.get_quota(provider, force_refresh=True)
+            return self.list_providers_status(refresh=False, include_quota=True, refresh_quota=False)
+        return self.list_providers_status(refresh=False, include_quota=True, refresh_quota=True)
 
     def revalidate_and_propagate(
         self,
@@ -268,7 +298,7 @@ class OrchestratorEngine:
                 return p
             return None
 
-        statuses = {p["provider"]: p for p in self.list_providers_status(refresh=False)}
+        statuses = {p["provider"]: p for p in self.list_providers_status(refresh=False, include_quota=False)}
         for p in order:
             if p in excluded:
                 continue
@@ -426,6 +456,8 @@ class OrchestratorEngine:
                 total_tokens=res.usage.get("total_tokens", 0),
                 dry_run=dry_run,
             )
+            if not dry_run:
+                self.quota.invalidate(planner)
 
             # Deterministic Critique Gate
             self.store.update_run(run_id, status="critique_gate")
@@ -907,6 +939,8 @@ class OrchestratorEngine:
                 total_tokens=res.usage.get("total_tokens", 0),
                 dry_run=dry_run,
             )
+            if not dry_run:
+                self.quota.invalidate(active)
             for dec in res.decisions:
                 self.handoff.log_decision(run_id, active, dec["topic"], dec["rationale"])
 
@@ -950,6 +984,6 @@ class OrchestratorEngine:
             return False
         if dry_run:
             return True
-        statuses = {p["provider"]: p for p in self.list_providers_status(refresh=False)}
+        statuses = {p["provider"]: p for p in self.list_providers_status(refresh=False, include_quota=False)}
         info = statuses.get(provider)
         return bool(info and info["status"] in {"ready", "active"})

@@ -133,6 +133,15 @@ export default function App() {
     }
   }, []);
 
+  const handleRefreshUsage = useCallback(async (provider?: string) => {
+    try {
+      const prov = await api.refreshUsage(provider);
+      setProviders(prov.providers);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadInitial = useCallback(async () => {
     try {
       const [health, prov, orchCfg, userCfg, chatsRes, projRes] = await Promise.all([
@@ -180,6 +189,16 @@ export default function App() {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  // Keep real subscription quotas gently fresh while the tab is visible
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshProviders();
+      }
+    }, 90_000);
+    return () => window.clearInterval(id);
+  }, [refreshProviders]);
 
   useEffect(() => {
     if (activeChat?.thread.project_dir) {
@@ -615,6 +634,7 @@ export default function App() {
         onAddProject={handleAddProject}
         onDeleteProject={handleDeleteProject}
         onInspectSubscription={setInspectedProviderId}
+        onRefreshUsage={handleRefreshUsage}
       />
 
       <div className="relative z-10 flex flex-1 flex-col overflow-hidden">
@@ -695,6 +715,7 @@ export default function App() {
         activeMode={settings.mode}
         onClose={() => setInspectedProviderId(null)}
         onRevalidate={handleRevalidate}
+        onRefreshUsage={handleRefreshUsage}
         onUnlock={handleUnlock}
       />
     </div>

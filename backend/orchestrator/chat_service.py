@@ -314,6 +314,8 @@ class ChatService:
             total_tokens=usage_tokens.get("total_tokens", 0),
             dry_run=bool(use_dry),
         )
+        if not use_dry:
+            self.engine.quota.invalidate(use_provider)
 
         assistant_msg = self.store.add_chat_message(
             thread_id=thread_id,
