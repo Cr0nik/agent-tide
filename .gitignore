@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Local runtime data, SQLite WAL & backups
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/backups/
+data/rail_order.json
+
+# Local machine overrides & secrets
+config/*.local.yaml
+*.local.yaml
+.env
+.env.*
+
+# Logs, backups & simulation artifacts
+*.log
+*.bak
+.agent-tide-sim/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

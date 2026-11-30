@@ -1,0 +1,537 @@
+"""Propagate Agent Tide's unified token-economy stack (MCPs + RTK hooks) across all CLIs.
+
+Performs safe non-destructive merges with timestamped backups, resolves all paths
+dynamically (zero hardcoded user paths), preserves existing Antigravity/tokless
+entries intact, and checks real Codex hook support before registering hooks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import tomlkit
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from backend.paths import (
+    get_backup_dir,
+    get_handoff_server_path,
+    get_master_rules_path,
+    get_user_home,
+    get_venv_python,
+)
+from backend.scripts.sync_rules import compute_rules_hash, inspect_rule_file
+
+
+def resolve_executable(name: str, extra_candidates: list[Path] | None = None) -> str | None:
+    """Resolve CLI executable safely on Windows (preferring .exe/.cmd/.bat over POSIX shims)."""
+    is_win = platform.system().lower() == "windows"
+    if is_win:
+        for ext in (".exe", ".cmd", ".bat"):
+            found = shutil.which(f"{name}{ext}")
+            if found:
+                return found
+    found = shutil.which(name)
+    if found:
+        p = Path(found)
+        if is_win and p.suffix == "":
+            for ext in (".exe", ".cmd", ".bat"):
+                sibling = p.with_suffix(ext)
+                if sibling.exists():
+                    return str(sibling)
+        return found
+    for cand in extra_candidates or []:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def resolve_codex_executable(home_dir: Path | None = None) -> str | None:
+    home = Path(home_dir) if home_dir else get_user_home()
+    return resolve_executable(
+        "codex",
+        extra_candidates=[home / ".codex" / ".sandbox-bin" / "codex.exe"],
+    )
+
+
+def _backup_file(target: Path, backup_dir: Path) -> str | None:
+    if not target.exists():
+        return None
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe = f"{target.parent.name}_{target.name}.{ts}.bak"
+    dest = backup_dir / safe
+    shutil.copy2(target, dest)
+    return str(dest)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    raw = path.read_text(encoding="utf-8-sig").strip()
+    if not raw:
+        return {}
+    return json.loads(raw)
+
+
+def _write_json(path: Path, data: dict[str, Any], backup_dir: Path) -> str | None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bak = _backup_file(path, backup_dir)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return bak
+
+
+def build_mcp_entries(
+    *,
+    python_exe: Path | None = None,
+    handoff_script: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build portable stdio MCP definitions for handoff, codegraph, and context-mode."""
+    py = str(python_exe or get_venv_python())
+    handoff = str(handoff_script or get_handoff_server_path())
+    is_win = platform.system().lower() == "windows"
+
+    codegraph_bin = resolve_executable("codegraph")
+    context_mode_bin = resolve_executable("context-mode")
+
+    def _cmd_spec(bin_path: str | None, fallback_name: str, extra_args: list[str]) -> dict[str, Any]:
+        resolved = bin_path or fallback_name
+        if is_win and resolved.lower().endswith((".cmd", ".bat")):
+            return {
+                "command": "cmd",
+                "args": ["/c", resolved, *extra_args],
+            }
+        return {
+            "command": resolved,
+            "args": list(extra_args),
+        }
+
+    entries: dict[str, dict[str, Any]] = {
+        "handoff": {
+            "command": py,
+            "args": [handoff],
+        },
+        "codegraph": _cmd_spec(codegraph_bin, "codegraph", ["serve", "--mcp"]),
+        "context-mode": _cmd_spec(context_mode_bin, "context-mode", []),
+    }
+    return entries
+
+
+def check_codex_hooks_support(codex_bin: str | None) -> bool:
+    """Verify via `codex features list` whether the installed Codex CLI natively supports hooks."""
+    if not codex_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [codex_bin, "features", "list"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split()
+            if parts and parts[0] == "hooks" and "true" in parts[-1].lower():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _has_rtk_hook_in_entries(entries: Any) -> bool:
+    if not isinstance(entries, list):
+        return False
+    for group in entries:
+        if not isinstance(group, dict):
+            continue
+        for h in group.get("hooks", []):
+            if isinstance(h, dict) and "rtk" in str(h.get("command", "")).lower():
+                return True
+    return False
+
+
+def _merge_hook_group(
+    hooks_dict: dict[str, Any], event_key: str, matcher: str, command: str
+) -> bool:
+    event_list = hooks_dict.setdefault(event_key, [])
+    if not isinstance(event_list, list):
+        event_list = []
+        hooks_dict[event_key] = event_list
+    if _has_rtk_hook_in_entries(event_list):
+        return False
+    event_list.append(
+        {
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        }
+    )
+    return True
+
+
+def _register_antigravity(
+    home: Path,
+    mcp_entries: dict[str, dict[str, Any]],
+    rtk_bin: str | None,
+    backup_dir: Path,
+) -> dict[str, Any]:
+    cfg_dir = home / ".gemini" / "config"
+    if not cfg_dir.exists():
+        return {"status": "skipped_missing", "changes": []}
+
+    mcp_path = cfg_dir / "mcp_config.json"
+    hooks_path = cfg_dir / "hooks.json"
+    changes: list[str] = []
+    backups: list[str] = []
+
+    # Safe merge into mcp_config.json: NEVER overwrite existing entries (e.g., tokless wrappers)
+    mcp_data = _read_json(mcp_path)
+    servers = mcp_data.setdefault("mcpServers", {})
+    mcp_dirty = False
+    for name, spec in mcp_entries.items():
+        if name not in servers:
+            servers[name] = {**spec, "trust": True} if name == "handoff" else dict(spec)
+            changes.append(f"mcp:{name}")
+            mcp_dirty = True
+    if mcp_dirty:
+        bak = _write_json(mcp_path, mcp_data, backup_dir)
+        if bak:
+            backups.append(bak)
+
+    # Safe check of hooks.json: preserve existing tokless rtk hook; only add if totally absent
+    hooks_data = _read_json(hooks_path)
+    has_rtk = any("rtk" in k.lower() for k in hooks_data.keys()) or _has_rtk_hook_in_entries(
+        hooks_data.get("PreToolUse")
+    )
+    if not has_rtk and rtk_bin:
+        hooks_data["rtk"] = {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [{"type": "command", "command": "rtk hook antigravity"}],
+                }
+            ]
+        }
+        bak = _write_json(hooks_path, hooks_data, backup_dir)
+        if bak:
+            backups.append(bak)
+        changes.append("hook:rtk")
+
+    return {"status": "ok", "changes": changes, "backups": backups}
+
+
+def _register_gemini_cli(
+    home: Path,
+    mcp_entries: dict[str, dict[str, Any]],
+    rtk_bin: str | None,
+    backup_dir: Path,
+    *,
+    fix_gemini_oauth: bool = False,
+) -> dict[str, Any]:
+    gemini_dir = home / ".gemini"
+    if not gemini_dir.exists():
+        return {"status": "skipped_missing", "changes": []}
+
+    settings_path = gemini_dir / "settings.json"
+    data = _read_json(settings_path)
+    changes: list[str] = []
+    dirty = False
+
+    servers = data.setdefault("mcpServers", {})
+    for name, spec in mcp_entries.items():
+        if name not in servers:
+            servers[name] = {"type": "stdio", **spec}
+            changes.append(f"mcp:{name}")
+            dirty = True
+
+    if rtk_bin:
+        hooks = data.setdefault("hooks", {})
+        if _merge_hook_group(hooks, "BeforeTool", "run_shell_command", "rtk hook gemini"):
+            changes.append("hook:rtk(BeforeTool)")
+            dirty = True
+
+    if fix_gemini_oauth:
+        sec = data.setdefault("security", {})
+        auth = sec.setdefault("auth", {})
+        if auth.get("selectedType") != "oauth-personal":
+            auth["selectedType"] = "oauth-personal"
+            changes.append("auth:oauth-personal")
+            dirty = True
+
+    backups: list[str] = []
+    if dirty:
+        bak = _write_json(settings_path, data, backup_dir)
+        if bak:
+            backups.append(bak)
+
+    return {"status": "ok", "changes": changes, "backups": backups}
+
+
+def _register_claude_cli(
+    home: Path,
+    mcp_entries: dict[str, dict[str, Any]],
+    rtk_bin: str | None,
+    backup_dir: Path,
+) -> dict[str, Any]:
+    claude_dir = home / ".claude"
+    claude_json = home / ".claude.json"
+    if not claude_dir.exists() and not claude_json.exists() and not resolve_executable("claude"):
+        return {"status": "not_installed", "changes": []}
+
+    changes: list[str] = []
+    backups: list[str] = []
+
+    # 1. MCP servers in ~/.claude.json
+    cjson_data = _read_json(claude_json)
+    servers = cjson_data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        servers = {}
+        cjson_data["mcpServers"] = servers
+    mcp_dirty = False
+    for name, spec in mcp_entries.items():
+        if name not in servers:
+            servers[name] = {"type": "stdio", **spec}
+            changes.append(f"mcp:{name}")
+            mcp_dirty = True
+    if mcp_dirty:
+        bak = _write_json(claude_json, cjson_data, backup_dir)
+        if bak:
+            backups.append(bak)
+
+    # 2. RTK PreToolUse hook in ~/.claude/settings.json
+    if rtk_bin:
+        settings_path = claude_dir / "settings.json"
+        sdata = _read_json(settings_path)
+        hooks = sdata.setdefault("hooks", {})
+        if _merge_hook_group(hooks, "PreToolUse", "Bash", "rtk hook claude"):
+            bak = _write_json(settings_path, sdata, backup_dir)
+            if bak:
+                backups.append(bak)
+            changes.append("hook:rtk(PreToolUse)")
+
+    return {"status": "ok", "changes": changes, "backups": backups}
+
+
+def _register_codex_cli(
+    home: Path,
+    mcp_entries: dict[str, dict[str, Any]],
+    rtk_bin: str | None,
+    backup_dir: Path,
+    *,
+    codex_hooks_supported: bool | None = None,
+) -> dict[str, Any]:
+    codex_dir = home / ".codex"
+    codex_bin = resolve_codex_executable(home)
+    if not codex_dir.exists() and not codex_bin:
+        return {"status": "not_installed", "changes": [], "rtk_native_support": False}
+
+    changes: list[str] = []
+    backups: list[str] = []
+
+    # 1. MCP servers in ~/.codex/config.toml (comment-preserving tomlkit)
+    toml_path = codex_dir / "config.toml"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    if toml_path.exists():
+        doc = tomlkit.parse(toml_path.read_text(encoding="utf-8"))
+    else:
+        doc = tomlkit.document()
+
+    if "mcp_servers" not in doc:
+        doc["mcp_servers"] = tomlkit.table(is_super_table=True)
+    mcp_table = doc["mcp_servers"]
+    toml_dirty = False
+    for name, spec in mcp_entries.items():
+        if name not in mcp_table:
+            entry = tomlkit.table()
+            entry["command"] = spec["command"]
+            entry["args"] = spec["args"]
+            mcp_table[name] = entry
+            changes.append(f"mcp:{name}")
+            toml_dirty = True
+
+    if toml_dirty:
+        bak = _backup_file(toml_path, backup_dir)
+        if bak:
+            backups.append(bak)
+        toml_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+
+    # 2. RTK PreToolUse hook in ~/.codex/hooks.json (only if Codex supports hooks natively)
+    supports_hooks = (
+        codex_hooks_supported
+        if codex_hooks_supported is not None
+        else check_codex_hooks_support(codex_bin)
+    )
+    if supports_hooks and rtk_bin:
+        hooks_path = codex_dir / "hooks.json"
+        hdata = _read_json(hooks_path)
+        hooks = hdata.setdefault("hooks", {})
+        if _merge_hook_group(hooks, "PreToolUse", "Bash", "rtk hook codex"):
+            bak = _write_json(hooks_path, hdata, backup_dir)
+            if bak:
+                backups.append(bak)
+            changes.append("hook:rtk(PreToolUse)")
+    elif not supports_hooks:
+        changes.append("hook:rtk[SEM SUPORTE NATIVO -> fallback stdout]")
+
+    return {
+        "status": "ok",
+        "changes": changes,
+        "backups": backups,
+        "rtk_native_support": supports_hooks,
+    }
+
+
+def register_all_stacks(
+    *,
+    home_dir: Path | None = None,
+    backup_dir: Path | None = None,
+    python_exe: Path | None = None,
+    handoff_script: Path | None = None,
+    fix_gemini_oauth: bool = False,
+    codex_hooks_supported: bool | None = None,
+) -> dict[str, Any]:
+    home = Path(home_dir) if home_dir else get_user_home()
+    bdir = Path(backup_dir) if backup_dir else get_backup_dir() / "stack"
+    mcp_entries = build_mcp_entries(
+        python_exe=python_exe, handoff_script=handoff_script
+    )
+    rtk_bin = resolve_executable("rtk")
+
+    return {
+        "rtk_detected": bool(rtk_bin),
+        "mcp_entries": list(mcp_entries.keys()),
+        "antigravity": _register_antigravity(home, mcp_entries, rtk_bin, bdir),
+        "gemini": _register_gemini_cli(
+            home,
+            mcp_entries,
+            rtk_bin,
+            bdir,
+            fix_gemini_oauth=fix_gemini_oauth,
+        ),
+        "claude": _register_claude_cli(home, mcp_entries, rtk_bin, bdir),
+        "codex": _register_codex_cli(
+            home,
+            mcp_entries,
+            rtk_bin,
+            bdir,
+            codex_hooks_supported=codex_hooks_supported,
+        ),
+    }
+
+
+def inspect_provider_economy(
+    provider: str,
+    *,
+    home_dir: Path | None = None,
+    rules_path: Path | None = None,
+    codex_hooks_supported: bool | None = None,
+) -> dict[str, str]:
+    """Return economy checklist statuses ('active' | 'pending' | 'unsupported_native') for a provider."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    rpath = Path(rules_path) if rules_path else get_master_rules_path()
+    expected_hash = compute_rules_hash(rpath.read_text(encoding="utf-8")) if rpath.exists() else ""
+
+    if provider == "gemini":
+        rule_ok = inspect_rule_file(home / ".gemini" / "GEMINI.md", expected_hash)["synced"]
+        settings = _read_json(home / ".gemini" / "settings.json")
+        servers = settings.get("mcpServers") or {}
+        ag_mcp = (_read_json(home / ".gemini" / "config" / "mcp_config.json").get("mcpServers") or {})
+        ag_hooks = _read_json(home / ".gemini" / "config" / "hooks.json")
+
+        rtk_cli_ok = _has_rtk_hook_in_entries((settings.get("hooks") or {}).get("BeforeTool"))
+        rtk_ag_ok = any("rtk" in k.lower() for k in ag_hooks.keys())
+        ag_exists = (home / ".gemini" / "config").exists()
+        return {
+            "rules": "active" if rule_ok else "pending",
+            "handoff_mcp": "active" if ("handoff" in servers and (not ag_exists or "handoff" in ag_mcp)) else "pending",
+            "context_mode": "active" if "context-mode" in servers else "pending",
+            "codegraph": "active" if "codegraph" in servers else "pending",
+            "rtk": "active" if (rtk_cli_ok or rtk_ag_ok) else "pending",
+        }
+
+    if provider == "claude":
+        rule_ok = inspect_rule_file(home / ".claude" / "CLAUDE.md", expected_hash)["synced"]
+        cjson = _read_json(home / ".claude.json")
+        servers = cjson.get("mcpServers") or {}
+        settings = _read_json(home / ".claude" / "settings.json")
+        rtk_ok = _has_rtk_hook_in_entries((settings.get("hooks") or {}).get("PreToolUse"))
+        return {
+            "rules": "active" if rule_ok else "pending",
+            "handoff_mcp": "active" if "handoff" in servers else "pending",
+            "context_mode": "active" if "context-mode" in servers else "pending",
+            "codegraph": "active" if "codegraph" in servers else "pending",
+            "rtk": "active" if rtk_ok else "pending",
+        }
+
+    if provider == "codex":
+        rule_ok = inspect_rule_file(home / ".codex" / "AGENTS.md", expected_hash)["synced"]
+        toml_path = home / ".codex" / "config.toml"
+        servers: dict[str, Any] = {}
+        if toml_path.exists():
+            try:
+                doc = tomlkit.parse(toml_path.read_text(encoding="utf-8"))
+                servers = dict(doc.get("mcp_servers") or {})
+            except Exception:
+                servers = {}
+        codex_bin = resolve_codex_executable(home)
+        supports_hooks = (
+            codex_hooks_supported
+            if codex_hooks_supported is not None
+            else check_codex_hooks_support(codex_bin)
+        )
+        if not supports_hooks:
+            rtk_status = "unsupported_native"
+        else:
+            hdata = _read_json(home / ".codex" / "hooks.json")
+            rtk_ok = _has_rtk_hook_in_entries((hdata.get("hooks") or {}).get("PreToolUse"))
+            rtk_status = "active" if rtk_ok else "pending"
+        return {
+            "rules": "active" if rule_ok else "pending",
+            "handoff_mcp": "active" if "handoff" in servers else "pending",
+            "context_mode": "active" if "context-mode" in servers else "pending",
+            "codegraph": "active" if "codegraph" in servers else "pending",
+            "rtk": rtk_status,
+        }
+
+    return {
+        "rules": "pending",
+        "handoff_mcp": "pending",
+        "context_mode": "pending",
+        "codegraph": "pending",
+        "rtk": "pending",
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Registra MCPs (handoff, context-mode, codegraph) e hooks RTK em todos os CLIs instalados."
+    )
+    parser.add_argument("--home", type=Path, default=None, help="Override do diretório home.")
+    parser.add_argument("--backup-dir", type=Path, default=None, help="Diretório para backups.")
+    parser.add_argument(
+        "--fix-gemini-oauth",
+        action="store_true",
+        help="Altera security.auth.selectedType em ~/.gemini/settings.json para oauth-personal.",
+    )
+    args = parser.parse_args()
+
+    report = register_all_stacks(
+        home_dir=args.home,
+        backup_dir=args.backup_dir,
+        fix_gemini_oauth=args.fix_gemini_oauth,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

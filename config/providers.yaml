@@ -1,0 +1,72 @@
+# Agent Tide — Configuração Portável de Provedores (Subscription-Only / OAuth)
+# NUNCA configure API keys aqui. Sobrescritas locais opcionais vão em config/providers.local.yaml (ignorado pelo Git).
+# Modelos marcados como [NÃO VERIFICADO] são templates editáveis conforme os modelos liberados na sua assinatura.
+
+default_order:
+  - gemini
+  - claude
+  - codex
+
+cooldown_hours: 5
+
+providers:
+  gemini:
+    display_name: "Gemini"
+    subscription_label: "Google AI / Gemini CLI (OAuth)"
+    cli_command: "gemini"
+    install_command: "npm install -g @google/gemini-cli"
+    login_command: "gemini"
+    login_notes: "Inicie `gemini`, selecione 'Login with Google' (OAuth) e confirme que ~/.gemini/settings.json usa selectedType: 'oauth-personal'."
+    verified_flags:
+      non_interactive: "-p"
+      model: "-m"
+      output_format: "-o"
+      approval_mode: "--approval-mode"
+      skip_trust: "--skip-trust"
+    # [NÃO VERIFICADO] Nomes exatos de modelos liberados variam por plano; ajuste em providers.local.yaml se necessário.
+    models:
+      planner: "gemini-2.5-pro"
+      executor_standard: "gemini-2.5-pro"
+      executor_eco: "gemini-2.5-flash"
+      escalation: "gemini-2.5-pro"
+
+  claude:
+    display_name: "Claude"
+    subscription_label: "Claude Pro / Max (Claude Code OAuth)"
+    cli_command: "claude"
+    install_command: "npm install -g @anthropic-ai/claude-code"
+    login_command: "claude auth login"
+    login_notes: "Execute `claude auth login` no terminal e autentique com sua conta da assinatura Claude (nunca use ANTHROPIC_API_KEY)."
+    verified_flags:
+      non_interactive: "-p"
+      model: "--model"
+      output_format: "--output-format"
+      permission_mode: "--permission-mode"
+      no_session_persistence: "--no-session-persistence"
+    # Aliases 'opus' e 'sonnet' verificados em `claude --help`; 'haiku' editável em providers.local.yaml [NÃO VERIFICADO].
+    models:
+      planner: "opus"
+      executor_standard: "sonnet"
+      executor_eco: "haiku"
+      escalation: "opus"
+
+  codex:
+    display_name: "ChatGPT"
+    subscription_label: "ChatGPT Plus / Pro (Codex CLI OAuth)"
+    cli_command: "codex"
+    install_command: "npm install -g @openai/codex"
+    login_command: "codex login"
+    login_notes: "Execute `codex login` (ou `codex login --device-auth`) e faça login com sua assinatura ChatGPT (nunca use OPENAI_API_KEY)."
+    verified_flags:
+      non_interactive_subcommand: "exec"
+      model: "-m"
+      json_output: "--json"
+      cwd: "-C"
+      sandbox: "-s"
+      ephemeral: "--ephemeral"
+    # [NÃO VERIFICADO] Nomes exatos de modelos liberados variam por conta; ajuste em providers.local.yaml se necessário.
+    models:
+      planner: "gpt-5"
+      executor_standard: "gpt-5"
+      executor_eco: "gpt-5-mini"
+      escalation: "gpt-5"

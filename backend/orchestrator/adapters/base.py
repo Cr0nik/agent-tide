@@ -1,0 +1,304 @@
+"""Base CLI adapter: strict env sanitization (zero paid API keys), Windows resolution,
+rate-limit detection, stdout compression, and economy preflight."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from backend.paths import get_db_path, get_user_home
+from backend.scripts.register_stack import inspect_provider_economy
+
+EXPLICIT_FORBIDDEN_ENV_KEYS = {
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "CODEX_API_KEY",
+    "CLAUDE_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_BASE",
+}
+
+RATE_LIMIT_PATTERNS = [
+    re.compile(r"\b429\b", re.IGNORECASE),
+    re.compile(r"rate[\s_-]*limit", re.IGNORECASE),
+    re.compile(r"usage[\s_-]*limit", re.IGNORECASE),
+    re.compile(r"quota[\s_-]*exceeded", re.IGNORECASE),
+    re.compile(r"too many requests", re.IGNORECASE),
+    re.compile(r"resource[\s_-]*exhausted", re.IGNORECASE),
+    re.compile(r"weekly[\s_-]*limit|session[\s_-]*limit|5[\s-]*hour", re.IGNORECASE),
+    re.compile(r"limit reached.*try again", re.IGNORECASE),
+    re.compile(r"overloaded_error", re.IGNORECASE),
+]
+
+
+def build_sanitized_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    run_id: str = "",
+    db_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Return a subprocess environment with EVERY `*_API_KEY` and paid-API env var stripped."""
+    source = dict(os.environ if base_env is None else base_env)
+    sanitized: dict[str, str] = {}
+    for k, v in source.items():
+        upper = k.upper()
+        if upper in EXPLICIT_FORBIDDEN_ENV_KEYS or upper.endswith("_API_KEY"):
+            continue
+        sanitized[k] = v
+
+    sanitized["PYTHONIOENCODING"] = "utf-8"
+    if run_id:
+        sanitized["AGENT_TIDE_RUN_ID"] = run_id
+    if db_path is not None:
+        sanitized["AGENT_TIDE_DB"] = str(db_path)
+    else:
+        sanitized["AGENT_TIDE_DB"] = str(get_db_path())
+    return sanitized
+
+
+def detect_rate_limit(stdout: str, stderr: str, exit_code: int) -> tuple[bool, str]:
+    """Detect subscription quota/rate-limit signals from CLI output."""
+    combined = f"{stderr}\n{stdout}"
+    for pattern in RATE_LIMIT_PATTERNS:
+        m = pattern.search(combined)
+        if m:
+            snippet = combined[max(0, m.start() - 40) : min(len(combined), m.end() + 100)]
+            return True, " ".join(snippet.split())
+    if exit_code == 429:
+        return True, "Exit code 429"
+    return False, ""
+
+
+def compress_stdout(text: str, max_chars: int = 8000) -> str:
+    """Smart head+tail stdout compression when native RTK hook is absent or output is large."""
+    if not text or len(text) <= max_chars:
+        return text
+    head_len = int(max_chars * 0.55)
+    tail_len = int(max_chars * 0.40)
+    omitted = len(text) - head_len - tail_len
+    return (
+        f"{text[:head_len]}\n\n"
+        f"... [{omitted} caracteres comprimidos pelo filtro de economia do Agent Tide] ...\n\n"
+        f"{text[-tail_len:]}"
+    )
+
+
+@dataclass
+class PreflightResult:
+    provider: str
+    display_name: str
+    subscription_label: str
+    installed: bool
+    authenticated: bool
+    status: str  # ready | needs_login | not_installed
+    reason: str
+    executable: str | None
+    install_command: str
+    login_command: str
+    login_notes: str
+    economy: dict[str, str] = field(default_factory=dict)
+    models: dict[str, str] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "display_name": self.display_name,
+            "subscription_label": self.subscription_label,
+            "installed": self.installed,
+            "authenticated": self.authenticated,
+            "status": self.status,
+            "reason": self.reason,
+            "executable": self.executable,
+            "install_command": self.install_command,
+            "login_command": self.login_command,
+            "login_notes": self.login_notes,
+            "economy": self.economy,
+            "models": self.models,
+            "extra": self.extra,
+        }
+
+
+@dataclass
+class AdapterResult:
+    ok: bool
+    provider: str
+    model: str
+    output_text: str = ""
+    raw_stdout: str = ""
+    raw_stderr: str = ""
+    exit_code: int = 0
+    rate_limited: bool = False
+    rate_limit_reason: str = ""
+    error_summary: str = ""
+    premise_flaw: dict[str, Any] | None = None
+    decisions: list[dict[str, str]] = field(default_factory=list)
+    critiques: list[dict[str, str]] = field(default_factory=list)
+    files_changed: list[str] = field(default_factory=list)
+    dirty_partial_file: str | None = None
+
+
+class BaseCLIAdapter(ABC):
+    provider_name: str = ""
+
+    def __init__(self, config: dict[str, Any], home_dir: Path | None = None) -> None:
+        self.config = config
+        self.home_dir = Path(home_dir) if home_dir else get_user_home()
+
+    def get_model(self, tier: str) -> str:
+        models = self.config.get("models") or {}
+        return str(models.get(tier) or models.get("executor_standard") or "")
+
+    @abstractmethod
+    def resolve_binary(self) -> str | None:
+        """Resolve the CLI executable safely without shell=True."""
+
+    @abstractmethod
+    def check_auth(self, executable: str) -> tuple[bool, str]:
+        """Verify subscription OAuth authentication (never API keys)."""
+
+    @abstractmethod
+    def build_command(
+        self,
+        *,
+        executable: str,
+        stage: str,
+        model: str,
+        project_dir: Path,
+    ) -> list[str]:
+        """Build argument list for subprocess.run(..., shell=False) with prompt supplied via stdin."""
+
+    def parse_output(self, stdout: str, stderr: str) -> str:
+        return stdout.strip() or stderr.strip()
+
+    def economy_checklist(self) -> dict[str, str]:
+        return inspect_provider_economy(self.provider_name, home_dir=self.home_dir)
+
+    def preflight(self) -> PreflightResult:
+        exe = self.resolve_binary()
+        economy = self.economy_checklist()
+        base_kwargs = dict(
+            provider=self.provider_name,
+            display_name=self.config.get("display_name", self.provider_name),
+            subscription_label=self.config.get("subscription_label", ""),
+            executable=exe,
+            install_command=self.config.get("install_command", ""),
+            login_command=self.config.get("login_command", ""),
+            login_notes=self.config.get("login_notes", ""),
+            economy=economy,
+            models=self.config.get("models", {}),
+        )
+        if not exe:
+            return PreflightResult(
+                installed=False,
+                authenticated=False,
+                status="not_installed",
+                reason="CLI não instalado no PATH.",
+                **base_kwargs,
+            )
+
+        authed, reason = self.check_auth(exe)
+        return PreflightResult(
+            installed=True,
+            authenticated=authed,
+            status="ready" if authed else "needs_login",
+            reason=reason,
+            **base_kwargs,
+        )
+
+    def invoke(
+        self,
+        *,
+        stage: str,
+        prompt: str,
+        model_tier: str,
+        project_dir: Path,
+        run_id: str,
+        checkpoint_id: str = "",
+        db_path: Path | None = None,
+        timeout: int = 300,
+    ) -> AdapterResult:
+        exe = self.resolve_binary()
+        model = self.get_model(model_tier)
+        if not exe:
+            return AdapterResult(
+                ok=False,
+                provider=self.provider_name,
+                model=model,
+                exit_code=127,
+                error_summary=f"CLI '{self.provider_name}' não instalado.",
+            )
+
+        cmd = self.build_command(
+            executable=exe, stage=stage, model=model, project_dir=project_dir
+        )
+        env = build_sanitized_env(run_id=run_id, db_path=db_path)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                cwd=str(project_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return AdapterResult(
+                ok=False,
+                provider=self.provider_name,
+                model=model,
+                exit_code=124,
+                error_summary=f"Timeout após {timeout}s executando {self.provider_name}.",
+                raw_stderr=str(exc),
+            )
+        except OSError as exc:
+            return AdapterResult(
+                ok=False,
+                provider=self.provider_name,
+                model=model,
+                exit_code=1,
+                error_summary=f"Erro ao iniciar subprocesso {self.provider_name}: {exc}",
+            )
+
+        raw_out = proc.stdout or ""
+        raw_err = proc.stderr or ""
+        rate_limited, rl_reason = detect_rate_limit(raw_out, raw_err, proc.returncode)
+        parsed = self.parse_output(raw_out, raw_err)
+
+        if rate_limited:
+            return AdapterResult(
+                ok=False,
+                provider=self.provider_name,
+                model=model,
+                output_text=compress_stdout(parsed),
+                raw_stdout=compress_stdout(raw_out),
+                raw_stderr=compress_stdout(raw_err),
+                exit_code=proc.returncode,
+                rate_limited=True,
+                rate_limit_reason=rl_reason,
+                error_summary=f"Rate limit / cota atingida: {rl_reason}",
+            )
+
+        ok = proc.returncode == 0
+        return AdapterResult(
+            ok=ok,
+            provider=self.provider_name,
+            model=model,
+            output_text=parsed,
+            raw_stdout=compress_stdout(raw_out),
+            raw_stderr=compress_stdout(raw_err),
+            exit_code=proc.returncode,
+            error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {proc.returncode}"),
+        )

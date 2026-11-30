@@ -1,0 +1,98 @@
+-- Agent Tide SQLite Schema (WAL Mode)
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    project_dir TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'eco',            -- eco | standard
+    cross_review INTEGER NOT NULL DEFAULT 1,     -- 0 | 1
+    dry_run INTEGER NOT NULL DEFAULT 0,          -- 0 | 1
+    provider_order TEXT NOT NULL DEFAULT '["gemini","claude","codex"]',
+    active_provider TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',         -- idle | planning | critique_gate | cross_review | awaiting_approval | executing | paused_flaw | failover | paused | completed | failed
+    plan_markdown TEXT DEFAULT '',
+    plan_summary TEXT DEFAULT '',
+    last_error TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    acceptance_criteria TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',      -- pending | running | completed | failed | escalated | paused_flaw | stashed
+    provider TEXT,
+    model_tier TEXT DEFAULT 'executor_eco',      -- planner | executor_eco | executor_standard | escalation
+    model_name TEXT DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    same_error_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT DEFAULT '',
+    last_error_hash TEXT DEFAULT '',
+    summary TEXT DEFAULT '',
+    files_changed TEXT NOT NULL DEFAULT '[]',
+    commit_sha TEXT DEFAULT '',
+    stash_ref TEXT DEFAULT '',
+    started_at TEXT,
+    completed_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run_seq ON checkpoints(run_id, seq);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_run ON decisions(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS critiques (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    checkpoint_id TEXT,
+    source_stage TEXT NOT NULL,                  -- planner | cross_review | executor_flaw
+    provider TEXT NOT NULL,
+    kind TEXT NOT NULL,                          -- risk | tradeoff | unverified | objection | premise_flaw
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',         -- open | verified | resolved | dismissed
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
+    FOREIGN KEY (checkpoint_id) REFERENCES checkpoints(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_critiques_run_kind ON critiques(run_id, kind, status);
+
+CREATE TABLE IF NOT EXISTS provider_cooldowns (
+    provider TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'ready',        -- ready | active | cooldown | needs_login | not_installed | disabled
+    cooldown_until TEXT,
+    reason TEXT DEFAULT '',
+    last_checked_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    event_type TEXT NOT NULL,
+    provider TEXT DEFAULT '',
+    checkpoint_id TEXT DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);

@@ -1,0 +1,70 @@
+"""Configuration loader and Pydantic API models for Agent Tide."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from backend.paths import get_providers_config_path, get_providers_local_override_path
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = deepcopy(v)
+    return merged
+
+
+def load_providers_config(
+    config_path: Path | None = None,
+    local_override_path: Path | None = None,
+) -> dict[str, Any]:
+    base_path = config_path or get_providers_config_path()
+    override_path = local_override_path or get_providers_local_override_path()
+    data = yaml.safe_load(base_path.read_text(encoding="utf-8")) or {}
+    if override_path.exists():
+        override = yaml.safe_load(override_path.read_text(encoding="utf-8")) or {}
+        if isinstance(override, dict):
+            data = _deep_merge(data, override)
+    return data
+
+
+class CreateRunRequest(BaseModel):
+    goal: str = Field(..., min_length=3)
+    project_dir: str = Field(..., min_length=1)
+    title: str | None = None
+    mode: str = Field(default="eco", pattern="^(eco|standard)$")
+    cross_review: bool = True
+    dry_run: bool = False
+    provider_order: list[str] | None = None
+
+
+class ApproveRunRequest(BaseModel):
+    adjustment_note: str = ""
+
+
+class AdjustPlanRequest(BaseModel):
+    feedback: str = Field(..., min_length=2)
+
+
+class ResumeFlawRequest(BaseModel):
+    resolution_note: str = Field(..., min_length=2)
+    critique_id: str | None = None
+    action: str = Field(default="continue", pattern="^(continue|replan)$")
+
+
+class ProviderOrderRequest(BaseModel):
+    order: list[str] = Field(..., min_length=1)
+
+
+class RevalidateRequest(BaseModel):
+    provider: str | None = None
+    workspace_dir: str | None = None
+    fix_gemini_oauth: bool = False

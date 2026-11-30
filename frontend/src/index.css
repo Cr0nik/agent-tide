@@ -1,0 +1,90 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-abyss: #060b12;
+  --bg-surface: #0c1420;
+  --bg-elevated: #121e2f;
+  --border-subtle: rgba(125, 211, 252, 0.1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--bg-abyss);
+}
+
+.tide-panel {
+  background: rgba(12, 20, 32, 0.78);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(125, 211, 252, 0.1);
+}
+
+.tide-elevated {
+  background: rgba(18, 30, 47, 0.85);
+  border: 1px solid rgba(125, 211, 252, 0.12);
+}
+
+@keyframes waveSlideA {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes waveSlideB {
+  0% {
+    transform: translateX(-50%);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+@keyframes tideSweep {
+  0% {
+    transform: translateX(-110%);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translateX(115%);
+    opacity: 0;
+  }
+}
+
+.animate-wave-slow {
+  animation: waveSlideA 22s linear infinite;
+}
+.animate-wave-med {
+  animation: waveSlideB 15s linear infinite;
+}
+.animate-wave-fast {
+  animation: waveSlideA 10s linear infinite;
+}
+.animate-tide-sweep {
+  animation: tideSweep 1.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Custom calm scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(6, 11, 18, 0.4);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(125, 211, 252, 0.16);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(125, 211, 252, 0.32);
+}
