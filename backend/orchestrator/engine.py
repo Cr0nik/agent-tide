@@ -101,6 +101,7 @@ class OrchestratorEngine:
         self._worker_lock = threading.Lock()
         self._active_workers: dict[str, threading.Thread] = {}
         self._preflight_cache: dict[str, dict[str, Any]] = {}
+        self._codex_preflight_expires_at = 0.0
 
     # ---- Provider Order & Preflight ----
     def get_provider_order(self) -> list[str]:
@@ -182,9 +183,16 @@ class OrchestratorEngine:
         items: list[dict[str, Any]] = []
         for pname in order:
             adapter = self.adapters[pname]
-            if refresh or pname not in self._preflight_cache:
+            codex_catalog_expired = (
+                pname == "codex"
+                and include_quota
+                and time.monotonic() >= self._codex_preflight_expires_at
+            )
+            if refresh or pname not in self._preflight_cache or codex_catalog_expired:
                 pf = adapter.preflight().to_dict()
                 self._preflight_cache[pname] = pf
+                if pname == "codex":
+                    self._codex_preflight_expires_at = time.monotonic() + 60
             else:
                 pf = dict(self._preflight_cache[pname])
 

@@ -80,6 +80,7 @@ export default function App() {
   const [callOverlayOpen, setCallOverlayOpen] = useState(false);
 
   const activeChatRef = useRef<ChatSnapshot | null>(null);
+  const pendingChatUpdate = useRef<Promise<ChatSnapshot> | null>(null);
   activeChatRef.current = activeChat;
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChat?.thread.id ?? null;
@@ -561,6 +562,7 @@ export default function App() {
       provider?: string;
       model?: string;
       effort?: string;
+      service_tier?: string;
       branch_name?: string;
       worktree_path?: string;
       dry_run?: boolean;
@@ -572,9 +574,16 @@ export default function App() {
     }) => {
       const cur = activeChatRef.current;
       if (!cur) return;
-      const updated = await api.updateChat(cur.thread.id, patch);
-      setActiveChat(updated);
-      await refreshChats();
+      const previous = pendingChatUpdate.current ?? Promise.resolve();
+      const request = previous.catch(() => undefined).then(() => api.updateChat(cur.thread.id, patch));
+      pendingChatUpdate.current = request;
+      try {
+        const updated = await request;
+        if (activeChatIdRef.current === cur.thread.id) setActiveChat(updated);
+        await refreshChats();
+      } finally {
+        if (pendingChatUpdate.current === request) pendingChatUpdate.current = null;
+      }
     },
     [refreshChats]
   );
@@ -659,18 +668,20 @@ export default function App() {
       setBusy(true);
       setErrorBanner(null);
       try {
-        const updated = await api.sendChatMessage(cur.thread.id, {
+        const saved = await pendingChatUpdate.current;
+        const thread = saved?.thread.id === cur.thread.id ? saved.thread : cur.thread;
+        const updated = await api.sendChatMessage(thread.id, {
           content,
           attachment_ids: attachmentIds,
-          provider: cur.thread.provider,
-          model: cur.thread.model,
-          effort: cur.thread.effort,
-          dry_run: cur.thread.dry_run,
-          plan_mode: cur.thread.plan_mode,
-          orchestrator_enabled: cur.thread.orchestrator_enabled,
-          permission_mode: cur.thread.permission_mode ?? "turbo",
-          web_search_enabled: cur.thread.web_search_enabled ?? true,
-          browser_enabled: cur.thread.browser_enabled ?? true,
+          provider: thread.provider,
+          model: thread.model,
+          effort: thread.effort,
+          dry_run: thread.dry_run,
+          plan_mode: thread.plan_mode,
+          orchestrator_enabled: thread.orchestrator_enabled,
+          permission_mode: thread.permission_mode ?? "turbo",
+          web_search_enabled: thread.web_search_enabled ?? true,
+          browser_enabled: thread.browser_enabled ?? true,
         });
         setActiveChat(updated);
         await Promise.all([refreshChats(), refreshProviders()]);

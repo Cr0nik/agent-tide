@@ -172,6 +172,7 @@ export const api = {
       provider?: string;
       model?: string;
       effort?: string;
+      service_tier?: string;
       branch_name?: string;
       worktree_path?: string;
       dry_run?: boolean;

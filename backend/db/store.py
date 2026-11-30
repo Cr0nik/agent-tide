@@ -95,6 +95,10 @@ class StateStore:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'turbo'"
                 )
+            if "service_tier" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN service_tier TEXT NOT NULL DEFAULT ''"
+                )
 
     def get_journal_mode(self) -> str:
         with self.connect() as conn:
@@ -636,6 +640,7 @@ class StateStore:
             "provider",
             "model",
             "effort",
+            "service_tier",
             "dry_run",
             "plan_mode",
             "orchestrator_enabled",

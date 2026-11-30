@@ -33,6 +33,7 @@ from typing import Any, Callable
 import httpx
 
 from backend.orchestrator.adapters.base import build_sanitized_env
+from backend.orchestrator.adapters.codex_rpc import codex_rpc
 from backend.paths import get_quota_cache_path, get_user_home
 from backend.scripts.register_stack import (
     resolve_agy_executable,
@@ -2356,124 +2357,41 @@ class QuotaService:
         if not codex_bin:
             return "unavailable", None, "Codex CLI não instalado"
 
-        env = build_sanitized_env(self._env())
-        env["NO_COLOR"] = "1"
-        env["TERM"] = "dumb"
-
         try:
-            proc = subprocess.Popen(
-                [codex_bin, "-s", "read-only", "-a", "never", "app-server"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                shell=False,
-            )
-        except Exception as exc:
-            return "unavailable", None, f"Falha ao iniciar codex app-server: {exc}"
+            with codex_rpc(codex_bin, build_sanitized_env(self._env())) as rpc:
+                rpc.send("account/read", {}, id=2)
+                rpc.send("account/rateLimits/read", {}, id=3)
+                acc_msg = rpc.receive(2, 8.0)
+                acc_res = acc_msg.get("result")
+                if isinstance(acc_res, dict) and "account" in acc_res:
+                    acc_obj = acc_res.get("account")
+                    if acc_obj is None:
+                        return "signed_out", None, "Codex requer login OAuth (`codex login`)"
+                    if isinstance(acc_obj, dict):
+                        acc_type = _str(acc_obj.get("type"))
+                        if acc_type and acc_type != "chatgpt":
+                            return "signed_out", None, "Codex autenticado fora de assinatura ChatGPT"
 
-        try:
-            assert proc.stdin is not None and proc.stdout is not None
-            responses: dict[int, dict[str, Any]] = {}
-            cond = threading.Condition()
-            eof = False
+                lim_msg = rpc.receive(3, 8.0)
+                if lim_msg.get("error"):
+                    err_obj = lim_msg["error"]
+                    err_text = (
+                        str(err_obj.get("message"))
+                        if isinstance(err_obj, dict)
+                        else str(err_obj)
+                    )
+                    if re.search(r"auth|login|sign.?in", err_text, re.IGNORECASE):
+                        return "signed_out", None, "Codex requer login OAuth (`codex login`)"
+                    return "unavailable", None, err_text
 
-            def _read_lines() -> None:
-                nonlocal eof
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    s = line.strip()
-                    if not s.startswith("{"):
-                        continue
-                    try:
-                        msg = json.loads(s)
-                    except Exception:
-                        continue
-                    msg_id = msg.get("id")
-                    if isinstance(msg_id, int):
-                        with cond:
-                            responses[msg_id] = msg
-                            cond.notify_all()
-                with cond:
-                    eof = True
-                    cond.notify_all()
-
-            def _wait_for(msg_id: int, timeout_s: float) -> dict[str, Any] | None:
-                deadline = time.monotonic() + timeout_s
-                with cond:
-                    while msg_id not in responses and not eof:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        cond.wait(timeout=rem)
-                    return responses.get(msg_id)
-
-            t = threading.Thread(target=_read_lines, daemon=True)
-            t.start()
-
-            # 1. JSON-RPC initialize handshake first (exact quota-axi protocol order)
-            proc.stdin.write(
-                json.dumps(
-                    {
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {"clientInfo": {"name": "agent-tide", "version": "1"}},
-                    }
-                )
-                + "\n"
-            )
-            proc.stdin.flush()
-            if _wait_for(1, 10.0) is None:
-                return "unavailable", None, "Timeout na inicialização do codex app-server"
-
-            # 2. Read account status & rate limits
-            proc.stdin.write(json.dumps({"id": 2, "method": "account/read", "params": {}}) + "\n")
-            proc.stdin.write(
-                json.dumps({"id": 3, "method": "account/rateLimits/read", "params": {}}) + "\n"
-            )
-            proc.stdin.flush()
-
-            acc_msg = _wait_for(2, 8.0) or {}
-            acc_res = acc_msg.get("result")
-            if isinstance(acc_res, dict) and "account" in acc_res:
-                acc_obj = acc_res.get("account")
-                if acc_obj is None:
-                    return "signed_out", None, "Codex requer login OAuth (`codex login`)"
-                if isinstance(acc_obj, dict):
-                    acc_type = _str(acc_obj.get("type"))
-                    if acc_type and acc_type != "chatgpt":
-                        return "signed_out", None, "Codex autenticado fora de assinatura ChatGPT"
-
-            lim_msg = _wait_for(3, 8.0) or {}
-            if lim_msg.get("error"):
-                err_obj = lim_msg["error"]
-                err_text = (
-                    str(err_obj.get("message"))
-                    if isinstance(err_obj, dict)
-                    else str(err_obj)
-                )
-                if re.search(r"auth|login|sign.?in", err_text, re.IGNORECASE):
-                    return "signed_out", None, "Codex requer login OAuth (`codex login`)"
-                return "unavailable", None, err_text
-
-            lim_res = lim_msg.get("result")
-            merged = merge_codex_account_and_limits(acc_res, lim_res)
-            quota = normalize_codex_usage(merged)
-            if not quota:
-                return "unavailable", None, "Codex app-server não retornou janelas de cota"
-            return "quota", quota, None
-        finally:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                lim_res = lim_msg.get("result")
+                merged = merge_codex_account_and_limits(acc_res, lim_res)
+                quota = normalize_codex_usage(merged)
+                if not quota:
+                    return "unavailable", None, "Codex app-server não retornou janelas de cota"
+                return "quota", quota, None
+        except OSError as exc:
+            return "unavailable", None, f"Falha na consulta ao codex app-server: {exc}"
 
     def _fetch_codex_quota(self) -> dict[str, Any]:
         sources_tried: list[str] = []

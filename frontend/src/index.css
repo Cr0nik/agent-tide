@@ -119,6 +119,46 @@ body,
   animation: msgEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.reasoning-slider {
+  appearance: none;
+  cursor: pointer;
+}
+
+.reasoning-slider:focus-visible {
+  outline: 2px solid #bae6fd;
+  outline-offset: 2px;
+}
+
+.reasoning-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #f8fafc;
+  box-shadow: 0 2px 8px #02061799;
+}
+
+.reasoning-slider::-moz-range-thumb {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: #f8fafc;
+  box-shadow: 0 2px 8px #02061799;
+}
+
+.reasoning-slider-fill {
+  background: linear-gradient(110deg, #2563eb, #818cf8, #c4b5fd, #5b71ed);
+  background-size: 180% 100%;
+  transition: width 160ms ease-out;
+  animation: reasoning-shimmer 3.2s ease-in-out infinite alternate;
+}
+
+@keyframes reasoning-shimmer {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-wave-slow,
   .animate-wave-med,
@@ -126,6 +166,10 @@ body,
   .animate-amber-glow,
   .chat-msg-enter {
     animation: none !important;
+  }
+  .reasoning-slider-fill {
+    animation: none;
+    transition: none;
   }
 }
 

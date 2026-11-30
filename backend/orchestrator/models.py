@@ -96,6 +96,7 @@ class UpdateChatRequest(BaseModel):
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
+    service_tier: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]*$")
     branch_name: str | None = None
     worktree_path: str | None = None
     dry_run: bool | None = None

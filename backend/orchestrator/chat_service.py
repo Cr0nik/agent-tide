@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from backend.orchestrator.adapters.codex_cli import CodexCLIAdapter
 from backend.orchestrator.customizations import inspect_git_branches
 from backend.orchestrator.engine import OrchestratorEngine
 from backend.paths import get_data_dir, get_repo_root
@@ -397,6 +398,11 @@ class ChatService:
         default_model, default_effort = adapter.resolve_profile(settings["mode"], "planner")
         use_model = model or thread["model"] or default_model
         use_effort = effort or thread["effort"] or default_effort
+        service_tier = ""
+        if isinstance(adapter, CodexCLIAdapter) and not use_orch:
+            same_model = use_model == thread["model"] and use_provider == thread["provider"]
+            saved_tier = thread["service_tier"] if same_model else ""
+            use_effort, service_tier = adapter.resolve_chat_options(use_model, use_effort, saved_tier)
         use_dry = thread["dry_run"] if dry_run is None else dry_run
 
         existing_msgs = self.store.list_chat_messages(thread_id)
@@ -642,6 +648,7 @@ class ChatService:
                 allow_web_search=use_web_search,
                 allow_browser=use_browser,
                 permission_mode=use_perm,
+                service_tier=service_tier,
                 extra_dirs=extra_dirs or None,
                 image_paths=image_paths or None,
                 timeout=240 if (use_browser or use_web_search) else 180,

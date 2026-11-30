@@ -333,6 +333,7 @@ def create_app(
             provider=body.provider,
             model=body.model,
             effort=body.effort,
+            service_tier=body.service_tier,
             branch_name=body.branch_name,
             worktree_path=body.worktree_path,
             dry_run=body.dry_run,

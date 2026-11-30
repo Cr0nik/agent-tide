@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     provider TEXT NOT NULL DEFAULT 'gemini',
     model TEXT NOT NULL DEFAULT '',
     effort TEXT NOT NULL DEFAULT '',
+    service_tier TEXT NOT NULL DEFAULT '',
     dry_run INTEGER NOT NULL DEFAULT 1,
     plan_mode INTEGER NOT NULL DEFAULT 0,
     orchestrator_enabled INTEGER NOT NULL DEFAULT 0,

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowUp,
@@ -76,6 +76,7 @@ interface ChatComposerProps {
     provider?: string;
     model?: string;
     effort?: string;
+    service_tier?: string;
     dry_run?: boolean;
     plan_mode?: boolean;
     orchestrator_enabled?: boolean;
@@ -101,12 +102,17 @@ const POPOVER_SURFACE =
   "rounded-2xl border border-tide-light/20 bg-[#0C1625] shadow-[inset_0_1px_0_rgba(186,230,253,0.08),0_22px_56px_-10px_rgba(0,0,0,0.92)]";
 
 const EFFORT_LABELS: Record<string, string> = {
+  none: "Nenhum",
+  minimal: "Minimal",
   low: "Low",
   medium: "Medium",
   high: "High",
   xhigh: "Extra High",
   max: "Max",
+  ultra: "Ultra",
 };
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const DEFAULT_SPEED = { id: "default", label: "Padrão", description: "" };
 
 interface PermissionOptionSpec {
   id: ChatPermissionMode;
@@ -206,6 +212,69 @@ function cleanModelDisplayName(label: string): string {
   return label.replace(/\s*\((Low|Medium|High|Extra High|XHigh|Max)\)\s*$/i, "").trim();
 }
 
+function ReasoningSlider({ options, effort, onCommit }: {
+  options: string[];
+  effort: string;
+  onCommit: (effort: string) => Promise<void>;
+}) {
+  const id = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
+  const saveVersion = useRef(0);
+  const [preview, setPreview] = useState<number | null>(null);
+  const index = preview ?? Math.max(0, options.indexOf(effort));
+  const max = Math.max(1, options.length - 1);
+  const value = options[index] ?? effort;
+  const label = EFFORT_LABELS[value] ?? value;
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+
+    // Native change commits the drag on release. React onChange previews each step.
+    const save = () => {
+      const nextEffort = options[input.valueAsNumber];
+      if (nextEffort === undefined) return;
+      const version = ++saveVersion.current;
+      const clearPreview = () => {
+        if (saveVersion.current === version) setPreview(null);
+      };
+      void onCommit(nextEffort).then(clearPreview, clearPreview);
+    };
+    input.addEventListener("change", save);
+    return () => input.removeEventListener("change", save);
+  }, [onCommit, options]);
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between px-1 text-xs">
+        <label htmlFor={id} className="text-slate-400">Esforço de raciocínio</label>
+        <span className="font-semibold text-violet-200">{label}</span>
+      </div>
+      <div className="relative grid h-8 items-center">
+        <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full border border-slate-200/10 bg-abyss">
+          <div
+            className="reasoning-slider-fill h-full rounded-full"
+            style={{ width: `${options.length === 1 ? 100 : (index / max) * 100}%` }}
+          />
+        </div>
+        <input
+          ref={inputRef}
+          id={id}
+          type="range"
+          className="reasoning-slider relative z-10 h-8 w-full rounded-full bg-transparent"
+          min={0}
+          max={max}
+          value={index}
+          aria-valuetext={label}
+          disabled={options.length === 1}
+          onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
+          onPointerCancel={() => setPreview(null)}
+        />
+      </div>
+    </div>
+  );
+}
+
 export const ChatComposer = memo(function ChatComposer({
   thread,
   providers,
@@ -246,6 +315,7 @@ export const ChatComposer = memo(function ChatComposer({
   const [openMenu, setOpenMenu] = useState<
     "none" | "tools" | "model" | "workflow" | "permissions"
   >("none");
+  const speedSelectId = useId();
   const toolbarRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -274,14 +344,11 @@ export const ChatComposer = memo(function ChatComposer({
     () => currentProvider?.available_models ?? [],
     [currentProvider]
   );
-  const effortOptions = useMemo(
-    () => currentProvider?.supported_efforts ?? ["low", "medium", "high", "xhigh", "max"],
-    [currentProvider]
-  );
   const activeModelObj = useMemo(
-    () => modelOptions.find((m) => m.id === thread.model) ?? modelOptions[0],
+    () => modelOptions.find((m) => m.id === thread.model),
     [modelOptions, thread.model]
   );
+  const effortOptions = activeModelObj?.supported_efforts ?? currentProvider?.supported_efforts ?? DEFAULT_EFFORTS;
   const activeProfile = currentProvider?.profiles?.[orchestratorSettings.mode];
 
   const workflowMode: ChatWorkflowMode = thread.orchestrator_enabled
@@ -300,8 +367,17 @@ export const ChatComposer = memo(function ChatComposer({
 
   const webSearchEnabled = thread.web_search_enabled ?? true;
   const browserEnabled = thread.browser_enabled ?? true;
-  const activeEffort = thread.effort || activeModelObj?.default_effort || "medium";
-  const activeEffortLabel = EFFORT_LABELS[activeEffort] ?? activeEffort;
+  const activeEffort = effortOptions.includes(thread.effort)
+    ? thread.effort
+    : activeModelObj?.default_effort ?? effortOptions[0];
+  const activeEffortLabel = activeEffort ? EFFORT_LABELS[activeEffort] ?? activeEffort : "";
+  const modelSpeeds = activeModelObj?.service_tiers ?? [];
+  const speedOptions = modelSpeeds.some((tier) => tier.id === DEFAULT_SPEED.id)
+    ? modelSpeeds
+    : [DEFAULT_SPEED, ...modelSpeeds];
+  const activeSpeed = speedOptions.find((tier) => tier.id === thread.service_tier)
+    ?? speedOptions.find((tier) => tier.id === activeModelObj?.default_service_tier)
+    ?? DEFAULT_SPEED;
 
   const handleProviderSelect = async (nextProvId: string) => {
     if (nextProvId === thread.provider) return;
@@ -311,6 +387,7 @@ export const ChatComposer = memo(function ChatComposer({
       provider: nextProvId,
       model: firstModel?.id ?? prov?.models.planner ?? "",
       effort: firstModel?.default_effort ?? "xhigh",
+      service_tier: "",
     });
   };
 
@@ -773,10 +850,14 @@ export const ChatComposer = memo(function ChatComposer({
                           ? cleanModelDisplayName(activeModelObj.label)
                           : thread.model || currentProvider?.display_name}
                       </span>
-                      <span className="hidden shrink-0 text-slate-400 sm:inline">
-                        {activeEffortLabel}
-                      </span>
-                      <Gauge className="hidden h-3.5 w-3.5 shrink-0 text-tide-amber/80 sm:inline" />
+                      {activeEffortLabel && (
+                        <>
+                          <span className="hidden shrink-0 text-slate-400 sm:inline">
+                            {activeEffortLabel}
+                          </span>
+                          <Gauge className="hidden h-3.5 w-3.5 shrink-0 text-tide-amber/80 sm:inline" />
+                        </>
+                      )}
                     </>
                   )}
                   <ChevronDown
@@ -842,19 +923,21 @@ export const ChatComposer = memo(function ChatComposer({
                       ) : (
                         <>
                           {/* Model List */}
-                          <div className="max-h-52 space-y-0.5 overflow-y-auto pr-0.5">
+                          <div className="max-h-[min(13rem,34dvh)] space-y-0.5 overflow-y-auto pr-0.5">
                             {modelOptions.map((m) => {
                               const isSelected = m.id === thread.model;
                               return (
                                 <button
                                   key={m.id}
                                   type="button"
+                                  aria-pressed={isSelected}
                                   onClick={() => {
+                                    if (isSelected) return;
                                     void onUpdateThread({
                                       model: m.id,
-                                      effort: m.default_effort || thread.effort,
+                                      effort: m.default_effort ?? thread.effort,
+                                      service_tier: "",
                                     });
-                                    setOpenMenu("none");
                                   }}
                                   className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
                                     isSelected
@@ -866,9 +949,11 @@ export const ChatComposer = memo(function ChatComposer({
                                     {cleanModelDisplayName(m.label)}
                                   </span>
                                   <span className="flex items-center gap-1.5 shrink-0">
-                                    <span className="rounded-md bg-abyss/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                                      {m.default_effort}
-                                    </span>
+                                    {(!m.supported_efforts || m.supported_efforts.length > 0) && m.default_effort && (
+                                      <span className="rounded-md bg-abyss/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                                        {m.default_effort}
+                                      </span>
+                                    )}
                                     {isSelected && (
                                       <Check className="h-3.5 w-3.5 text-tide-light" />
                                     )}
@@ -878,34 +963,34 @@ export const ChatComposer = memo(function ChatComposer({
                             })}
                           </div>
 
-                          {/* Effort Segmented Picker */}
-                          <div className="mt-2 border-t border-tide-light/10 pt-2">
-                            <div className="mb-1.5 flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                              <span>Esforço de raciocínio</span>
-                              <span className="font-mono text-tide-light">
-                                {activeEffort}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap gap-1">
-                              {effortOptions.map((eff) => {
-                                const selected = activeEffort === eff;
-                                return (
-                                  <button
-                                    key={eff}
-                                    type="button"
-                                    onClick={() => void onUpdateThread({ effort: eff })}
-                                    className={`flex-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
-                                      selected
-                                        ? "bg-tide-action/20 text-tide-glacial border border-tide-action/40"
-                                        : "bg-abyss/70 text-slate-400 border border-transparent hover:text-slate-200 hover:bg-elevated"
-                                    }`}
+                          {(effortOptions.length > 0 || speedOptions.length > 1) && (
+                            <div className="mt-2 space-y-2 border-t border-tide-light/10 px-1 pt-2">
+                              {effortOptions.length > 0 && (
+                                <ReasoningSlider
+                                  key={`${thread.id}:${thread.provider}:${thread.model}:${effortOptions.join(",")}`}
+                                  options={effortOptions}
+                                  effort={activeEffort ?? effortOptions[0]}
+                                  onCommit={(effort) => onUpdateThread({ effort })}
+                                />
+                              )}
+                              {speedOptions.length > 1 && (
+                                <div className="flex items-center justify-between gap-3 px-1 text-xs text-slate-400">
+                                  <label htmlFor={speedSelectId}>Velocidade</label>
+                                  <select
+                                    id={speedSelectId}
+                                    title={activeSpeed.description}
+                                    value={activeSpeed.id}
+                                    onChange={(event) => void onUpdateThread({ service_tier: event.currentTarget.value })}
+                                    className="max-w-[60%] rounded-md border border-tide-light/20 bg-abyss px-2 py-1 text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-tide-light"
                                   >
-                                    {eff}
-                                  </button>
-                                );
-                              })}
+                                    {speedOptions.map((tier) => (
+                                      <option key={tier.id} value={tier.id}>{tier.label}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
                             </div>
-                          </div>
+                          )}
                         </>
                       )}
                     </motion.div>

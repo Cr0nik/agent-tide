@@ -23,6 +23,9 @@ export interface ModelOption {
   id: string;
   label: string;
   default_effort?: string;
+  supported_efforts?: string[];
+  service_tiers?: { id: string; label: string; description?: string }[];
+  default_service_tier?: string | null;
 }
 
 export interface ProfileSpec {
@@ -317,6 +320,7 @@ export interface ChatThread {
   provider: string;
   model: string;
   effort: string;
+  service_tier?: string;
   dry_run: boolean;
   plan_mode: boolean;
   orchestrator_enabled: boolean;

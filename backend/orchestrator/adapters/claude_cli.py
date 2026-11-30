@@ -56,6 +56,7 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         allow_web_search: bool = False,
         allow_browser: bool = False,
         permission_mode: str = "",
+        service_tier: str = "",
         extra_dirs: list[Path] | None = None,
         image_paths: list[Path] | None = None,
     ) -> list[str]:
