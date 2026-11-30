@@ -1,5 +1,11 @@
 import type { ExecutionMode, ModelOption, ModelProfiles, ProviderInfo } from "./types";
 
+export const ORCHESTRATOR_MODE_LABELS: Record<ExecutionMode, string> = {
+  eco: "Eco",
+  standard: "Padrão",
+  power: "Máximo",
+};
+
 const EFFORT_LABELS: Record<string, string> = {
   none: "Nenhum",
   minimal: "Minimal",

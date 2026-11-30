@@ -24,6 +24,7 @@ import type {
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
+  ExecutionMode,
   GitDiffSummary,
   OrchestratorSettings,
   ProjectItem,
@@ -578,6 +579,7 @@ export default function App() {
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      orchestrator_mode?: ExecutionMode;
       permission_mode?: ChatPermissionMode;
       web_search_enabled?: boolean;
       browser_enabled?: boolean;
@@ -794,10 +796,6 @@ export default function App() {
 
   const handleToggleCollapse = useCallback(() => setSidebarCollapsed((c) => !c), []);
   const handleOpenAddProject = useCallback(() => setAddProjectModalOpen(true), []);
-  const handleOpenOrchestratorSettings = useCallback(
-    () => setActiveView("orchestrator_settings"),
-    []
-  );
   const handleCloseDrawer = useCallback(() => setInspectedProviderId(null), []);
   const handleRefreshCustomizationsDefault = useCallback(
     () => refreshCustomizations(settingsRef.current.default_project_dir),
@@ -884,7 +882,6 @@ export default function App() {
             onSelectBranchOnChat={handleSelectBranchOnChat}
             onCreateWorktreeOnChat={handleCreateWorktreeOnChat}
             onOpenAddProject={handleOpenAddProject}
-            onOpenOrchestratorSettings={handleOpenOrchestratorSettings}
             onInspectSubscription={setInspectedProviderId}
             onApproveRun={handleApproveRun}
             onAdjustRun={handleAdjustRun}

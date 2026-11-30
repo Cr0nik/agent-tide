@@ -329,6 +329,7 @@ export interface ChatThread {
   dry_run: boolean;
   plan_mode: boolean;
   orchestrator_enabled: boolean;
+  orchestrator_mode?: ExecutionMode | "";
   permission_mode?: ChatPermissionMode;
   web_search_enabled?: boolean;
   browser_enabled?: boolean;

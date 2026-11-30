@@ -340,6 +340,7 @@ def create_app(
             dry_run=body.dry_run,
             plan_mode=body.plan_mode,
             orchestrator_enabled=body.orchestrator_enabled,
+            orchestrator_mode=body.orchestrator_mode,
             permission_mode=body.permission_mode,
             web_search_enabled=body.web_search_enabled,
             browser_enabled=body.browser_enabled,

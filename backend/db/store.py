@@ -63,6 +63,10 @@ class StateStore:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN orchestrator_enabled INTEGER NOT NULL DEFAULT 0"
                 )
+            if "orchestrator_mode" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN orchestrator_mode TEXT NOT NULL DEFAULT ''"
+                )
             if "cli_session_id" not in cols:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN cli_session_id TEXT DEFAULT ''"
@@ -644,6 +648,7 @@ class StateStore:
             "dry_run",
             "plan_mode",
             "orchestrator_enabled",
+            "orchestrator_mode",
             "permission_mode",
             "web_search_enabled",
             "browser_enabled",

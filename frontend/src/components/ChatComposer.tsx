@@ -21,7 +21,6 @@ import {
   Minimize2,
   Paperclip,
   Plus,
-  Settings2,
   Shield,
   ShieldAlert,
   Sparkles,
@@ -32,11 +31,12 @@ import type {
   ChatAttachment,
   ChatPermissionMode,
   ChatThread,
+  ExecutionMode,
   OrchestratorSettings,
   ProjectItem,
   ProviderInfo,
 } from "../types";
-import { effortLabel, findModel, modelChoice, profileForMode, reasoningOptions, selectedEffort } from "../modelOptions";
+import { ORCHESTRATOR_MODE_LABELS, effortLabel, findModel, modelChoice, reasoningOptions, selectedEffort } from "../modelOptions";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { ReasoningSlider } from "./ui/ReasoningSlider";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
@@ -82,6 +82,7 @@ interface ChatComposerProps {
     dry_run?: boolean;
     plan_mode?: boolean;
     orchestrator_enabled?: boolean;
+    orchestrator_mode?: ExecutionMode;
     permission_mode?: ChatPermissionMode;
     web_search_enabled?: boolean;
     browser_enabled?: boolean;
@@ -90,7 +91,6 @@ interface ChatComposerProps {
   onSelectBranchOnChat: (branchName: string) => Promise<void>;
   onCreateWorktreeOnChat: (branchName: string) => Promise<void>;
   onOpenAddProject: () => void;
-  onOpenOrchestratorSettings: () => void;
 }
 
 const POPOVER_MOTION = {
@@ -189,16 +189,6 @@ function formatFileSize(sizeBytes: number): string {
   return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function shortModel(id: string): string {
-  return id
-    .replace("gemini-4-", "")
-    .replace("gemini-3.8-", "3.8-")
-    .replace("-xhigh", "")
-    .replace("-high", "")
-    .replace("-medium", "")
-    .replace("-low", "");
-}
-
 function cleanModelDisplayName(label: string): string {
   return label.replace(/\s*\((Low|Medium|High|Extra High|XHigh|Max)\)\s*$/i, "").trim();
 }
@@ -238,7 +228,6 @@ export const ChatComposer = memo(function ChatComposer({
   onSelectBranchOnChat,
   onCreateWorktreeOnChat,
   onOpenAddProject,
-  onOpenOrchestratorSettings,
 }: ChatComposerProps) {
   const [openMenu, setOpenMenu] = useState<
     "none" | "tools" | "model" | "workflow" | "permissions"
@@ -277,7 +266,7 @@ export const ChatComposer = memo(function ChatComposer({
     [modelOptions, thread.model]
   );
   const effortOptions = activeModelObj ? reasoningOptions(currentProvider, activeModelObj) : [];
-  const activeProfile = currentProvider && profileForMode(currentProvider, orchestratorSettings.mode, orchestratorSettings.model_profiles);
+  const profileMode = thread.orchestrator_mode || orchestratorSettings.mode;
 
   const workflowMode: ChatWorkflowMode = thread.orchestrator_enabled
     ? "orchestrator"
@@ -731,11 +720,11 @@ export const ChatComposer = memo(function ChatComposer({
                 </AnimatePresence>
               </div>
 
-              {/* Unified Provider + Model + Effort Selector */}
+              {/* Model selection or orchestrator profile */}
               <div className="relative min-w-0">
                 <button
                   type="button"
-                  aria-label="Selecionar provedor, modelo e esforço"
+                  aria-label={workflowMode === "orchestrator" ? "Selecionar perfil do Orquestrador" : "Selecionar provedor, modelo e esforço"}
                   aria-expanded={openMenu === "model"}
                   onClick={() =>
                     setOpenMenu((m) => (m === "model" ? "none" : "model"))
@@ -746,31 +735,20 @@ export const ChatComposer = memo(function ChatComposer({
                       : "text-slate-200 hover:bg-elevated/75 hover:text-slate-50"
                   }`}
                 >
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      currentProvider?.authenticated
-                        ? "bg-tide-ready shadow-[0_0_6px_rgba(94,234,212,0.55)]"
-                        : "bg-tide-amber"
-                    }`}
-                  />
                   {workflowMode === "orchestrator" ? (
-                    <span className="truncate font-medium">
-                      {currentProvider?.display_name ?? thread.provider}
-                      <span className="ml-1.5 font-normal text-slate-400">
-                        {orchestratorSettings.mode === "power"
-                          ? "Máximo"
-                          : orchestratorSettings.mode === "eco"
-                          ? "Eco"
-                          : "Padrão"}
-                        {activeProfile?.planner && activeProfile.executor
-                          ? ` · ${shortModel(activeProfile.planner.model)} → ${shortModel(
-                              activeProfile.executor.model
-                            )}`
-                          : ""}
-                      </span>
-                    </span>
+                    <>
+                      <Gauge className="h-3.5 w-3.5 shrink-0 text-tide-light" />
+                      <span className="truncate font-medium">{ORCHESTRATOR_MODE_LABELS[profileMode]}</span>
+                    </>
                   ) : (
                     <>
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          currentProvider?.authenticated
+                            ? "bg-tide-ready shadow-[0_0_6px_rgba(94,234,212,0.55)]"
+                            : "bg-tide-amber"
+                        }`}
+                      />
                       <span className="truncate font-medium text-slate-100">
                         {activeModelObj
                           ? cleanModelDisplayName(activeModelObj.label)
@@ -797,57 +775,59 @@ export const ChatComposer = memo(function ChatComposer({
                   {openMenu === "model" && (
                     <motion.div
                       {...POPOVER_MOTION}
-                      className={`absolute bottom-full left-0 z-[60] mb-2 w-[310px] p-2 ${POPOVER_SURFACE}`}
+                      className={`absolute bottom-full left-0 z-[60] mb-2 p-2 ${workflowMode === "orchestrator" ? "w-52" : "w-[310px]"} ${POPOVER_SURFACE}`}
                     >
-                      {/* Provider Tabs */}
-                      <div className="mb-2 grid grid-cols-3 gap-1 rounded-xl bg-abyss/80 p-1">
-                        {providers.map((p) => {
-                          const selected = p.provider === thread.provider;
-                          return (
+                      {workflowMode === "orchestrator" ? (
+                        <div role="group" aria-label="Perfil da próxima execução" className="flex gap-1">
+                          {(["eco", "standard", "power"] as const).map((mode) => (
                             <button
-                              key={p.provider}
+                              key={mode}
                               type="button"
-                              onClick={() => void handleProviderSelect(p.provider)}
-                              className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
-                                selected
-                                  ? "bg-elevated text-slate-50 shadow-sm"
-                                  : "text-slate-400 hover:text-slate-200"
+                              aria-pressed={profileMode === mode}
+                              onClick={() => {
+                                if (thread.orchestrator_mode !== mode) {
+                                  void onUpdateThread({ orchestrator_mode: mode });
+                                }
+                                setOpenMenu("none");
+                              }}
+                              className={`flex-1 rounded-lg px-2.5 py-2 text-xs font-medium transition-colors ${
+                                profileMode === mode
+                                  ? "bg-tide-action/20 text-tide-glacial"
+                                  : "text-slate-300 hover:bg-elevated/90 hover:text-slate-100"
                               }`}
                             >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  p.authenticated ? "bg-tide-ready" : "bg-tide-amber"
-                                }`}
-                              />
-                              <span className="truncate">{p.display_name}</span>
+                              {ORCHESTRATOR_MODE_LABELS[mode]}
                             </button>
-                          );
-                        })}
-                      </div>
-
-                      {workflowMode === "orchestrator" ? (
-                        <div className="space-y-2 px-1 py-1">
-                          <div className="rounded-xl border border-tide-light/15 bg-abyss/60 p-2.5 text-[11px] text-slate-300 leading-relaxed">
-                            No modo <span className="font-semibold text-tide-glacial">Orquestrador</span>, os modelos são gerenciados pelo perfil global (
-                            <span className="font-mono text-tide-light">
-                              {orchestratorSettings.mode}
-                            </span>
-                            ) com failover entre assinaturas.
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenu("none");
-                              onOpenOrchestratorSettings();
-                            }}
-                            className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-tide-light/15 bg-elevated px-3 py-2 text-xs font-medium text-tide-glacial hover:border-tide-action/40 transition-colors"
-                          >
-                            <Settings2 className="h-3.5 w-3.5" />
-                            Configurar perfil do Orquestrador
-                          </button>
+                          ))}
                         </div>
                       ) : (
                         <>
+                          {/* Provider Tabs */}
+                          <div className="mb-2 grid grid-cols-3 gap-1 rounded-xl bg-abyss/80 p-1">
+                            {providers.map((p) => {
+                              const selected = p.provider === thread.provider;
+                              return (
+                                <button
+                                  key={p.provider}
+                                  type="button"
+                                  onClick={() => void handleProviderSelect(p.provider)}
+                                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                                    selected
+                                      ? "bg-elevated text-slate-50 shadow-sm"
+                                      : "text-slate-400 hover:text-slate-200"
+                                  }`}
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 rounded-full ${
+                                      p.authenticated ? "bg-tide-ready" : "bg-tide-amber"
+                                    }`}
+                                  />
+                                  <span className="truncate">{p.display_name}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+
                           {/* Model List */}
                           <div className="max-h-[min(13rem,34dvh)] space-y-0.5 overflow-y-auto pr-0.5">
                             {modelOptions.map((m) => {

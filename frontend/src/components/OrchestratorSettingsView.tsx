@@ -15,7 +15,7 @@ import type {
   ProfileRole,
   ProviderInfo,
 } from "../types";
-import { findModel, modelChoice, profileForMode, reasoningOptions, selectedEffort } from "../modelOptions";
+import { ORCHESTRATOR_MODE_LABELS, findModel, modelChoice, profileForMode, reasoningOptions, selectedEffort } from "../modelOptions";
 import { ReasoningSlider } from "./ui/ReasoningSlider";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
 
@@ -31,22 +31,18 @@ interface OrchestratorSettingsViewProps {
 
 const MODE_CARDS: Array<{
   id: ExecutionMode;
-  title: string;
   tagline: string;
 }> = [
   {
     id: "power",
-    title: "Máximo",
     tagline: "Máxima qualidade para tarefas críticas",
   },
   {
     id: "standard",
-    title: "Padrão",
     tagline: "Equilíbrio entre inteligência e cota semanal",
   },
   {
     id: "eco",
-    title: "Eco",
     tagline: "Máxima economia de cota",
   },
 ];
@@ -217,7 +213,7 @@ export function OrchestratorSettingsView({
                   <div className="flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-100">
                       {card.id === "power" && <Zap className="h-3.5 w-3.5 text-tide-light" />}
-                      {card.title}
+                      {ORCHESTRATOR_MODE_LABELS[card.id]}
                     </span>
                     {active && (
                       <span className="flex h-5 w-5 items-center justify-center rounded-full bg-tide-action text-abyss">

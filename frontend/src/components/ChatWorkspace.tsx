@@ -16,6 +16,7 @@ import type {
   ChatMessage,
   ChatPermissionMode,
   ChatSnapshot,
+  ExecutionMode,
   GitDiffSummary,
   OrchestratorSettings,
   ProjectItem,
@@ -30,6 +31,7 @@ import {
   type SpeechRecognitionLike,
 } from "../voice";
 import { getChatColorSpec } from "../chatColors";
+import { ORCHESTRATOR_MODE_LABELS } from "../modelOptions";
 import { ChatComposer } from "./ChatComposer";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
 import { JarvisCallOverlay } from "./JarvisCallOverlay";
@@ -63,6 +65,7 @@ interface ChatWorkspaceProps {
     dry_run?: boolean;
     plan_mode?: boolean;
     orchestrator_enabled?: boolean;
+    orchestrator_mode?: ExecutionMode;
     permission_mode?: ChatPermissionMode;
     web_search_enabled?: boolean;
     browser_enabled?: boolean;
@@ -71,7 +74,6 @@ interface ChatWorkspaceProps {
   onSelectBranchOnChat: (branchName: string) => Promise<void>;
   onCreateWorktreeOnChat: (branchName: string) => Promise<void>;
   onOpenAddProject: () => void;
-  onOpenOrchestratorSettings: () => void;
   onInspectSubscription: (providerId: string) => void;
   onApproveRun: (note: string) => Promise<void>;
   onAdjustRun: (feedback: string) => Promise<void>;
@@ -318,7 +320,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   onSelectBranchOnChat,
   onCreateWorktreeOnChat,
   onOpenAddProject,
-  onOpenOrchestratorSettings,
   onInspectSubscription,
   onApproveRun,
   onAdjustRun,
@@ -729,6 +730,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const webSearchEnabled = thread.web_search_enabled ?? true;
   const browserEnabled = thread.browser_enabled ?? true;
 
+  const profileLabel = ORCHESTRATOR_MODE_LABELS[thread.orchestrator_mode || orchestratorSettings.mode];
   const thinkingLabel = thread.orchestrator_enabled
     ? "J.A.R.V.I.S está planejando e validando premissas..."
     : thread.plan_mode
@@ -860,7 +862,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 </h2>
                 <p className="text-sm text-slate-400">
                   {thread.orchestrator_enabled
-                    ? `Perfil ${orchestratorSettings.mode === "power" ? "Máximo" : orchestratorSettings.mode} · Crítica & Premissas, Checkpoints e Failover automático.`
+                    ? `Perfil ${profileLabel} · Crítica & Premissas, Checkpoints e Failover automático.`
                     : thread.plan_mode
                     ? "Planejamento somente leitura antes de editar arquivos."
                     : `Toque na esfera acima ou no ícone de ligação para falar em tempo real · ${currentProvider?.display_name ?? thread.provider} (${thread.model}).`}
@@ -962,9 +964,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                           }}
                         />
                       </div>
-                      <div className="font-mono text-[10px] text-slate-500">
-                        {thread.provider} · {thread.model} · {thread.effort || "medium"} · {thread.permission_mode || "turbo"}
-                      </div>
+                      {!thread.orchestrator_enabled && (
+                        <div className="font-mono text-[10px] text-slate-500">
+                          {thread.provider} · {thread.model} · {thread.effort || "medium"} · {thread.permission_mode || "turbo"}
+                        </div>
+                      )}
                     </div>
                   </motion.div>
                 )}
@@ -1025,7 +1029,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         onSelectBranchOnChat={onSelectBranchOnChat}
         onCreateWorktreeOnChat={onCreateWorktreeOnChat}
         onOpenAddProject={onOpenAddProject}
-        onOpenOrchestratorSettings={onOpenOrchestratorSettings}
       />
 
       {/* Full-Screen Fluid Holographic J.A.R.V.I.S Call Mode (locked Gemini 4 Neon High · OAuth Real) */}

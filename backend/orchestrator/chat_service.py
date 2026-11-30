@@ -459,6 +459,7 @@ class ChatService:
         # ---- Branch A: Orchestrator Mode ON -> Plan + Critique Gate inline inside this chat ----
         if use_orch:
             proj = effective_project_dir
+            mode = thread["orchestrator_mode"] or settings["mode"]
             order = list(settings["provider_order"])
             if use_provider in order:
                 order = [use_provider] + [p for p in order if p != use_provider]
@@ -467,7 +468,7 @@ class ChatService:
                 goal=user_payload_with_files,
                 project_dir=proj,
                 title=effective_user_text.splitlines()[0][:64],
-                mode=settings["mode"],
+                mode=mode,
                 cross_review=bool(settings["cross_review"]),
                 dry_run=bool(use_dry),
                 provider_order=order,
@@ -480,7 +481,7 @@ class ChatService:
                 [c for c in run_snap["critiques"] if c["kind"] == "unverified"]
             )
             mode_label = {"power": "Máximo", "standard": "Padrão", "eco": "Eco"}.get(
-                settings["mode"], settings["mode"]
+                mode, mode
             )
             reply_text = (
                 f"Plano gerado com {cp_count} checkpoints no perfil {mode_label} "
@@ -700,7 +701,7 @@ class ChatService:
         self,
         thread_id: str,
         *,
-        mode: str = "power",
+        mode: str | None = None,
         cross_review: bool = True,
         dry_run: bool = True,
     ) -> dict[str, Any]:
@@ -720,7 +721,7 @@ class ChatService:
             goal=goal,
             project_dir=project_dir,
             title=thread["title"],
-            mode=mode,
+            mode=mode or thread["orchestrator_mode"] or self.engine.get_orchestrator_settings()["mode"],
             cross_review=cross_review,
             dry_run=dry_run,
             provider_order=order,

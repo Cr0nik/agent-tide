@@ -101,6 +101,40 @@ def test_verified_power_profiles_and_effort_flags(tmp_path: Path) -> None:
     assert 'model_reasoning_effort="xhigh"' in cx_cmd
 
 
+def test_orchestrator_profile_is_saved_per_chat(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "profiles.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0)
+    client = TestClient(create_app(store=store, engine=engine))
+    settings = "/api/settings/orchestrator"
+    assert client.put(settings, json={"mode": "standard", "cross_review": False}).is_success
+
+    options = {"orchestrator_enabled": True, "dry_run": True, "project_dir": str(tmp_path)}
+    chosen = client.post("/api/chats", json=options).json()["thread"]
+    inherited = client.post("/api/chats", json=options).json()["thread"]
+    chosen_path = f"/api/chats/{chosen['id']}"
+    inherited_path = f"/api/chats/{inherited['id']}"
+    assert inherited["orchestrator_mode"] == ""
+    assert client.patch(chosen_path, json={"orchestrator_mode": "invalid"}).status_code == 422
+    assert client.patch(chosen_path, json={"orchestrator_mode": "eco"}).is_success
+    assert client.get(chosen_path).json()["thread"]["orchestrator_mode"] == "eco"
+
+    def send_chat(path: str) -> dict:
+        response = client.post(f"{path}/messages", json={"content": "Planejar validação de perfis"})
+        assert response.is_success
+        return response.json()["linked_run"]["run"]
+
+    eco_run = send_chat(chosen_path)
+    assert eco_run["mode"] == "eco"
+    assert send_chat(inherited_path)["mode"] == "standard"
+    assert client.get(settings).json()["mode"] == "standard"
+
+    assert client.patch(chosen_path, json={"orchestrator_mode": "power"}).is_success
+    assert store.get_run(eco_run["id"])["mode"] == "eco"
+    promoted = client.post(f"{chosen_path}/promote", json={"cross_review": False})
+    assert promoted.is_success
+    assert promoted.json()["run"]["mode"] == "power"
+
+
 def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     # Seed isolated fake home with a skill and an MCP config
     fake_home = tmp_path / "home"

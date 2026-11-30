@@ -178,6 +178,7 @@ export const api = {
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      orchestrator_mode?: ExecutionMode | "";
       permission_mode?: ChatPermissionMode;
       web_search_enabled?: boolean;
       browser_enabled?: boolean;
@@ -247,7 +248,7 @@ export const api = {
 
   promoteChat: (
     threadId: string,
-    payload: { mode: ExecutionMode; cross_review: boolean; dry_run: boolean }
+    payload: { mode?: ExecutionMode; cross_review: boolean; dry_run: boolean }
   ) =>
     req<RunSnapshot>(`/chats/${threadId}/promote`, {
       method: "POST",

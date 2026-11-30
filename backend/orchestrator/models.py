@@ -102,6 +102,7 @@ class UpdateChatRequest(BaseModel):
     dry_run: bool | None = None
     plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
+    orchestrator_mode: Literal["", "eco", "standard", "power"] | None = None
     permission_mode: str | None = Field(default=None, pattern="^(review|default|auto|turbo)$")
     web_search_enabled: bool | None = None
     browser_enabled: bool | None = None
@@ -186,7 +187,7 @@ class OrchestratorSettingsRequest(BaseModel):
 
 
 class PromoteChatRequest(BaseModel):
-    mode: str = Field(default="power", pattern="^(eco|standard|power)$")
+    mode: Literal["eco", "standard", "power"] | None = None
     cross_review: bool = True
     dry_run: bool = True
 
