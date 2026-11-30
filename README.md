@@ -1,5 +1,7 @@
 # Agent Tide
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude Code**, **ChatGPT / Codex**) operando **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, **leitura de cota real (5h/7d, ritmo e runway) nos 3 planos**, economia de tokens unificada (`5/5`), Critique Gate anti-alucinação, Handoff MCP via SQLite WAL, failover com `git stash` + cooldown de 5h, **Conversas Normais**, **Projetos por Branch/Worktree**, **Voz J.A.R.V.I.S** e **Central de Customizações**.
 
 > **Novo por aqui?** Leia o **[Manual Completo com Prints (`docs/MANUAL.md`)](docs/MANUAL.md)** explicando cada aba, como ler a cota real dos 3 planos e as melhores práticas de uso.
@@ -73,3 +75,11 @@ O Agent Tide **nunca** solicita ou usa API keys pagas e remove qualquer `*_API_K
 ```powershell
 .\.venv\Scripts\pytest.exe backend/tests -v
 ```
+
+---
+
+## Licença
+
+Distribuído sob a licença **MIT**. Consulte o arquivo [LICENSE](LICENSE) para mais detalhes.
+
+Copyright © 2026 [Cr0nik](https://github.com/Cr0nik).
