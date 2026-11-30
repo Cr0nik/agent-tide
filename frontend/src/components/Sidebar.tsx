@@ -9,6 +9,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Settings,
   SlidersHorizontal,
   Trash2,
   Waves,
@@ -17,12 +18,13 @@ import {
 } from "lucide-react";
 import type { ChatThread, ProjectItem, ProviderInfo } from "../types";
 
-export type ActiveView = "chat" | "orchestrator_settings" | "customizations";
+export type ActiveView = "chat" | "orchestrator_settings" | "customizations" | "settings";
 
 interface SidebarProps {
   collapsed: boolean;
   activeView: ActiveView;
   activeChatId: string | null;
+  userName?: string;
   projects: ProjectItem[];
   discoveredProjects: Array<{ name: string; path: string }>;
   threads: ChatThread[];
@@ -69,6 +71,7 @@ export function Sidebar({
   collapsed,
   activeView,
   activeChatId,
+  userName = "",
   projects,
   discoveredProjects,
   threads,
@@ -165,6 +168,19 @@ export function Sidebar({
           <SlidersHorizontal className="h-4 w-4" />
         </button>
 
+        <button
+          type="button"
+          onClick={() => onSelectView("settings")}
+          className={`rounded-xl p-2.5 transition-colors ${
+            activeView === "settings"
+              ? "bg-elevated text-tide-light border border-tide-light/25"
+              : "text-slate-400 hover:bg-elevated/60 hover:text-slate-200"
+          }`}
+          title="Configurações"
+        >
+          <Settings className="h-4 w-4" />
+        </button>
+
         <div className="mt-auto flex flex-col gap-2 pb-1">
           {providers.map((p) => (
             <button
@@ -252,6 +268,24 @@ export function Sidebar({
             </span>
             <span className="font-mono text-[10px] text-slate-500">
               {skillsCount} · {mcpsCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectView("settings")}
+            className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+              activeView === "settings"
+                ? "bg-elevated text-tide-glacial border border-tide-light/20"
+                : "text-slate-300 hover:bg-elevated/60 border border-transparent"
+            }`}
+          >
+            <span className="inline-flex items-center gap-2.5">
+              <Settings className="h-3.5 w-3.5 text-tide-light" />
+              Configurações
+            </span>
+            <span className="max-w-[78px] truncate text-[10px] text-slate-500">
+              {userName || "Perfil"}
             </span>
           </button>
         </nav>

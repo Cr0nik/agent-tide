@@ -33,6 +33,7 @@ from backend.orchestrator.engine import OrchestratorEngine
 from backend.orchestrator.models import (
     AddProjectRequest,
     AdjustPlanRequest,
+    AppSettingsUpdateRequest,
     ApproveRunRequest,
     CreateChatRequest,
     CreateRunRequest,
@@ -53,6 +54,7 @@ from backend.orchestrator.voice import (
     VOICE_PRESETS,
     build_jarvis_greeting,
     build_jarvis_voice_prompt,
+    clear_tts_cache,
     detect_voice_capabilities,
     stream_agy_voice_turn,
     synthesize_speech_mp3,
@@ -407,6 +409,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="Skill não encontrada ou fora das pastas autorizadas.")
         return detail
 
+    # ---- Persistent Local User Profile & App Settings ----
+    @app.get("/api/settings/app")
+    def get_app_settings() -> dict[str, Any]:
+        return state_store.get_app_settings()
+
+    @app.put("/api/settings/app")
+    def put_app_settings(body: AppSettingsUpdateRequest) -> dict[str, Any]:
+        patch = body.model_dump(exclude_none=True)
+        updated = state_store.update_app_settings(patch)
+        if "voice_pronunciation" in patch or "voice_custom_greeting" in patch or "user_name" in patch:
+            clear_tts_cache()
+        return updated
+
     # ---- J.A.R.V.I.S Voice: Local STT (CPU/GPU), Neural TTS & Real-Time Streaming Call Turn ----
     @app.get("/api/voice/presets")
     def list_voice_presets() -> dict[str, Any]:
@@ -418,19 +433,38 @@ def create_app(
 
     @app.post("/api/voice/warmup")
     async def voice_warmup(body: VoiceWarmupRequest) -> dict[str, Any]:
+        user_cfg = state_store.get_app_settings()
         result = await asyncio.to_thread(warmup_voice_engine, body.compute_mode)
-        # Pre-cache opening greeting MP3 in background so Call Mode speaks immediately
-        greeting = build_jarvis_greeting(body.project_name)
+        # Pre-cache opening greeting MP3 with user's name & pronunciation so Call Mode speaks immediately
+        greeting = build_jarvis_greeting(
+            body.project_name,
+            user_name=user_cfg.get("user_name", ""),
+            custom_greeting=user_cfg.get("voice_custom_greeting", ""),
+        )
         try:
-            await synthesize_speech_mp3(greeting, preset_id=body.preset_id)
+            await synthesize_speech_mp3(
+                greeting,
+                preset_id=body.preset_id,
+                pronunciation=user_cfg.get("voice_pronunciation", "Javis"),
+            )
         except Exception:
             pass
         return {**result, "greeting": greeting}
 
     @app.post("/api/voice/tts")
     async def voice_tts(body: VoiceTTSRequest) -> Response:
+        user_cfg = state_store.get_app_settings()
+        pronunciation = (
+            body.pronunciation
+            if body.pronunciation is not None and body.pronunciation.strip()
+            else user_cfg.get("voice_pronunciation", "Javis")
+        )
         try:
-            mp3_bytes, _ = await synthesize_speech_mp3(body.text, preset_id=body.preset_id)
+            mp3_bytes, _ = await synthesize_speech_mp3(
+                body.text,
+                preset_id=body.preset_id,
+                pronunciation=pronunciation,
+            )
             if not mp3_bytes:
                 raise HTTPException(status_code=400, detail="Texto vazio para síntese de voz.")
             return Response(content=mp3_bytes, media_type="audio/mpeg")
@@ -505,11 +539,15 @@ def create_app(
             if proj_dir_str and Path(proj_dir_str).exists()
             else chats._get_lightweight_chat_cwd()
         )
+        user_cfg = state_store.get_app_settings()
         prompt = build_jarvis_voice_prompt(
             body.content,
             is_first_turn=is_first,
             project_name=proj_name,
             branch_name=thread.get("branch_name") or "",
+            user_name=user_cfg.get("user_name", ""),
+            user_role=user_cfg.get("user_role", ""),
+            user_context=user_cfg.get("user_context", ""),
         )
 
         async def sse_gen() -> AsyncIterator[str]:
@@ -626,10 +664,20 @@ def create_app(
 
         def _prewarm_voice_bg() -> None:
             try:
-                warmup_voice_engine("auto")
+                user_cfg = state_store.get_app_settings()
+                mode = str(user_cfg.get("voice_engine_mode") or "browser")
+                # Only load local Whisper at boot if user selected CPU/GPU local mode (0% CPU in browser mode!)
+                if mode in {"cpu", "gpu"}:
+                    warmup_voice_engine(mode)
+                greeting = build_jarvis_greeting(
+                    user_name=user_cfg.get("user_name", ""),
+                    custom_greeting=user_cfg.get("voice_custom_greeting", ""),
+                )
                 asyncio.run(
                     synthesize_speech_mp3(
-                        build_jarvis_greeting(), preset_id="jarvis_pt"
+                        greeting,
+                        preset_id=user_cfg.get("voice_preset_id", "jarvis_pt"),
+                        pronunciation=user_cfg.get("voice_pronunciation", "Javis"),
                     )
                 )
             except Exception:

@@ -200,13 +200,26 @@ class ChatService:
         # ---- Branch B: Direct Conversation Mode (NO /plan mode; reuse CLI session for prompt cache) ----
         is_normal_chat = thread["kind"] == "normal"
         prev_session_id = (thread.get("cli_session_id") or "") if thread["provider"] == use_provider else ""
+        app_settings = self.store.get_app_settings()
+        profile_bits: list[str] = []
+        if app_settings.get("user_name"):
+            profile_bits.append(f"Nome: {app_settings['user_name']}")
+        if app_settings.get("user_role"):
+            profile_bits.append(f"Papel: {app_settings['user_role']}")
+        if app_settings.get("user_context"):
+            profile_bits.append(f"Contexto: {str(app_settings['user_context']).strip()[:600]}")
+        profile_prefix = (
+            f"[Perfil do usuário — {' | '.join(profile_bits)}]\n"
+            if (profile_bits and not prev_session_id and len(existing_msgs) == 0)
+            else ""
+        )
 
         if prev_session_id:
             # Continuing existing CLI session -> send ONLY the new message (hits prompt cache!)
             prompt = content
         elif is_normal_chat:
             # Cold normal chat: keep prompt ultra-lean (zero coding/repo bloat)
-            prompt = content
+            prompt = f"{profile_prefix}{content}"
         else:
             history = self.store.list_chat_messages(thread_id)[-6:]
             ctx_header = (
@@ -216,13 +229,13 @@ class ChatService:
                 else ""
             )
             if len(history) <= 1:
-                prompt = f"{ctx_header}{content}"
+                prompt = f"{profile_prefix}{ctx_header}{content}"
             else:
                 transcript = "\n".join(
                     f"{'Usuário' if m['role'] == 'user' else 'Assistente'}: {m['content']}"
                     for m in history
                 )
-                prompt = f"{ctx_header}{transcript}"
+                prompt = f"{profile_prefix}{ctx_header}{transcript}"
 
         usage_tokens = {
             "input_tokens": 0,

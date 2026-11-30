@@ -270,12 +270,14 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     assert "gpu" in caps["modes"]
 
     g_plain = build_jarvis_greeting()
-    g_proj = build_jarvis_greeting("agent-tide")
+    g_proj = build_jarvis_greeting("agent-tide", user_name="Alex")
     assert "J.A.R.V.I.S" in g_plain and "fazer agora" in g_plain
-    assert "agent-tide" in g_proj
+    assert "Alex" in g_proj and "agent-tide" in g_proj
 
-    p_first = build_jarvis_voice_prompt("Quero revisar a API", is_first_turn=True)
-    assert "NÃO consulte" in p_first
+    p_first = build_jarvis_voice_prompt(
+        "Quero revisar a API", is_first_turn=True, user_name="Alex", user_role="Dev"
+    )
+    assert "NÃO consulte" in p_first and "Alex" in p_first
 
     empty_stt = client.post(
         "/api/voice/transcribe",
@@ -293,5 +295,38 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     assert corrupt_stt.status_code == 200
     assert corrupt_stt.json()["text"] == ""
 
-    cleaned = clean_text_for_speech("**J.A.R.V.I.S** pronto: `ok` ```print(1)```")
-    assert "**" not in cleaned and "```" not in cleaned and "J.A.R.V.I.S" in cleaned
+    # Spoken TTS cleaner must turn dotted `J.A.R.V.I.S` into smooth `Javis` (never spell dots!)
+    cleaned = clean_text_for_speech("**J.A.R.V.I.S** online: `ok` ```print(1)```")
+    assert "**" not in cleaned and "```" not in cleaned
+    assert "J.A.R.V.I.S" not in cleaned and "Javis" in cleaned
+
+    # 7. Persistent User Profile & App Settings API + Zero-CPU browser voice warmup
+    s0 = client.get("/api/settings/app")
+    assert s0.status_code == 200
+    assert s0.json()["voice_pronunciation"] == "Javis"
+    assert s0.json()["chat_width"] == "wide"
+
+    s1 = client.put(
+        "/api/settings/app",
+        json={
+            "user_name": "Alex",
+            "user_role": "Arquiteto",
+            "user_context": "Prefiro respostas diretas em PT-BR.",
+            "voice_engine_mode": "browser",
+            "voice_pronunciation": "Javis",
+            "chat_width": "full",
+            "composer_height": 220,
+        },
+    )
+    assert s1.status_code == 200
+    assert s1.json()["user_name"] == "Alex"
+    assert s1.json()["chat_width"] == "full"
+    assert s1.json()["composer_height"] == 220
+
+    warm_browser = client.post(
+        "/api/voice/warmup",
+        json={"compute_mode": "browser", "preset_id": "jarvis_pt"},
+    )
+    assert warm_browser.status_code == 200
+    assert warm_browser.json()["actual_device"] == "browser"
+    assert "Alex" in warm_browser.json()["greeting"]

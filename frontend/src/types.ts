@@ -260,6 +260,23 @@ export interface McpItem {
   is_economy_core: boolean;
 }
 
+export type VoiceEngineMode = "browser" | "cpu" | "gpu";
+export type ChatWidthMode = "comfortable" | "wide" | "full";
+
+export interface AppUserSettings {
+  user_name: string;
+  user_role: string;
+  user_context: string;
+  voice_engine_mode: VoiceEngineMode;
+  voice_preset_id: string;
+  voice_pronunciation: string;
+  voice_custom_greeting: string;
+  voice_cinematic_dsp: boolean;
+  chat_width: ChatWidthMode;
+  composer_height: number;
+  default_dry_run: boolean;
+}
+
 export interface CustomizationsOverview {
   skills: SkillItem[];
   mcps: McpItem[];

@@ -123,6 +123,7 @@ class CreateWorktreeRequest(BaseModel):
 class VoiceTTSRequest(BaseModel):
     text: str = Field(..., min_length=1)
     preset_id: str = Field(default="jarvis_pt")
+    pronunciation: str | None = None
 
 
 class VoiceCallTurnRequest(BaseModel):
@@ -131,9 +132,23 @@ class VoiceCallTurnRequest(BaseModel):
 
 
 class VoiceWarmupRequest(BaseModel):
-    compute_mode: str = Field(default="auto", pattern="^(auto|cpu|gpu)$")
+    compute_mode: str = Field(default="auto", pattern="^(auto|browser|cpu|gpu)$")
     preset_id: str = Field(default="jarvis_pt")
     project_name: str = Field(default="")
+
+
+class AppSettingsUpdateRequest(BaseModel):
+    user_name: str | None = None
+    user_role: str | None = None
+    user_context: str | None = None
+    voice_engine_mode: str | None = Field(default=None, pattern="^(browser|cpu|gpu)$")
+    voice_preset_id: str | None = None
+    voice_pronunciation: str | None = None
+    voice_custom_greeting: str | None = None
+    voice_cinematic_dsp: bool | None = None
+    chat_width: str | None = Field(default=None, pattern="^(comfortable|wide|full)$")
+    composer_height: int | None = Field(default=None, ge=84, le=600)
+    default_dry_run: bool | None = None
 
 
 class OrchestratorSettingsRequest(BaseModel):

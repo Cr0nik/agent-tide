@@ -7,6 +7,29 @@ export interface VoicePreset {
 }
 
 export type VoiceComputeMode = "cpu" | "gpu";
+export type VoiceEngineMode = "browser" | "cpu" | "gpu";
+
+export function buildGreetingPreview(options: {
+  projectName?: string;
+  userName?: string;
+  customGreeting?: string;
+}): string {
+  const cleanUser = (options.userName ?? "").trim();
+  const cleanProj = (options.projectName ?? "").trim();
+  const cleanCustom = (options.customGreeting ?? "").trim();
+  if (cleanCustom) {
+    return cleanCustom
+      .replace(/\{nome\}/g, cleanUser || "senhor")
+      .replace(/\{projeto\}/g, cleanProj)
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  const salutation = cleanUser ? `Olá, ${cleanUser}` : "Olá, senhor";
+  if (cleanProj) {
+    return `${salutation}. J.A.R.V.I.S online no projeto ${cleanProj}. O que gostaria de fazer agora?`;
+  }
+  return `${salutation}. J.A.R.V.I.S online. O que gostaria de fazer agora?`;
+}
 
 export interface VoiceModeSpec {
   id: VoiceComputeMode;
@@ -123,7 +146,7 @@ export async function fetchVoiceCapabilities(): Promise<VoiceCapabilities> {
 }
 
 export async function warmupVoice(
-  computeMode: "auto" | VoiceComputeMode = "auto",
+  computeMode: "auto" | VoiceEngineMode = "auto",
   presetId = "jarvis_pt",
   projectName = ""
 ): Promise<WarmupResult> {
@@ -351,13 +374,23 @@ export async function playJarvisSpeech(
   text: string,
   options: {
     presetId?: string;
+    pronunciation?: string;
+    cinematicDsp?: boolean;
     onLevel?: (level: number) => void;
     onEnd?: () => void;
   } = {}
 ): Promise<SpeechPlaybackHandle> {
-  const { presetId = "jarvis_pt", onLevel, onEnd } = options;
+  const {
+    presetId = "jarvis_pt",
+    pronunciation,
+    cinematicDsp = true,
+    onLevel,
+    onEnd,
+  } = options;
   const queue = new JarvisSpeechQueue({
     presetId,
+    pronunciation,
+    cinematicDsp,
     onLevel,
     onIdle: onEnd,
   });
@@ -379,6 +412,8 @@ interface QueuedSentence {
  */
 export class JarvisSpeechQueue {
   private presetId: string;
+  private pronunciation?: string;
+  private cinematicDsp: boolean;
   private onLevel?: (level: number) => void;
   private onStart?: () => void;
   private onIdle?: () => void;
@@ -397,11 +432,15 @@ export class JarvisSpeechQueue {
 
   constructor(options: {
     presetId?: string;
+    pronunciation?: string;
+    cinematicDsp?: boolean;
     onLevel?: (level: number) => void;
     onStart?: () => void;
     onIdle?: () => void;
   }) {
     this.presetId = options.presetId ?? "jarvis_pt";
+    this.pronunciation = options.pronunciation;
+    this.cinematicDsp = options.cinematicDsp ?? true;
     this.onLevel = options.onLevel;
     this.onStart = options.onStart;
     this.onIdle = options.onIdle;
@@ -414,7 +453,15 @@ export class JarvisSpeechQueue {
     if (!this.audioCtx || this.audioCtx.state === "closed") {
       const Ctx = getAudioContextCtor();
       this.audioCtx = new Ctx();
-      this.graph = buildJarvisAudioGraph(this.audioCtx);
+      if (this.cinematicDsp) {
+        this.graph = buildJarvisAudioGraph(this.audioCtx);
+      } else {
+        const analyser = this.audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.75;
+        analyser.connect(this.audioCtx.destination);
+        this.graph = { input: analyser, analyser };
+      }
     }
     if (this.audioCtx.state === "suspended") {
       this.audioCtx.resume().catch(() => {});
@@ -428,12 +475,17 @@ export class JarvisSpeechQueue {
 
     const signal = this.abortCtrl.signal;
     const presetId = this.presetId;
+    const pronunciation = this.pronunciation;
 
     // Immediately kick off TTS synthesis in parallel so audio is ready before previous sentence ends
     const fetchPromise = fetch("/api/voice/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: trimmed, preset_id: presetId }),
+      body: JSON.stringify({
+        text: trimmed,
+        preset_id: presetId,
+        ...(pronunciation ? { pronunciation } : {}),
+      }),
       signal,
     })
       .then((res) => (res.ok ? res.arrayBuffer() : null))

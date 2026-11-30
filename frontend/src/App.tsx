@@ -3,10 +3,12 @@ import { api, subscribeTideEvents } from "./api";
 import { ChatWorkspace } from "./components/ChatWorkspace";
 import { CustomizationsView } from "./components/CustomizationsView";
 import { OrchestratorSettingsView } from "./components/OrchestratorSettingsView";
+import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
 import type {
+  AppUserSettings,
   BranchInfo,
   ChatSnapshot,
   ChatThread,
@@ -26,6 +28,20 @@ const DEFAULT_SETTINGS: OrchestratorSettings = {
   provider_order: ["gemini", "claude", "codex"],
 };
 
+const DEFAULT_APP_SETTINGS: AppUserSettings = {
+  user_name: "",
+  user_role: "",
+  user_context: "",
+  voice_engine_mode: "browser",
+  voice_preset_id: "jarvis_pt",
+  voice_pronunciation: "Javis",
+  voice_custom_greeting: "",
+  voice_cinematic_dsp: true,
+  chat_width: "wide",
+  composer_height: 116,
+  default_dry_run: false,
+};
+
 export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
@@ -33,6 +49,7 @@ export default function App() {
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [settings, setSettings] = useState<OrchestratorSettings>(DEFAULT_SETTINGS);
+  const [appSettings, setAppSettings] = useState<AppUserSettings>(DEFAULT_APP_SETTINGS);
   const [sseConnected, setSseConnected] = useState(false);
 
   const [projects, setProjects] = useState<ProjectItem[]>([]);
@@ -115,16 +132,18 @@ export default function App() {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [health, prov, orchCfg, chatsRes, projRes] = await Promise.all([
+      const [health, prov, orchCfg, userCfg, chatsRes, projRes] = await Promise.all([
         api.health(),
         api.getProviders(false),
         api.getOrchestratorSettings(),
+        api.getAppSettings().catch(() => DEFAULT_APP_SETTINGS),
         api.listChats(),
         api.listProjects(),
       ]);
       const dir = orchCfg.default_project_dir || health.default_project_dir;
       setProviders(prov.providers);
       setSettings({ ...orchCfg, default_project_dir: dir });
+      setAppSettings({ ...DEFAULT_APP_SETTINGS, ...userCfg });
       setThreads(chatsRes.threads);
       setProjects(projRes.projects);
       setDiscoveredProjects(projRes.discovered);
@@ -139,7 +158,7 @@ export default function App() {
         const created = await api.createChat({
           kind: "normal",
           provider: prov.providers[0]?.provider ?? "gemini",
-          dry_run: orchCfg.dry_run,
+          dry_run: userCfg.default_dry_run,
           plan_mode: false,
           orchestrator_enabled: false,
         });
@@ -243,13 +262,27 @@ export default function App() {
     setProviders(res.providers);
   };
 
+  // ---- User Profile & App Settings ----
+  const handleSaveAppSettings = async (patch: Partial<AppUserSettings>) => {
+    const optimistic = { ...appSettings, ...patch };
+    setAppSettings(optimistic);
+    try {
+      const saved = await api.updateAppSettings(patch);
+      setAppSettings({ ...DEFAULT_APP_SETTINGS, ...saved });
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Erro ao salvar configurações."
+      );
+    }
+  };
+
   // ---- Chat & Branch / Worktree Actions ----
   const handleNewNormalChat = async () => {
     setErrorBanner(null);
     const created = await api.createChat({
       kind: "normal",
       provider: providers[0]?.provider ?? "gemini",
-      dry_run: settings.dry_run,
+      dry_run: appSettings.default_dry_run,
       plan_mode: false,
       orchestrator_enabled: false,
     });
@@ -273,7 +306,7 @@ export default function App() {
       project_dir: projectPath,
       branch_name: curBranch,
       provider: providers[0]?.provider ?? "gemini",
-      dry_run: settings.dry_run,
+      dry_run: appSettings.default_dry_run,
       plan_mode: false,
       orchestrator_enabled: false,
     });
@@ -486,6 +519,7 @@ export default function App() {
         collapsed={sidebarCollapsed}
         activeView={activeView}
         activeChatId={activeChat?.thread.id ?? null}
+        userName={appSettings.user_name}
         projects={projects}
         discoveredProjects={discoveredProjects}
         threads={threads}
@@ -527,12 +561,14 @@ export default function App() {
             providers={providers}
             projects={projects}
             orchestratorSettings={settings}
+            appSettings={appSettings}
             branchInfo={branchInfo}
             sseConnected={sseConnected}
             diffSummary={diffSummary}
             busy={busy}
             onSendMessage={handleSendChatMessage}
             onRefreshAfterVoiceTurn={handleRefreshAfterVoiceTurn}
+            onUpdateAppSettings={handleSaveAppSettings}
             onUpdateThread={handleUpdateChat}
             onSelectProjectOnChat={handleSelectProjectOnChat}
             onSelectBranchOnChat={handleSelectBranchOnChat}
@@ -565,6 +601,13 @@ export default function App() {
             projectDir={settings.default_project_dir}
             onRefresh={() => refreshCustomizations(settings.default_project_dir)}
             onPropagateAll={() => handleRevalidate(undefined, false)}
+          />
+        )}
+
+        {activeView === "settings" && (
+          <SettingsView
+            settings={appSettings}
+            onSaveSettings={handleSaveAppSettings}
           />
         )}
       </div>

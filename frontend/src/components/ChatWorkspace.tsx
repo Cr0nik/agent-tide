@@ -3,9 +3,12 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   AudioLines,
   GitBranch,
+  GripHorizontal,
   Loader2,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Send,
   Settings2,
   Sparkles,
@@ -14,6 +17,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import type {
+  AppUserSettings,
   BranchInfo,
   ChatSnapshot,
   GitDiffSummary,
@@ -22,12 +26,12 @@ import type {
   ProviderInfo,
 } from "../types";
 import {
-  fetchVoiceCapabilities,
   getPreferredAudioMimeType,
+  getSpeechRecognitionCtor,
   playJarvisSpeech,
   transcribeAudioBlob,
   type SpeechPlaybackHandle,
-  type VoiceComputeMode,
+  type SpeechRecognitionLike,
 } from "../voice";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
@@ -44,12 +48,14 @@ interface ChatWorkspaceProps {
   providers: ProviderInfo[];
   projects: ProjectItem[];
   orchestratorSettings: OrchestratorSettings;
+  appSettings: AppUserSettings;
   branchInfo: BranchInfo | null;
   sseConnected: boolean;
   diffSummary: GitDiffSummary | null;
   busy: boolean;
   onSendMessage: (content: string) => Promise<string | null>;
   onRefreshAfterVoiceTurn: () => Promise<void>;
+  onUpdateAppSettings: (patch: Partial<AppUserSettings>) => Promise<void>;
   onUpdateThread: (patch: {
     kind?: "normal" | "project_branch";
     project_dir?: string;
@@ -106,12 +112,14 @@ export function ChatWorkspace({
   providers,
   projects,
   orchestratorSettings,
+  appSettings,
   branchInfo,
   sseConnected,
   diffSummary,
   busy,
   onSendMessage,
   onRefreshAfterVoiceTurn,
+  onUpdateAppSettings,
   onUpdateThread,
   onSelectProjectOnChat,
   onSelectBranchOnChat,
@@ -130,30 +138,72 @@ export function ChatWorkspace({
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [thinkingElapsed, setThinkingElapsed] = useState(0);
 
-  // Voice & Dictation state (local faster-whisper CPU/GPU — zero API key, works in all webviews)
+  // Resizable prompt composer height (drag top edge upward for huge prompts!)
+  const [composerHeight, setComposerHeight] = useState<number>(
+    appSettings.composer_height || 116
+  );
+  const [resizingComposer, setResizingComposer] = useState(false);
+
+  // Voice & Dictation state (supports Zero-CPU Browser Speech + CPU INT8 / GPU CUDA)
   const [dictating, setDictating] = useState(false);
   const [transcribingDictation, setTranscribingDictation] = useState(false);
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [callOpen, setCallOpen] = useState(false);
-  const [voicePresetId, setVoicePresetId] = useState("jarvis_pt");
-  const [voiceComputeMode, setVoiceComputeMode] = useState<VoiceComputeMode>("cpu");
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement | null>(null);
+  const browserDictationRef = useRef<SpeechRecognitionLike | null>(null);
   const dictationRecorderRef = useRef<MediaRecorder | null>(null);
   const dictationStreamRef = useRef<MediaStream | null>(null);
   const dictationChunksRef = useRef<Blob[]>([]);
   const playbackRef = useRef<SpeechPlaybackHandle | null>(null);
   const { thread, messages, linked_run } = snapshot;
 
-  // Detect host CUDA vs CPU once in background so voice defaults to fastest available local mode
   useEffect(() => {
-    void fetchVoiceCapabilities()
-      .then((caps) => {
-        setVoiceComputeMode(caps.recommended_mode);
-      })
-      .catch(() => {});
-  }, []);
+    if (!resizingComposer && appSettings.composer_height) {
+      setComposerHeight(appSettings.composer_height);
+    }
+  }, [appSettings.composer_height, resizingComposer]);
+
+  const chatWidthClass =
+    appSettings.chat_width === "full"
+      ? "max-w-none"
+      : appSettings.chat_width === "comfortable"
+      ? "max-w-4xl"
+      : "max-w-6xl";
+
+  const isExpandedComposer = composerHeight >= 260;
+
+  const handleComposerDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = composerHeight;
+    const maxH = Math.min(600, Math.max(320, Math.round(window.innerHeight * 0.62)));
+    let latestH = startHeight;
+    setResizingComposer(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const deltaY = startY - ev.clientY;
+      latestH = Math.max(84, Math.min(maxH, Math.round(startHeight + deltaY)));
+      setComposerHeight(latestH);
+    };
+    const onUp = () => {
+      setResizingComposer(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      void onUpdateAppSettings({ composer_height: latestH });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const handleToggleExpandComposer = () => {
+    const nextH = isExpandedComposer
+      ? 116
+      : Math.min(460, Math.max(300, Math.round(window.innerHeight * 0.45)));
+    setComposerHeight(nextH);
+    void onUpdateAppSettings({ composer_height: nextH });
+  };
 
   const currentProvider =
     providers.find((p) => p.provider === thread.provider) ?? providers[0];
@@ -187,6 +237,11 @@ export function ChatWorkspace({
   useEffect(() => {
     return () => {
       try {
+        browserDictationRef.current?.abort();
+      } catch {
+        // ignore
+      }
+      try {
         if (dictationRecorderRef.current?.state === "recording") {
           dictationRecorderRef.current.stop();
         }
@@ -213,6 +268,14 @@ export function ChatWorkspace({
   };
 
   const stopDictation = (discard = false) => {
+    if (browserDictationRef.current) {
+      try {
+        browserDictationRef.current.stop();
+      } catch {
+        // ignore
+      }
+      browserDictationRef.current = null;
+    }
     const rec = dictationRecorderRef.current;
     if (rec && rec.state === "recording") {
       if (discard) {
@@ -233,13 +296,7 @@ export function ChatWorkspace({
     setDictating(false);
   };
 
-  const handleToggleDictation = async () => {
-    setDictationError(null);
-    if (dictating) {
-      stopDictation(false);
-      return;
-    }
-    if (transcribingDictation) return;
+  const startLocalRecorderDictation = async () => {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       setDictationError("Microfone indisponível neste ambiente.");
       return;
@@ -276,9 +333,10 @@ export function ChatWorkspace({
         if (blob.size < 500) return;
 
         setTranscribingDictation(true);
-        const lang = voicePresetId.startsWith("jarvis_en") ? "en" : "pt";
+        const lang = appSettings.voice_preset_id.startsWith("jarvis_en") ? "en" : "pt";
+        const localMode = appSettings.voice_engine_mode === "gpu" ? "gpu" : "cpu";
         void transcribeAudioBlob(blob, {
-          computeMode: voiceComputeMode,
+          computeMode: localMode,
           language: lang,
         })
           .then((res) => {
@@ -305,6 +363,65 @@ export function ChatWorkspace({
     }
   };
 
+  const handleToggleDictation = async () => {
+    setDictationError(null);
+    if (dictating) {
+      stopDictation(false);
+      return;
+    }
+    if (transcribingDictation) return;
+
+    // Zero-CPU Browser Cloud mode first when configured, with automatic fallback to local CPU INT8
+    if (appSettings.voice_engine_mode === "browser") {
+      const Ctor = getSpeechRecognitionCtor();
+      if (Ctor) {
+        const rec = new Ctor();
+        rec.lang = appSettings.voice_preset_id.startsWith("jarvis_en") ? "en-GB" : "pt-BR";
+        rec.continuous = true;
+        rec.interimResults = true;
+        const baseDraft = draft ? `${draft.trimEnd()} ` : "";
+        let fallbackTriggered = false;
+
+        rec.onresult = (ev) => {
+          let spoken = "";
+          for (let i = 0; i < ev.results.length; i++) {
+            spoken += ev.results[i][0]?.transcript ?? "";
+          }
+          setDraft((baseDraft + spoken).trimStart());
+        };
+        rec.onerror = (ev) => {
+          if (ev.error === "network" || ev.error === "service-not-allowed") {
+            fallbackTriggered = true;
+            browserDictationRef.current = null;
+            void startLocalRecorderDictation();
+            return;
+          }
+          if (ev.error === "not-allowed") {
+            setDictationError("Permissão de microfone negada.");
+          }
+          setDictating(false);
+          browserDictationRef.current = null;
+        };
+        rec.onend = () => {
+          if (!fallbackTriggered) {
+            setDictating(false);
+            browserDictationRef.current = null;
+          }
+        };
+        browserDictationRef.current = rec;
+        setDictating(true);
+        try {
+          rec.start();
+          return;
+        } catch {
+          browserDictationRef.current = null;
+        }
+      }
+    }
+
+    await startLocalRecorderDictation();
+  };
+
   const handleSpeakMessage = async (msgId: string, content: string) => {
     if (speakingMsgId === msgId) {
       playbackRef.current?.stop();
@@ -315,7 +432,9 @@ export function ChatWorkspace({
     playbackRef.current?.stop();
     setSpeakingMsgId(msgId);
     playbackRef.current = await playJarvisSpeech(content, {
-      presetId: voicePresetId,
+      presetId: appSettings.voice_preset_id,
+      pronunciation: appSettings.voice_pronunciation,
+      cinematicDsp: appSettings.voice_cinematic_dsp,
       onEnd: () => {
         setSpeakingMsgId(null);
         playbackRef.current = null;
@@ -410,7 +529,7 @@ export function ChatWorkspace({
 
       {/* Main Centered Conversation Canvas */}
       <div className="flex-1 overflow-y-auto px-6 py-8">
-        <div className="mx-auto max-w-3xl space-y-6">
+        <div className={`mx-auto ${chatWidthClass} space-y-6 transition-all duration-200`}>
           {showEmptyHero ? (
             <motion.div
               initial={{ opacity: 0, y: 12 }}
@@ -633,18 +752,20 @@ export function ChatWorkspace({
         </div>
       </div>
 
-      {/* Bottom Floating Composer + Project/Branch Bar */}
-      <div className="px-6 pb-4 pt-2">
+      {/* Bottom Floating Composer (Wide + Top Drag-to-Resize Handle for Long Prompts) */}
+      <div className="px-6 pb-4 pt-1">
         {dictationError && (
-          <div className="mx-auto mb-2 max-w-3xl text-center text-[11px] text-tide-amber">
+          <div className={`mx-auto mb-2 ${chatWidthClass} text-center text-[11px] text-tide-amber`}>
             {dictationError}
           </div>
         )}
 
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className={`mx-auto max-w-3xl rounded-2xl border bg-[#0C1523]/95 backdrop-blur-xl shadow-[0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-all ${
-            dictating
+          className={`mx-auto ${chatWidthClass} rounded-2xl border bg-[#0C1523]/95 backdrop-blur-xl shadow-[0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-colors ${
+            resizingComposer
+              ? "border-tide-light/55 shadow-[0_0_28px_-6px_rgba(56,189,248,0.45)] select-none"
+              : dictating
               ? "border-tide-ready/60 shadow-[0_0_28px_-4px_rgba(94,234,212,0.4)]"
               : thread.orchestrator_enabled
               ? "border-tide-action/45 shadow-tideGlow"
@@ -653,9 +774,25 @@ export function ChatWorkspace({
               : "border-tide-light/15 focus-within:border-tide-light/35"
           }`}
         >
-          <div className="px-4 pt-3.5 pb-2">
+          {/* Draggable Top Resize Grip Bar ("puxar para cima") */}
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Arraste para cima ou para baixo para redimensionar o campo de prompt"
+            onPointerDown={handleComposerDragStart}
+            onDoubleClick={handleToggleExpandComposer}
+            title="Arraste para cima para expandir o editor de prompts (duplo clique alterna)"
+            className="group flex h-4 w-full cursor-ns-resize items-center justify-center rounded-t-2xl hover:bg-tide-light/5 transition-colors"
+          >
+            <div className="flex items-center gap-1.5 text-slate-600 group-hover:text-tide-light transition-colors">
+              <span className="h-1 w-10 rounded-full bg-tide-light/20 group-hover:bg-tide-light/65 transition-colors" />
+              <GripHorizontal className="h-3 w-3 opacity-50 group-hover:opacity-100" />
+              <span className="h-1 w-10 rounded-full bg-tide-light/20 group-hover:bg-tide-light/65 transition-colors" />
+            </div>
+          </div>
+
+          <div className="relative px-4 pt-1 pb-2">
             <textarea
-              rows={2}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -664,19 +801,50 @@ export function ChatWorkspace({
                   void handleSubmit();
                 }
               }}
+              style={{ height: `${composerHeight}px` }}
               placeholder={
                 dictating
-                  ? "Gravando seu microfone... clique no microfone novamente para transcrever."
+                  ? "Gravando seu microfone... clique no microfone novamente para finalizar."
                   : transcribingDictation
                   ? "Transcrevendo áudio localmente..."
                   : thread.orchestrator_enabled
                   ? "Descreva a tarefa — o J.A.R.V.I.S vai planejar com Crítica & Premissas e Checkpoints..."
                   : thread.plan_mode
                   ? "Descreva o que o J.A.R.V.I.S deve planejar em modo somente leitura (/plan)..."
-                  : "Fale ou escreva para o J.A.R.V.I.S (Enter envia, Shift+Enter quebra linha)..."
+                  : "Fale ou escreva para o J.A.R.V.I.S (arraste a borda superior para cima para prompts longos)..."
               }
-              className="max-h-40 min-h-[44px] w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              className="w-full resize-none bg-transparent pr-10 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
+
+            {/* Quick 1-click Expand / Collapse button + subtle length counter for long prompts */}
+            <div className="absolute right-3 top-1 flex flex-col items-end gap-1">
+              <Tooltip
+                text={
+                  isExpandedComposer
+                    ? "Recolher caixa de prompt"
+                    : "Expandir caixa para prompts longos (ou arraste a barra superior)"
+                }
+              >
+                <button
+                  type="button"
+                  onClick={handleToggleExpandComposer}
+                  aria-label={isExpandedComposer ? "Recolher editor de prompt" : "Expandir editor de prompt"}
+                  className="rounded-lg border border-tide-light/12 bg-abyss/70 p-1.5 text-slate-400 hover:border-tide-light/35 hover:text-tide-light transition-colors"
+                >
+                  {isExpandedComposer ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </Tooltip>
+
+              {(draft.length > 120 || draft.includes("\n")) && (
+                <span className="font-mono text-[10px] text-slate-500">
+                  {draft.split("\n").length}L · {draft.length}c
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-tide-light/10 px-3 py-2.5">
@@ -884,6 +1052,7 @@ export function ChatWorkspace({
           selectedBranch={thread.branch_name}
           worktreePath={thread.worktree_path}
           branchInfo={branchInfo}
+          maxWidthClass={chatWidthClass}
           onSelectProject={onSelectProjectOnChat}
           onSelectBranch={onSelectBranchOnChat}
           onCreateWorktree={onCreateWorktreeOnChat}
@@ -896,10 +1065,14 @@ export function ChatWorkspace({
         open={callOpen}
         threadId={thread.id}
         projectName={thread.project_dir ? thread.project_dir.split(/[\\/]/).pop() ?? "" : ""}
-        voicePresetId={voicePresetId}
-        computeMode={voiceComputeMode}
-        onVoicePresetChange={setVoicePresetId}
-        onComputeModeChange={setVoiceComputeMode}
+        userName={appSettings.user_name}
+        customGreeting={appSettings.voice_custom_greeting}
+        pronunciation={appSettings.voice_pronunciation}
+        cinematicDsp={appSettings.voice_cinematic_dsp}
+        voicePresetId={appSettings.voice_preset_id}
+        engineMode={appSettings.voice_engine_mode}
+        onVoicePresetChange={(preset) => void onUpdateAppSettings({ voice_preset_id: preset })}
+        onEngineModeChange={(mode) => void onUpdateAppSettings({ voice_engine_mode: mode })}
         onTurnCompleted={onRefreshAfterVoiceTurn}
         onClose={() => setCallOpen(false)}
       />

@@ -17,6 +17,7 @@ interface BranchPickerPopoverProps {
   selectedBranch: string;
   worktreePath: string;
   branchInfo: BranchInfo | null;
+  maxWidthClass?: string;
   onSelectProject: (projectDir: string) => Promise<void>;
   onSelectBranch: (branchName: string) => Promise<void>;
   onCreateWorktree: (branchName: string) => Promise<void>;
@@ -29,6 +30,7 @@ export function BranchPickerPopover({
   selectedBranch,
   worktreePath,
   branchInfo,
+  maxWidthClass = "max-w-6xl",
   onSelectProject,
   onSelectBranch,
   onCreateWorktree,
@@ -76,7 +78,7 @@ export function BranchPickerPopover({
   return (
     <div
       ref={rootRef}
-      className="mx-auto mt-2 flex max-w-3xl flex-wrap items-center gap-2 px-1 text-xs"
+      className={`mx-auto mt-2 flex ${maxWidthClass} flex-wrap items-center gap-2 px-1 text-xs`}
     >
       {/* Project Picker Pill (📁 ds-tsea-docspec-ai ▾) */}
       <div className="relative">

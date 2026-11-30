@@ -808,3 +808,52 @@ class StateStore:
         except Exception:
             d["metadata"] = {}
         return d
+
+    # ---- Persistent Local User Profile & App Settings (never committed to Git) ----
+    DEFAULT_APP_SETTINGS: dict[str, Any] = {
+        "user_name": "",
+        "user_role": "",
+        "user_context": "",
+        "voice_engine_mode": "browser",
+        "voice_preset_id": "jarvis_pt",
+        "voice_pronunciation": "Javis",
+        "voice_custom_greeting": "",
+        "voice_cinematic_dsp": True,
+        "chat_width": "wide",
+        "composer_height": 116,
+        "default_dry_run": False,
+    }
+
+    def get_app_settings(self) -> dict[str, Any]:
+        merged = dict(self.DEFAULT_APP_SETTINGS)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = 'user_settings'"
+            ).fetchone()
+        if row:
+            try:
+                saved = json.loads(row["value"])
+                if isinstance(saved, dict):
+                    for k in self.DEFAULT_APP_SETTINGS:
+                        if k in saved and saved[k] is not None:
+                            merged[k] = saved[k]
+            except Exception:
+                pass
+        return merged
+
+    def update_app_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        current = self.get_app_settings()
+        for k, v in patch.items():
+            if k in self.DEFAULT_APP_SETTINGS and v is not None:
+                current[k] = v
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('user_settings', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (json.dumps(current, ensure_ascii=False), now),
+            )
+        return current

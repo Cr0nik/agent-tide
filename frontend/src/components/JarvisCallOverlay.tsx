@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Captions,
+  Cloud,
   Cpu,
   Mic,
   MicOff,
@@ -15,14 +16,17 @@ import {
 import {
   DEFAULT_VOICE_PRESETS,
   JarvisSpeechQueue,
+  buildGreetingPreview,
   extractReadySentences,
   fetchVoiceCapabilities,
   getPreferredAudioMimeType,
+  getSpeechRecognitionCtor,
   streamVoiceCallTurn,
   transcribeAudioBlob,
   warmupVoice,
+  type SpeechRecognitionLike,
   type VoiceCapabilities,
-  type VoiceComputeMode,
+  type VoiceEngineMode,
 } from "../voice";
 import { JarvisOrbCanvas, type JarvisOrbState } from "./JarvisOrbCanvas";
 import { SelectMenu } from "./ui/SelectMenu";
@@ -32,10 +36,14 @@ interface JarvisCallOverlayProps {
   open: boolean;
   threadId: string;
   projectName?: string;
+  userName?: string;
+  customGreeting?: string;
+  pronunciation?: string;
+  cinematicDsp?: boolean;
   voicePresetId: string;
-  computeMode: VoiceComputeMode;
+  engineMode: VoiceEngineMode;
   onVoicePresetChange: (presetId: string) => void;
-  onComputeModeChange: (mode: VoiceComputeMode) => void;
+  onEngineModeChange: (mode: VoiceEngineMode) => void;
   onTurnCompleted: () => Promise<void>;
   onClose: () => void;
 }
@@ -50,10 +58,14 @@ export function JarvisCallOverlay({
   open,
   threadId,
   projectName = "",
+  userName = "",
+  customGreeting = "",
+  pronunciation = "Javis",
+  cinematicDsp = true,
   voicePresetId,
-  computeMode,
+  engineMode,
   onVoicePresetChange,
-  onComputeModeChange,
+  onEngineModeChange,
   onTurnCompleted,
   onClose,
 }: JarvisCallOverlayProps) {
@@ -77,14 +89,20 @@ export function JarvisCallOverlay({
   const mutedRef = useRef(muted);
   const threadIdRef = useRef(threadId);
   const presetRef = useRef(voicePresetId);
-  const computeModeRef = useRef<VoiceComputeMode>(computeMode);
+  const engineModeRef = useRef<VoiceEngineMode>(engineMode);
+  const browserBlockedRef = useRef(false);
+  const pronunciationRef = useRef(pronunciation);
+  const cinematicDspRef = useRef(cinematicDsp);
 
   const speechQueueRef = useRef<JarvisSpeechQueue | null>(null);
   const turnAbortRef = useRef<AbortController | null>(null);
   const processingRef = useRef(false);
   const listeningActiveRef = useRef(false);
 
-  // Microphone + VAD + MediaRecorder refs
+  // Browser Zero-CPU SpeechRecognition ref
+  const browserRecRef = useRef<SpeechRecognitionLike | null>(null);
+
+  // Microphone + VAD + Local MediaRecorder refs
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -100,7 +118,9 @@ export function JarvisCallOverlay({
   mutedRef.current = muted;
   threadIdRef.current = threadId;
   presetRef.current = voicePresetId;
-  computeModeRef.current = computeMode;
+  engineModeRef.current = engineMode;
+  pronunciationRef.current = pronunciation;
+  cinematicDspRef.current = cinematicDsp;
 
   // Elapsed timer while J.A.R.V.I.S is thinking
   useEffect(() => {
@@ -114,6 +134,21 @@ export function JarvisCallOverlay({
     }, 100);
     return () => clearInterval(id);
   }, [orbState]);
+
+  const stopBrowserRecognition = useCallback(() => {
+    const rec = browserRecRef.current;
+    if (rec) {
+      browserRecRef.current = null;
+      try {
+        rec.onend = null;
+        rec.onerror = null;
+        rec.onresult = null;
+        rec.abort();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
 
   const stopRecorder = useCallback((discard: boolean) => {
     discardOnStopRef.current = discard;
@@ -136,6 +171,7 @@ export function JarvisCallOverlay({
 
   const stopMicPipeline = useCallback(() => {
     listeningActiveRef.current = false;
+    stopBrowserRecognition();
     stopRecorder(true);
     if (micRafRef.current) {
       cancelAnimationFrame(micRafRef.current);
@@ -150,7 +186,7 @@ export function JarvisCallOverlay({
       micCtxRef.current = null;
     }
     micAnalyserRef.current = null;
-  }, [stopRecorder]);
+  }, [stopBrowserRecognition, stopRecorder]);
 
   const stopSpeechAndStream = useCallback(() => {
     if (turnAbortRef.current) {
@@ -163,7 +199,6 @@ export function JarvisCallOverlay({
     }
   }, []);
 
-  // Forward ref for mutual recursion between listening & user turn
   const beginListeningRef = useRef<() => void>(() => {});
   const handleUserTurnRef = useRef<(spokenText: string) => Promise<void>>(async () => {});
 
@@ -217,31 +252,28 @@ export function JarvisCallOverlay({
           return;
         }
 
-        // Send captured utterance to local fast STT (CPU INT8 or CUDA FP16)
+        const localMode = engineModeRef.current === "gpu" ? "gpu" : "cpu";
         void (async () => {
           processingRef.current = true;
           listeningActiveRef.current = false;
           setOrbState("thinking");
           setSubStatus(
-            computeModeRef.current === "gpu"
+            localMode === "gpu"
               ? "Transcrevendo (GPU CUDA)..."
               : "Transcrevendo (CPU INT8)..."
           );
           try {
             const lang = presetRef.current.startsWith("jarvis_en") ? "en" : "pt";
             const stt = await transcribeAudioBlob(blob, {
-              computeMode: computeModeRef.current,
+              computeMode: localMode,
               language: lang,
             });
             if (!openRef.current) return;
 
-            const deviceTag =
-              stt.actual_device === "gpu" ? "CUDA FP16" : "CPU INT8";
+            const deviceTag = stt.actual_device === "gpu" ? "CUDA FP16" : "CPU INT8";
             setLastSttStats(`${deviceTag} · ${Math.round(stt.elapsed_ms)}ms`);
             if (stt.fallback_reason) {
               setFallbackNotice(stt.fallback_reason);
-            } else {
-              setFallbackNotice(null);
             }
 
             const cleaned = (stt.text || "").trim();
@@ -256,7 +288,6 @@ export function JarvisCallOverlay({
               return;
             }
 
-            // Release processing lock briefly so handleUserTurn takes ownership cleanly
             processingRef.current = false;
             await handleUserTurnRef.current(cleaned);
           } catch (err) {
@@ -326,10 +357,12 @@ export function JarvisCallOverlay({
           const visualLvl = Math.min(1, rms * 6.5);
           setAudioLevel(visualLvl);
 
+          const usingLocalRecorder =
+            engineModeRef.current !== "browser" || browserBlockedRef.current;
           const now = performance.now();
           const rec = recorderRef.current;
 
-          if (rec && rec.state === "recording") {
+          if (usingLocalRecorder && rec && rec.state === "recording") {
             if (rms >= SPEECH_START_RMS) {
               if (!speechStartedAtRef.current) {
                 speechStartedAtRef.current = now;
@@ -344,13 +377,11 @@ export function JarvisCallOverlay({
                   now - speechStartedAtRef.current >= MIN_SPEECH_MS &&
                   now - silenceStartedAtRef.current >= SILENCE_END_MS
                 ) {
-                  // End of user speech detected -> trigger immediate local STT!
                   listeningActiveRef.current = false;
                   stopRecorder(false);
                 }
               }
             } else if (now - recorderStartedAtRef.current >= IDLE_RECYCLE_MS) {
-              // No speech for 12s -> silently recycle buffer to stay tiny & crisp
               stopRecorder(true);
               startFreshSegmentRecorder();
             }
@@ -369,6 +400,94 @@ export function JarvisCallOverlay({
     }
   }, [startFreshSegmentRecorder, stopRecorder]);
 
+  const startBrowserCloudListening = useCallback(() => {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      browserBlockedRef.current = true;
+      setFallbackNotice(
+        "Reconhecimento em nuvem indisponível neste navegador — usando CPU INT8 local automaticamente."
+      );
+      void warmupVoice("cpu", presetRef.current, projectName).catch(() => {});
+      startFreshSegmentRecorder();
+      return;
+    }
+
+    stopBrowserRecognition();
+    stopRecorder(true);
+
+    const rec = new Ctor();
+    rec.lang = presetRef.current.startsWith("jarvis_en") ? "en-GB" : "pt-BR";
+    rec.continuous = false;
+    rec.interimResults = true;
+    browserRecRef.current = rec;
+    setLastSttStats("Zero CPU (Navegador)");
+    setLiveTranscript("");
+
+    let finalSpoken = "";
+    let fellBack = false;
+
+    rec.onresult = (ev) => {
+      let interim = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const piece = res[0]?.transcript ?? "";
+        if (res.isFinal) finalSpoken += piece + " ";
+        else interim += piece;
+      }
+      const combined = (finalSpoken + interim).trim();
+      if (combined) {
+        setSpeechDetected(true);
+        setLiveTranscript(combined);
+      }
+    };
+
+    rec.onerror = (ev) => {
+      const errCode = ev.error || "";
+      if (
+        errCode === "network" ||
+        errCode === "service-not-allowed" ||
+        errCode === "language-not-supported"
+      ) {
+        fellBack = true;
+        browserBlockedRef.current = true;
+        stopBrowserRecognition();
+        setFallbackNotice(
+          "Webview sem serviço de voz em nuvem — alternado automaticamente para CPU INT8 local. Abra no Chrome/Edge para 0% CPU."
+        );
+        void warmupVoice("cpu", presetRef.current, projectName).catch(() => {});
+        if (openRef.current && !mutedRef.current && !processingRef.current) {
+          startFreshSegmentRecorder();
+        }
+      } else if (errCode === "not-allowed") {
+        setMicWarning("Permissão de microfone negada. Libere o microfone ou digite abaixo.");
+        setOrbState("idle");
+      }
+    };
+
+    rec.onend = () => {
+      if (browserRecRef.current === rec) browserRecRef.current = null;
+      setSpeechDetected(false);
+      if (fellBack || !openRef.current || processingRef.current) return;
+      const text = finalSpoken.trim();
+      if (text) {
+        void handleUserTurnRef.current(text);
+      } else if (openRef.current && !mutedRef.current && !processingRef.current) {
+        setTimeout(() => {
+          if (openRef.current && !mutedRef.current && !processingRef.current) {
+            beginListeningRef.current();
+          }
+        }, 220);
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      browserBlockedRef.current = true;
+      startFreshSegmentRecorder();
+    }
+  }, [projectName, startFreshSegmentRecorder, stopBrowserRecognition, stopRecorder]);
+
   const beginListening = useCallback(() => {
     if (!openRef.current || mutedRef.current || processingRef.current) return;
     void (async () => {
@@ -380,9 +499,14 @@ export function JarvisCallOverlay({
       listeningActiveRef.current = true;
       setOrbState("listening");
       setSubStatus("");
-      startFreshSegmentRecorder();
+
+      if (engineModeRef.current === "browser" && !browserBlockedRef.current) {
+        startBrowserCloudListening();
+      } else {
+        startFreshSegmentRecorder();
+      }
     })();
-  }, [ensureMicReady, startFreshSegmentRecorder]);
+  }, [ensureMicReady, startBrowserCloudListening, startFreshSegmentRecorder]);
 
   beginListeningRef.current = beginListening;
 
@@ -393,6 +517,7 @@ export function JarvisCallOverlay({
 
       processingRef.current = true;
       listeningActiveRef.current = false;
+      stopBrowserRecognition();
       stopRecorder(true);
       stopSpeechAndStream();
 
@@ -410,6 +535,8 @@ export function JarvisCallOverlay({
 
       const queue = new JarvisSpeechQueue({
         presetId: presetRef.current,
+        pronunciation: pronunciationRef.current,
+        cinematicDsp: cinematicDspRef.current,
         onStart: () => {
           if (openRef.current) {
             setOrbState("speaking");
@@ -462,7 +589,6 @@ export function JarvisCallOverlay({
               const finalText = text.trim() || latestFullText.trim() || "Compreendido, senhor.";
               setJarvisCaption(finalText);
 
-              // Flush remaining sentence tail (or full text if single short sentence)
               const tail = sentenceBuffer.trim();
               if (tail) {
                 queue.enqueue(tail);
@@ -475,7 +601,7 @@ export function JarvisCallOverlay({
             onError: (msg) => {
               if (!openRef.current) return;
               setJarvisCaption(msg);
-              queue.enqueue("Desculpe, senhor. Ocorreu uma instabilidade momentânea.");
+              queue.enqueue("Desculpe. Ocorreu uma instabilidade momentânea.");
               queue.finish();
             },
           },
@@ -491,7 +617,7 @@ export function JarvisCallOverlay({
         setOrbState("idle");
       }
     },
-    [onTurnCompleted, stopRecorder, stopSpeechAndStream]
+    [onTurnCompleted, stopBrowserRecognition, stopRecorder, stopSpeechAndStream]
   );
 
   handleUserTurnRef.current = handleUserTurn;
@@ -500,6 +626,7 @@ export function JarvisCallOverlay({
   useEffect(() => {
     if (!open) {
       processingRef.current = false;
+      browserBlockedRef.current = false;
       stopSpeechAndStream();
       stopMicPipeline();
       setOrbState("idle");
@@ -511,29 +638,30 @@ export function JarvisCallOverlay({
     }
 
     let cancelled = false;
+    browserBlockedRef.current = false;
     setMicWarning(null);
     setFallbackNotice(null);
     setMuted(false);
     mutedRef.current = false;
     setLiveTranscript("");
 
-    const greetingText = projectName
-      ? `Olá, senhor. J.A.R.V.I.S online no projeto ${projectName}. O que gostaria de fazer agora?`
-      : "Olá, senhor. J.A.R.V.I.S online. O que gostaria de fazer agora?";
+    const greetingText = buildGreetingPreview({
+      projectName,
+      userName,
+      customGreeting,
+    });
 
     setJarvisCaption(greetingText);
     setOrbState("speaking");
     setSubStatus("Iniciando ligação...");
     processingRef.current = true;
 
-    // 1. Fetch real hardware capabilities + pre-warm STT engine in background (non-blocking)
-    setWarmingUp(true);
+    setWarmingUp(engineModeRef.current !== "browser");
     void fetchVoiceCapabilities()
       .then((caps) => {
         if (cancelled) return;
         setCapabilities(caps);
-        const modeToWarm = computeModeRef.current;
-        return warmupVoice(modeToWarm, presetRef.current, projectName);
+        return warmupVoice(engineModeRef.current, presetRef.current, projectName);
       })
       .then((warm) => {
         if (cancelled || !warm) return;
@@ -544,12 +672,12 @@ export function JarvisCallOverlay({
         if (!cancelled) setWarmingUp(false);
       });
 
-    // 2. Request mic permission early while J.A.R.V.I.S speaks greeting
     void ensureMicReady();
 
-    // 3. Immediately speak opening greeting aloud, then switch to listening!
     const greetingQueue = new JarvisSpeechQueue({
       presetId: presetRef.current,
+      pronunciation: pronunciationRef.current,
+      cinematicDsp: cinematicDspRef.current,
       onStart: () => {
         if (!cancelled) {
           setOrbState("speaking");
@@ -582,12 +710,32 @@ export function JarvisCallOverlay({
       stopSpeechAndStream();
       stopMicPipeline();
     };
-  }, [open, projectName, ensureMicReady, stopMicPipeline, stopSpeechAndStream]);
+  }, [
+    open,
+    projectName,
+    userName,
+    customGreeting,
+    ensureMicReady,
+    stopMicPipeline,
+    stopSpeechAndStream,
+  ]);
 
-  const handleSwitchComputeMode = (nextMode: VoiceComputeMode) => {
-    onComputeModeChange(nextMode);
-    computeModeRef.current = nextMode;
+  const handleSwitchEngineMode = (nextMode: VoiceEngineMode) => {
+    onEngineModeChange(nextMode);
+    engineModeRef.current = nextMode;
+    browserBlockedRef.current = false;
     setFallbackNotice(null);
+
+    if (nextMode === "browser") {
+      setLastSttStats("Zero CPU (Navegador)");
+      setWarmingUp(false);
+      if (orbState === "listening" && !mutedRef.current && !processingRef.current) {
+        stopRecorder(true);
+        startBrowserCloudListening();
+      }
+      return;
+    }
+
     setWarmingUp(true);
     void warmupVoice(nextMode, presetRef.current, projectName)
       .then((res) => {
@@ -601,6 +749,11 @@ export function JarvisCallOverlay({
       })
       .catch(() => {})
       .finally(() => setWarmingUp(false));
+
+    if (orbState === "listening" && !mutedRef.current && !processingRef.current) {
+      stopBrowserRecognition();
+      startFreshSegmentRecorder();
+    }
   };
 
   const handleToggleMute = () => {
@@ -609,6 +762,7 @@ export function JarvisCallOverlay({
     mutedRef.current = next;
     if (next) {
       listeningActiveRef.current = false;
+      stopBrowserRecognition();
       stopRecorder(true);
       setAudioLevel(0);
       if (!processingRef.current) setOrbState("idle");
@@ -618,15 +772,22 @@ export function JarvisCallOverlay({
   };
 
   const handleForceSendSpeech = () => {
-    if (orbState === "listening" && recorderRef.current?.state === "recording") {
-      listeningActiveRef.current = false;
-      stopRecorder(false);
+    if (orbState === "listening") {
+      if (browserRecRef.current) {
+        try {
+          browserRecRef.current.stop();
+        } catch {
+          // ignore
+        }
+      } else if (recorderRef.current?.state === "recording") {
+        listeningActiveRef.current = false;
+        stopRecorder(false);
+      }
     }
   };
 
   const handleOrbTap = () => {
     if (orbState === "speaking") {
-      // Instant barge-in interrupt
       stopSpeechAndStream();
       processingRef.current = false;
       setAudioLevel(0);
@@ -665,7 +826,7 @@ export function JarvisCallOverlay({
           transition={{ duration: 0.22 }}
           className="fixed inset-0 z-[100] flex flex-col justify-between bg-[#03070E]/96 backdrop-blur-2xl"
         >
-          {/* Top header: J.A.R.V.I.S identity + Locked Gemini 4 Neon High + CPU/GPU toggle + Voice selector */}
+          {/* Top header: J.A.R.V.I.S identity + Gemini 4 Neon High + 3-way Voice Engine Toggle + Voice selector */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-6 py-5">
             <div className="flex items-center gap-3">
               <span className="h-2.5 w-2.5 rounded-full bg-tide-ready shadow-[0_0_12px_#5EEAD4]" />
@@ -686,21 +847,39 @@ export function JarvisCallOverlay({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {/* Dual Mode Toggle: Sem GPU (CPU INT8) vs GPU Local (CUDA FP16) */}
+              {/* 3-Way Voice Engine Switch: Zero CPU (Browser) | Sem GPU (CPU INT8) | GPU Local (CUDA) */}
               <div
                 className="inline-flex items-center rounded-xl border border-tide-light/15 bg-surface/90 p-0.5"
                 role="group"
-                aria-label="Modo de processamento de voz local"
+                aria-label="Motor de reconhecimento de voz"
               >
                 <Tooltip
                   placement="bottom"
-                  text="Sem placa de vídeo: Whisper base INT8 pré-aquecido na CPU (rápido e leve em qualquer notebook)."
+                  text="0% CPU/GPU local: usa a nuvem de voz nativa do Chrome/Edge em tempo real (com fallback automático para CPU INT8 em webviews)."
                 >
                   <button
                     type="button"
-                    onClick={() => handleSwitchComputeMode("cpu")}
+                    onClick={() => handleSwitchEngineMode("browser")}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
-                      computeMode === "cpu"
+                      engineMode === "browser"
+                        ? "bg-tide-light/20 text-tide-glacial border border-tide-light/40 shadow-[0_0_12px_rgba(125,211,252,0.2)]"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    <span>Zero CPU</span>
+                  </button>
+                </Tooltip>
+
+                <Tooltip
+                  placement="bottom"
+                  text="Sem placa de vídeo: Whisper base INT8 pré-aquecido na CPU (funciona em qualquer navegador ou webview)."
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchEngineMode("cpu")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                      engineMode === "cpu"
                         ? "bg-tide-action/20 text-tide-glacial border border-tide-action/40 shadow-[0_0_12px_rgba(56,189,248,0.2)]"
                         : "text-slate-400 hover:text-slate-200 border border-transparent"
                     }`}
@@ -720,9 +899,9 @@ export function JarvisCallOverlay({
                 >
                   <button
                     type="button"
-                    onClick={() => handleSwitchComputeMode("gpu")}
+                    onClick={() => handleSwitchEngineMode("gpu")}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
-                      computeMode === "gpu"
+                      engineMode === "gpu"
                         ? "bg-tide-ready/20 text-tide-ready border border-tide-ready/40 shadow-[0_0_12px_rgba(94,234,212,0.2)]"
                         : "text-slate-400 hover:text-slate-200 border border-transparent"
                     }`}
@@ -821,10 +1000,9 @@ export function JarvisCallOverlay({
               </div>
             )}
 
-            {/* Honest hardware / warmup / mic notices */}
             {warmingUp && (
               <p className="mt-1 text-[11px] text-tide-light/80">
-                Pré-aquecendo motor de transcrição local ({computeMode === "gpu" ? "CUDA" : "CPU INT8"})...
+                Pré-aquecendo motor de transcrição local ({engineMode === "gpu" ? "CUDA" : "CPU INT8"})...
               </p>
             )}
             {fallbackNotice && (

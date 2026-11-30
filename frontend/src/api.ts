@@ -1,4 +1,5 @@
 import type {
+  AppUserSettings,
   BranchInfo,
   ChatSnapshot,
   ChatThread,
@@ -251,6 +252,15 @@ export const api = {
         projectDir ? `&project_dir=${encodeURIComponent(projectDir)}` : ""
       }`
     ),
+
+  // ---- Persistent Local User Profile & App Settings ----
+  getAppSettings: () => req<AppUserSettings>("/settings/app"),
+
+  updateAppSettings: (patch: Partial<AppUserSettings>) =>
+    req<AppUserSettings>("/settings/app", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
 };
 
 export function subscribeTideEvents(

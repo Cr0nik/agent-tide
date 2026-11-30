@@ -69,6 +69,11 @@ CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 MD_TOKENS_RE = re.compile(r"[*_#>~]+")
+JARVIS_DOTTED_RE = re.compile(
+    r"(?<![A-Za-zÀ-ÿ])J\s*\.\s*A\s*\.\s*R\s*\.\s*V\s*\.\s*I\s*\.\s*S(?![A-Za-zÀ-ÿ])",
+    re.IGNORECASE,
+)
+JARVIS_WORD_RE = re.compile(r"\bJarvis\b", re.IGNORECASE)
 
 _WHISPER_LOCK = threading.Lock()
 _WHISPER_MODELS: dict[str, Any] = {}  # keyed by "cpu" or "gpu"
@@ -76,43 +81,70 @@ _CAPABILITIES_CACHE: dict[str, Any] | None = None
 _CAPABILITIES_LOCK = threading.Lock()
 
 _TTS_CACHE_LOCK = threading.Lock()
-_TTS_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_TTS_CACHE: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
 _TTS_CACHE_MAX = 64
 
 
-def clean_text_for_speech(text: str, max_chars: int = 1200) -> str:
-    """Strip markdown formatting and code blocks so J.A.R.V.I.S speaks cleanly."""
+def clear_tts_cache() -> None:
+    with _TTS_CACHE_LOCK:
+        _TTS_CACHE.clear()
+
+
+def clean_text_for_speech(
+    text: str, *, max_chars: int = 1200, pronunciation: str = "Javis"
+) -> str:
+    """Strip markdown/code and convert dotted `J.A.R.V.I.S` to smooth phonetic form (e.g. `Javis`)."""
+    spoken_name = (pronunciation or "Javis").strip() or "Javis"
     cleaned = CODE_BLOCK_RE.sub(" detalhes de código na tela ", text or "")
     cleaned = LINK_RE.sub(r"\1", cleaned)
     cleaned = INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = MD_TOKENS_RE.sub(" ", cleaned)
+    cleaned = JARVIS_DOTTED_RE.sub(spoken_name, cleaned)
+    cleaned = JARVIS_WORD_RE.sub(spoken_name, cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars].rsplit(" ", 1)[0] + "."
     return cleaned
 
 
-def build_jarvis_greeting(project_name: str = "") -> str:
+def build_jarvis_greeting(
+    project_name: str = "",
+    *,
+    user_name: str = "",
+    custom_greeting: str = "",
+) -> str:
     """Instant spoken opening greeting (zero LLM wait, zero workspace scan)."""
+    clean_user = (user_name or "").strip()
+    clean_custom = (custom_greeting or "").strip()
+    if clean_custom:
+        rendered = clean_custom.replace("{nome}", clean_user or "senhor").replace(
+            "{projeto}", project_name or ""
+        )
+        return re.sub(r"\s+", " ", rendered).strip()
+    salutation = f"Olá, {clean_user}" if clean_user else "Olá, senhor"
     if project_name:
         return (
-            f"Olá, senhor. J.A.R.V.I.S online no projeto {project_name}. "
+            f"{salutation}. J.A.R.V.I.S online no projeto {project_name}. "
             "O que gostaria de fazer agora?"
         )
-    return "Olá, senhor. J.A.R.V.I.S online. O que gostaria de fazer agora?"
+    return f"{salutation}. J.A.R.V.I.S online. O que gostaria de fazer agora?"
 
 
 async def synthesize_speech_mp3(
-    text: str, *, preset_id: str = "jarvis_pt"
+    text: str,
+    *,
+    preset_id: str = "jarvis_pt",
+    pronunciation: str = "Javis",
 ) -> tuple[bytes, dict[str, Any]]:
     import edge_tts
 
     preset = VOICE_PRESETS.get(preset_id, VOICE_PRESETS["jarvis_pt"])
-    spoken = clean_text_for_speech(text)
+    spoken_pron = (pronunciation or "Javis").strip() or "Javis"
+    spoken = clean_text_for_speech(text, pronunciation=spoken_pron)
     if not spoken:
         return b"", preset
 
-    cache_key = (preset["id"], spoken)
+    cache_key = (preset["id"], spoken_pron.lower(), spoken)
     with _TTS_CACHE_LOCK:
         cached = _TTS_CACHE.get(cache_key)
         if cached is not None:
@@ -301,7 +333,16 @@ def _load_whisper_for_mode(compute_mode: str = "cpu") -> tuple[Any, str, str, st
 
 
 def warmup_voice_engine(compute_mode: str = "auto") -> dict[str, Any]:
-    """Pre-load the Whisper STT model into RAM/VRAM so first spoken turn is near-instant."""
+    """Pre-load the Whisper STT model into RAM/VRAM (skipped for zero-CPU browser mode)."""
+    if (compute_mode or "").strip().lower() == "browser":
+        return {
+            "ok": True,
+            "requested_mode": "browser",
+            "actual_device": "browser",
+            "model_name": "web-speech-cloud",
+            "elapsed_ms": 0.0,
+            "fallback_reason": None,
+        }
     t0 = time.perf_counter()
     _, actual_device, model_name, fallback_reason = _load_whisper_for_mode(compute_mode)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -432,6 +473,9 @@ def build_jarvis_voice_prompt(
     is_first_turn: bool,
     project_name: str = "",
     branch_name: str = "",
+    user_name: str = "",
+    user_role: str = "",
+    user_context: str = "",
 ) -> str:
     if not is_first_turn:
         return (
@@ -446,6 +490,18 @@ def build_jarvis_voice_prompt(
         if project_name
         else ""
     )
+    profile_parts: list[str] = []
+    if (user_name or "").strip():
+        profile_parts.append(f"Nome do usuário: {user_name.strip()}")
+    if (user_role or "").strip():
+        profile_parts.append(f"Papel: {user_role.strip()}")
+    if (user_context or "").strip():
+        profile_parts.append(f"Preferências/Contexto: {user_context.strip()[:600]}")
+    profile_block = (
+        "Perfil do usuário (" + " | ".join(profile_parts) + "). "
+        if profile_parts
+        else ""
+    )
     return (
         "Você é J.A.R.V.I.S em uma ligação de voz em tempo real em português do Brasil. "
         "Fale com calma, clareza e elegância sutil (assistente executivo refinado), "
@@ -454,7 +510,7 @@ def build_jarvis_voice_prompt(
         "REGRA CRÍTICA DE VELOCIDADE E CONTEXTO: NÃO consulte, varra, liste nem leia "
         "arquivos do workspace antes que o usuário peça algo concreto sobre o código; "
         "responda imediatamente com base no que ele disse e só inspecione arquivos se solicitado. "
-        f"{scope}\n\n"
+        f"{profile_block}{scope}\n\n"
         f"Usuário disse: {user_text}"
     )
 
