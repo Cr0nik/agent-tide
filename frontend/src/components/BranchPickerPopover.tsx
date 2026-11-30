@@ -126,34 +126,38 @@ export function BranchPickerPopover({
                 {!selectedProjectDir && <Check className="h-3.5 w-3.5 text-tide-light" />}
               </button>
 
-              <div className="my-1 h-px bg-tide-light/10" />
+              {projects.length > 0 && (
+                <>
+                  <div className="my-1 h-px bg-tide-light/10" />
 
-              <div className="max-h-52 overflow-y-auto space-y-0.5">
-                {projects.map((proj) => {
-                  const selected = proj.path === selectedProjectDir;
-                  return (
-                    <button
-                      key={proj.id}
-                      type="button"
-                      onClick={async () => {
-                        await onSelectProject(proj.path);
-                        setOpenMenu("none");
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
-                        selected
-                          ? "bg-tide-action/18 text-slate-50"
-                          : "text-slate-300 hover:bg-elevated"
-                      }`}
-                    >
-                      <span className="inline-flex items-center gap-2 min-w-0">
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-tide-light/70" />
-                        <span className="truncate">{proj.name}</span>
-                      </span>
-                      {selected && <Check className="h-3.5 w-3.5 shrink-0 text-tide-light" />}
-                    </button>
-                  );
-                })}
-              </div>
+                  <div className="max-h-52 overflow-y-auto space-y-0.5">
+                    {projects.map((proj) => {
+                      const selected = proj.path === selectedProjectDir;
+                      return (
+                        <button
+                          key={proj.id}
+                          type="button"
+                          onClick={async () => {
+                            await onSelectProject(proj.path);
+                            setOpenMenu("none");
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition-colors ${
+                            selected
+                              ? "bg-tide-action/18 text-slate-50"
+                              : "text-slate-300 hover:bg-elevated"
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2 min-w-0">
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-tide-light/70" />
+                            <span className="truncate">{proj.name}</span>
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 shrink-0 text-tide-light" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
 
               <div className="mt-1 border-t border-tide-light/10 pt-1">
                 <button

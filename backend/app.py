@@ -382,11 +382,6 @@ def create_app(
     @app.get("/api/projects")
     def list_projects() -> dict[str, Any]:
         saved = state_store.list_projects()
-        if not saved:
-            default_repo = get_repo_root()
-            if default_repo.exists():
-                state_store.add_project(str(default_repo), default_repo.name)
-                saved = state_store.list_projects()
         discovered = discover_local_git_projects(home_dir=orch.home_dir)
         return {"projects": saved, "discovered": discovered}
 

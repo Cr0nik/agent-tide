@@ -468,63 +468,72 @@ export function Sidebar({
             </div>
 
             <div className="space-y-0.5">
-              {projects.map((proj) => {
-                const isFiltered = filterProjectPath === proj.path;
-                return (
-                  <div
-                    key={proj.id}
-                    onClick={() =>
-                      setFilterProjectPath((cur) => (cur === proj.path ? null : proj.path))
-                    }
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        setFilterProjectPath((cur) => (cur === proj.path ? null : proj.path));
+              {projects.length === 0 ? (
+                <p className="px-2.5 py-1.5 text-[11px] text-slate-500">
+                  Nenhum projeto adicionado.
+                </p>
+              ) : (
+                projects.map((proj) => {
+                  const isFiltered = filterProjectPath === proj.path;
+                  return (
+                    <div
+                      key={proj.id}
+                      onClick={() =>
+                        setFilterProjectPath((cur) => (cur === proj.path ? null : proj.path))
                       }
-                    }}
-                    className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors ${
-                      isFiltered
-                        ? "bg-elevated text-tide-glacial border border-tide-light/20"
-                        : "text-slate-300 hover:bg-elevated/60 border border-transparent"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <Folder
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          isFiltered ? "text-tide-light" : "text-slate-500"
-                        }`}
-                      />
-                      <span className="truncate font-medium">{proj.name}</span>
-                    </div>
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          setFilterProjectPath((cur) => (cur === proj.path ? null : proj.path));
+                        }
+                      }}
+                      className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors ${
+                        isFiltered
+                          ? "bg-elevated text-tide-glacial border border-tide-light/20"
+                          : "text-slate-300 hover:bg-elevated/60 border border-transparent"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Folder
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            isFiltered ? "text-tide-light" : "text-slate-500"
+                          }`}
+                        />
+                        <span className="truncate font-medium">{proj.name}</span>
+                      </div>
 
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onDeleteProject(proj.id);
-                        }}
-                        className="rounded-md p-1 text-slate-500 hover:bg-abyss hover:text-tide-amber"
-                        title="Remover da lista"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onNewProjectChat(proj.path);
-                        }}
-                        className="rounded-md p-1 text-slate-400 hover:bg-abyss hover:text-tide-light"
-                        title={`Nova conversa em ${proj.name}`}
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (filterProjectPath === proj.path) {
+                              setFilterProjectPath(null);
+                            }
+                            void onDeleteProject(proj.id);
+                          }}
+                          className="rounded-md p-1 text-slate-500 hover:bg-abyss hover:text-tide-amber"
+                          title="Remover da lista"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onNewProjectChat(proj.path);
+                          }}
+                          className="rounded-md p-1 text-slate-400 hover:bg-abyss hover:text-tide-light"
+                          title={`Nova conversa em ${proj.name}`}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
 

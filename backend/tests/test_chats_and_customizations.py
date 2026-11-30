@@ -225,10 +225,27 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     assert usage.status_code == 200
     assert len(usage.json()["providers"]) == 3
 
-    # 5. Projects CRUD, Git Worktree creation & Plan Mode switch
+    # 5. Projects CRUD (no auto-seeding default project), Git Worktree creation & Plan Mode switch
+    p_initial = client.get("/api/projects")
+    assert p_initial.status_code == 200
+    assert p_initial.json()["projects"] == []
+
     p_add = client.post("/api/projects", json={"path": str(repo)})
     assert p_add.status_code == 200
     assert any(p["name"] == "demo_repo" for p in p_add.json()["projects"])
+    added_proj_id = p_add.json()["project"]["id"]
+
+    p_del = client.delete(f"/api/projects/{added_proj_id}")
+    assert p_del.status_code == 200
+    assert p_del.json()["projects"] == []
+
+    # Listing projects again after deletion must stay empty (never re-create default project)
+    p_after_del = client.get("/api/projects")
+    assert p_after_del.status_code == 200
+    assert p_after_del.json()["projects"] == []
+
+    p_readd = client.post("/api/projects", json={"path": str(repo)})
+    assert p_readd.status_code == 200
 
     wt = client.post(
         "/api/projects/worktree",
