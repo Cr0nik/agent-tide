@@ -44,6 +44,7 @@ from backend.orchestrator.models import (
     ProviderOrderRequest,
     ReorderChatsRequest,
     ResumeFlawRequest,
+    ResumeRunRequest,
     RevalidateRequest,
     SendChatMessageRequest,
     SwitchBranchRequest,
@@ -55,10 +56,8 @@ from backend.orchestrator.models import (
 from backend.orchestrator.voice import (
     VOICE_PRESETS,
     build_jarvis_greeting,
-    build_jarvis_voice_prompt,
     clear_tts_cache,
     detect_voice_capabilities,
-    stream_agy_voice_turn,
     synthesize_speech_mp3,
     transcribe_audio_bytes,
     warmup_voice_engine,
@@ -260,6 +259,14 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+    @app.post("/api/runs/{run_id}/resume")
+    def resume_run(run_id: str, body: ResumeRunRequest | None = None) -> dict[str, Any]:
+        try:
+            note = body.user_note if body else ""
+            return orch.resume_run_background(run_id, user_note=note)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
     @app.post("/api/runs/{run_id}/resume-flaw")
     def resume_flaw(run_id: str, body: ResumeFlawRequest) -> dict[str, Any]:
         try:
@@ -403,24 +410,32 @@ def create_app(
     @app.post("/api/chats/{thread_id}/messages")
     def send_chat_message(thread_id: str, body: SendChatMessageRequest) -> dict[str, Any]:
         try:
-            return chats.send_message(
-                thread_id,
-                content=body.content,
-                attachment_ids=body.attachment_ids,
-                provider=body.provider,
-                model=body.model,
-                effort=body.effort,
-                dry_run=body.dry_run,
-                plan_mode=body.plan_mode,
-                orchestrator_enabled=body.orchestrator_enabled,
-                permission_mode=body.permission_mode,
-                web_search_enabled=body.web_search_enabled,
-                browser_enabled=body.browser_enabled,
-            )
+            with chats.turn_lock(thread_id):
+                return chats.send_message(
+                    thread_id,
+                    content=body.content,
+                    attachment_ids=body.attachment_ids,
+                    provider=body.provider,
+                    model=body.model,
+                    effort=body.effort,
+                    dry_run=body.dry_run,
+                    plan_mode=body.plan_mode,
+                    orchestrator_enabled=body.orchestrator_enabled,
+                    permission_mode=body.permission_mode,
+                    web_search_enabled=body.web_search_enabled,
+                    browser_enabled=body.browser_enabled,
+                )
         except ValueError as exc:
             msg = str(exc)
             status = 404 if "não encontrada" in msg else 400
             raise HTTPException(status_code=status, detail=msg)
+
+    @app.post("/api/chats/{thread_id}/stop")
+    def stop_chat(thread_id: str) -> dict[str, Any]:
+        try:
+            return chats.stop_thread(thread_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/chats/{thread_id}/promote")
     def promote_chat(thread_id: str, body: PromoteChatRequest) -> dict[str, Any]:
@@ -586,77 +601,16 @@ def create_app(
 
     @app.post("/api/voice/call/turn")
     async def voice_call_turn(body: VoiceCallTurnRequest) -> StreamingResponse:
-        """Real-time streaming voice call turn locked to `gemini-4-neon-high` (effort `high`, OAuth real)."""
-        thread = state_store.get_chat_thread(body.thread_id)
-        if not thread:
+        if not state_store.get_chat_thread(body.thread_id):
             raise HTTPException(status_code=404, detail="Conversa não encontrada.")
-
-        gemini_adapter = orch.adapters["gemini"]
-        agy_bin = getattr(gemini_adapter, "resolve_agy_binary", lambda: None)()
-        if not agy_bin:
-            raise HTTPException(
-                status_code=503,
-                detail="Antigravity CLI (agy.exe) não encontrado para o Modo Ligação em tempo real.",
-            )
-
-        existing = state_store.list_chat_messages(body.thread_id)
-        if not existing and thread["title"] in {"Nova Conversa", ""}:
-            state_store.update_chat_thread(
-                body.thread_id, title=body.content.strip().splitlines()[0][:56]
-            )
-
-        state_store.add_chat_message(
-            thread_id=body.thread_id,
-            role="user",
-            content=body.content,
-            provider="gemini",
-            model="gemini-4-neon-high",
-            effort="high",
-            metadata={"voice_call": True},
-        )
-
-        prev_sid = (thread.get("cli_session_id") or "") if thread["provider"] == "gemini" else ""
-        is_first = not bool(prev_sid)
-        proj_dir_str = thread.get("worktree_path") or thread.get("project_dir") or ""
-        proj_name = Path(proj_dir_str).name if proj_dir_str else ""
-        cwd = (
-            Path(proj_dir_str)
-            if proj_dir_str and Path(proj_dir_str).exists()
-            else chats._get_lightweight_chat_cwd()
-        )
-        user_cfg = state_store.get_app_settings()
-        allow_web = bool(thread.get("web_search_enabled", True))
-        allow_browser = bool(thread.get("browser_enabled", True))
-        prompt = build_jarvis_voice_prompt(
-            body.content,
-            is_first_turn=is_first,
-            project_name=proj_name,
-            branch_name=thread.get("branch_name") or "",
-            user_name=user_cfg.get("user_name", ""),
-            user_role=user_cfg.get("user_role", ""),
-            user_context=user_cfg.get("user_context", ""),
-            allow_web_search=allow_web,
-            allow_browser=allow_browser,
-        )
 
         async def sse_gen() -> AsyncIterator[str]:
             q: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
             def _worker() -> None:
                 try:
-                    for item in stream_agy_voice_turn(
-                        agy_executable=agy_bin,
-                        prompt=prompt,
-                        cwd=cwd,
-                        run_id=body.thread_id,
-                        db_path=state_store.db_path,
-                        session_id=prev_sid,
-                        model="gemini-4-neon-high",
-                        effort="high",
-                        allow_web_search=allow_web,
-                        allow_browser=allow_browser,
-                    ):
-                        q.put(item)
+                    with chats.turn_lock(body.thread_id):
+                        chats.send_voice_turn(body.thread_id, body.content, q.put)
                 except Exception as exc:
                     q.put({"type": "error", "error": str(exc)})
                 finally:
@@ -665,37 +619,10 @@ def create_app(
             import threading as _th
 
             _th.Thread(target=_worker, daemon=True).start()
-
             while True:
                 item = await asyncio.to_thread(q.get)
                 if item is None:
                     break
-                if item["type"] == "done":
-                    if item.get("session_id"):
-                        state_store.update_chat_thread(
-                            body.thread_id,
-                            cli_session_id=item["session_id"],
-                            provider="gemini",
-                            model="gemini-4-neon-high",
-                            effort="high",
-                            dry_run=False,
-                        )
-                    u = item.get("usage") or {}
-                    orch.quota.invalidate("gemini")
-                    state_store.add_chat_message(
-                        thread_id=body.thread_id,
-                        role="assistant",
-                        content=item["text"],
-                        provider="gemini",
-                        model="gemini-4-neon-high",
-                        effort="high",
-                        metadata={"voice_call": True, "usage": u},
-                    )
-                    orch._emit(
-                        "chat.message_created",
-                        provider="gemini",
-                        payload={"thread_id": body.thread_id, "voice_call": True},
-                    )
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(

@@ -55,6 +55,63 @@ const DEFAULT_APP_SETTINGS: AppUserSettings = {
   default_dry_run: false,
 };
 
+export const DRAFT_CHAT_ID = "__draft__";
+
+function isVisibleThread(t: ChatThread): boolean {
+  return (
+    (t.message_count ?? 0) > 0 ||
+    Boolean(t.linked_run_id) ||
+    (Boolean(t.title?.trim()) && t.title.trim() !== "Nova Conversa")
+  );
+}
+
+function buildDraftSnapshot(opts: {
+  kind: "normal" | "project_branch";
+  projectDir?: string;
+  branchName?: string;
+  providers: ProviderInfo[];
+  settings: OrchestratorSettings;
+  appSettings: AppUserSettings;
+}): ChatSnapshot {
+  const firstProv = opts.providers[0];
+  const providerId = firstProv?.provider ?? "gemini";
+  const mode = opts.kind === "project_branch" ? opts.settings.mode : "eco";
+  const role = opts.kind === "project_branch" ? "planner" : "executor";
+  const prof = firstProv ? profileForMode(firstProv, mode, opts.settings.model_profiles)?.[role] : undefined;
+  const fallbackModel = firstProv?.available_models?.[0]?.id ?? firstProv?.models?.planner ?? "";
+  const now = new Date().toISOString();
+  return {
+    thread: {
+      id: DRAFT_CHAT_ID,
+      title: "",
+      kind: opts.kind,
+      project_dir: opts.projectDir ?? "",
+      branch_name: opts.branchName ?? "",
+      worktree_path: "",
+      provider: providerId,
+      model: prof?.model || fallbackModel,
+      effort: prof?.effort || "medium",
+      service_tier: "",
+      dry_run: opts.appSettings.default_dry_run,
+      plan_mode: false,
+      orchestrator_enabled: false,
+      orchestrator_mode: "",
+      permission_mode: "turbo",
+      web_search_enabled: true,
+      browser_enabled: true,
+      linked_run_id: "",
+      pinned: false,
+      color: "",
+      sort_order: 0,
+      message_count: 0,
+      created_at: now,
+      updated_at: now,
+    },
+    messages: [],
+    linked_run: null,
+  };
+}
+
 export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
@@ -72,12 +129,23 @@ export default function App() {
 
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [activeChat, setActiveChat] = useState<ChatSnapshot | null>(null);
+  const [workspaceKey, setWorkspaceKey] = useState<string>("init");
+  const [liveActivityByThread, setLiveActivityByThread] = useState<Record<string, string>>({});
+  const [stoppingChats, setStoppingChats] = useState<Set<string>>(() => new Set());
   const [diffSummary, setDiffSummary] = useState<GitDiffSummary | null>(null);
   const [branchInfo, setBranchInfo] = useState<BranchInfo | null>(null);
   const [customizations, setCustomizations] = useState<CustomizationsOverview | null>(null);
   const [inspectedProviderId, setInspectedProviderId] = useState<string | null>(null);
 
-  const [busy, setBusy] = useState(false);
+  const [busyChats, setBusyChats] = useState<Set<string>>(() => new Set());
+  const setChatBusy = useCallback((threadId: string, busy: boolean) => {
+    setBusyChats((previous) => {
+      const next = new Set(previous);
+      if (busy) next.add(threadId);
+      else next.delete(threadId);
+      return next;
+    });
+  }, []);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [failoverPulseKey, setFailoverPulseKey] = useState(0);
   const [callOverlayOpen, setCallOverlayOpen] = useState(false);
@@ -87,7 +155,6 @@ export default function App() {
   const pendingSettingsUpdate = useRef<Promise<unknown>>(Promise.resolve());
   activeChatRef.current = activeChat;
   const activeChatIdRef = useRef<string | null>(null);
-  activeChatIdRef.current = activeChat?.thread.id ?? null;
   const providersRef = useRef<ProviderInfo[]>(providers);
   providersRef.current = providers;
   const appSettingsRef = useRef<AppUserSettings>(appSettings);
@@ -195,24 +262,25 @@ export default function App() {
       setProjects(projRes.projects);
       setDiscoveredProjects(projRes.discovered);
 
-      if (chatsRes.threads.length > 0) {
-        const first = await api.getChat(chatsRes.threads[0].id);
-        setActiveChat(first);
-        if (first.thread.project_dir) {
-          void refreshBranches(first.thread.project_dir);
+      const visibleThreads = chatsRes.threads.filter(isVisibleThread);
+      if (!activeChatIdRef.current && visibleThreads.length > 0) {
+        const firstId = visibleThreads[0].id;
+        activeChatIdRef.current = firstId;
+        const first = await api.getChat(firstId);
+        if (activeChatIdRef.current === firstId) {
+          setActiveChat(first);
+          setWorkspaceKey(firstId);
         }
-      } else {
-        const created = await api.createChat({
+      } else if (!activeChatIdRef.current) {
+        const draftSnap = buildDraftSnapshot({
           kind: "normal",
-          provider: prov.providers[0]?.provider ?? "gemini",
-          dry_run: userCfg.default_dry_run,
-          plan_mode: false,
-          orchestrator_enabled: false,
-          web_search_enabled: true,
-          browser_enabled: true,
+          providers: prov.providers,
+          settings: { ...orchCfg, default_project_dir: dir },
+          appSettings: { ...DEFAULT_APP_SETTINGS, ...userCfg },
         });
-        setActiveChat(created);
-        setThreads([created.thread]);
+        activeChatIdRef.current = DRAFT_CHAT_ID;
+        setActiveChat(draftSnap);
+        setWorkspaceKey(`draft-${Date.now()}`);
       }
 
       void refreshCustomizations(dir);
@@ -235,16 +303,19 @@ export default function App() {
       }
     }, 90_000);
     const onVisibility = () => {
-      if (document.visibilityState === "visible" && Date.now() - lastQuotaPollRef.current > 15_000) {
-        void refreshProviders();
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastQuotaPollRef.current > 15_000) void refreshProviders();
+      if (activeChatIdRef.current && activeChatIdRef.current !== DRAFT_CHAT_ID) {
+        void refreshActiveChat(activeChatIdRef.current);
       }
+      void refreshChats();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [refreshProviders]);
+  }, [refreshActiveChat, refreshChats, refreshProviders]);
 
   useEffect(() => {
     if (activeChat?.thread.project_dir) {
@@ -285,26 +356,90 @@ export default function App() {
     };
 
     const scheduleActiveChat = (threadId: string) => {
+      if (!threadId || threadId === DRAFT_CHAT_ID) return;
       pendingChatId = threadId;
       if (activeChatTimer !== null) return;
       activeChatTimer = window.setTimeout(() => {
         activeChatTimer = null;
         const targetId = pendingChatId;
         pendingChatId = null;
-        if (targetId && activeChatIdRef.current === targetId) {
+        if (targetId && targetId !== DRAFT_CHAT_ID && activeChatIdRef.current === targetId) {
           void refreshActiveChat(targetId);
         }
       }, 160);
     };
 
+    const setThreadLiveActivity = (threadId: string, text: string | null) => {
+      if (!threadId) return;
+      setLiveActivityByThread((prev) => {
+        if (text === null) {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        }
+        if (prev[threadId] === text) return prev;
+        return { ...prev, [threadId]: text };
+      });
+    };
+
     const unsub = subscribeTideEvents(
       (evt: TideEvent) => {
+        const evtThreadId =
+          typeof evt.payload?.thread_id === "string"
+            ? evt.payload.thread_id
+            : evt.run_id && evt.run_id === activeChatRef.current?.linked_run?.run.id
+            ? activeChatIdRef.current ?? ""
+            : "";
+
+        if (evt.event_type === "chat.progress" || evt.event_type === "run.progress") {
+          const msg = typeof evt.payload?.message === "string" ? evt.payload.message : "";
+          if (evtThreadId && msg) setThreadLiveActivity(evtThreadId, msg);
+          return;
+        }
+        if (evt.event_type === "run.planning_started" && evtThreadId) {
+          const hasFeedback = Boolean(evt.payload?.feedback);
+          setThreadLiveActivity(
+            evtThreadId,
+            hasFeedback
+              ? "Replanejando com seu ajuste..."
+              : "Planejando e validando premissas..."
+          );
+        } else if (evt.event_type === "cross_review.started" && evtThreadId) {
+          setThreadLiveActivity(
+            evtThreadId,
+            `Revisão cruzada em ${evt.provider || "outro provedor"}...`
+          );
+        } else if (evt.event_type === "checkpoint.started" && evtThreadId) {
+          const seq = evt.payload?.seq ?? "";
+          const title = typeof evt.payload?.title === "string" ? evt.payload.title : "";
+          setThreadLiveActivity(
+            evtThreadId,
+            `Executando checkpoint #${seq}${title ? `: ${title}` : ""}...`
+          );
+        } else if (evt.event_type === "checkpoint.log" && evtThreadId) {
+          const msg = typeof evt.payload?.message === "string" ? evt.payload.message : "";
+          if (msg) setThreadLiveActivity(evtThreadId, msg);
+        } else if (
+          evtThreadId &&
+          (evt.event_type === "run.awaiting_approval" ||
+            evt.event_type === "run.completed" ||
+            evt.event_type === "run.failed" ||
+            evt.event_type === "run.paused" ||
+            evt.event_type === "run.paused_flaw" ||
+            evt.event_type === "chat.stopped" ||
+            evt.event_type === "chat.message_created")
+        ) {
+          setThreadLiveActivity(evtThreadId, null);
+        }
+
         if (evt.event_type === "tide.failover") {
           setFailoverPulseKey((k) => k + 1);
           scheduleProviders(true);
         } else if (
           evt.event_type === "run.completed" ||
           evt.event_type === "run.approved" ||
+          evt.event_type === "run.resumed" ||
           evt.event_type.startsWith("provider")
         ) {
           scheduleProviders(true);
@@ -318,18 +453,23 @@ export default function App() {
         if (evt.event_type.startsWith("chat.")) {
           scheduleChats();
           // Only refresh currently open chat if the event belongs to IT (never revert a brand-new chat on chat.created!)
-          const evtThreadId =
-            typeof evt.payload?.thread_id === "string" ? evt.payload.thread_id : "";
           if (
             evt.event_type !== "chat.created" &&
             activeChatIdRef.current &&
+            activeChatIdRef.current !== DRAFT_CHAT_ID &&
             (!evtThreadId || evtThreadId === activeChatIdRef.current)
           ) {
             scheduleActiveChat(activeChatIdRef.current);
           }
           return;
         }
-        if (activeChatIdRef.current) {
+        if (
+          activeChatIdRef.current &&
+          activeChatIdRef.current !== DRAFT_CHAT_ID &&
+          (!evt.run_id ||
+            evt.run_id === activeChatRef.current?.linked_run?.run.id ||
+            evtThreadId === activeChatIdRef.current)
+        ) {
           scheduleActiveChat(activeChatIdRef.current);
         }
       },
@@ -341,6 +481,10 @@ export default function App() {
           sseLostRef.current = false;
           setErrorBanner(null);
           scheduleProviders(true);
+          scheduleChats();
+          if (activeChatIdRef.current && activeChatIdRef.current !== DRAFT_CHAT_ID) {
+            scheduleActiveChat(activeChatIdRef.current);
+          }
         }
       }
     );
@@ -431,66 +575,49 @@ export default function App() {
   // ---- Chat & Branch / Worktree Actions ----
   const handleNewNormalChat = useCallback(async () => {
     setErrorBanner(null);
-    const created = await api.createChat({
+    const draftSnap = buildDraftSnapshot({
       kind: "normal",
-      provider: providersRef.current[0]?.provider ?? "gemini",
-      dry_run: appSettingsRef.current.default_dry_run,
-      plan_mode: false,
-      orchestrator_enabled: false,
-      web_search_enabled: true,
-      browser_enabled: true,
+      providers: providersRef.current,
+      settings: settingsRef.current,
+      appSettings: appSettingsRef.current,
     });
-    activeChatIdRef.current = created.thread.id;
-    setActiveChat(created);
+    activeChatIdRef.current = DRAFT_CHAT_ID;
+    setActiveChat(draftSnap);
+    setWorkspaceKey(`draft-${Date.now()}`);
     setActiveView("chat");
-    setThreads((prev) => [
-      ...prev.filter((t) => t.pinned),
-      created.thread,
-      ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
-    ]);
-    await refreshChats();
-  }, [refreshChats]);
+    setBranchInfo(null);
+  }, []);
 
-  const handleNewProjectChat = useCallback(
-    async (projectPath: string) => {
-      setErrorBanner(null);
-      let curBranch = "main";
-      try {
-        const b = await api.getBranches(projectPath);
-        setBranchInfo(b);
-        if (b.current_branch) curBranch = b.current_branch;
-      } catch {
-        // non-git folder ok
-      }
-      const created = await api.createChat({
-        kind: "project_branch",
-        project_dir: projectPath,
-        branch_name: curBranch,
-        provider: providersRef.current[0]?.provider ?? "gemini",
-        dry_run: appSettingsRef.current.default_dry_run,
-        plan_mode: false,
-        orchestrator_enabled: false,
-        web_search_enabled: true,
-        browser_enabled: true,
-      });
-      activeChatIdRef.current = created.thread.id;
-      setActiveChat(created);
-      setActiveView("chat");
-      setThreads((prev) => [
-        ...prev.filter((t) => t.pinned),
-        created.thread,
-        ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
-      ]);
-      await refreshChats();
-    },
-    [refreshChats]
-  );
+  const handleNewProjectChat = useCallback(async (projectPath: string) => {
+    setErrorBanner(null);
+    let curBranch = "main";
+    try {
+      const b = await api.getBranches(projectPath);
+      setBranchInfo(b);
+      if (b.current_branch) curBranch = b.current_branch;
+    } catch {
+      // non-git folder ok
+    }
+    const draftSnap = buildDraftSnapshot({
+      kind: "project_branch",
+      projectDir: projectPath,
+      branchName: curBranch,
+      providers: providersRef.current,
+      settings: settingsRef.current,
+      appSettings: appSettingsRef.current,
+    });
+    activeChatIdRef.current = DRAFT_CHAT_ID;
+    setActiveChat(draftSnap);
+    setWorkspaceKey(`draft-${Date.now()}`);
+    setActiveView("chat");
+  }, []);
 
   const handleSelectChat = useCallback(async (threadId: string) => {
     activeChatIdRef.current = threadId;
     const snap = await api.getChat(threadId);
     if (activeChatIdRef.current === threadId) {
       setActiveChat(snap);
+      setWorkspaceKey(threadId);
       setActiveView("chat");
     }
   }, []);
@@ -555,15 +682,15 @@ export default function App() {
       const nextList = threadsRef.current.filter((t) => t.id !== threadId);
       setThreads(nextList);
       if (activeChatIdRef.current === threadId) {
-        if (nextList.length > 0) {
-          const nextSnap = await api.getChat(nextList[0].id);
-          setActiveChat(nextSnap);
+        const visibleNext = nextList.filter(isVisibleThread);
+        if (visibleNext.length > 0) {
+          await handleSelectChat(visibleNext[0].id);
         } else {
           await handleNewNormalChat();
         }
       }
     },
-    [handleNewNormalChat]
+    [handleNewNormalChat, handleSelectChat]
   );
 
   const handleUpdateChat = useCallback(
@@ -586,6 +713,19 @@ export default function App() {
     }) => {
       const cur = activeChatRef.current;
       if (!cur) return;
+      if (cur.thread.id === DRAFT_CHAT_ID) {
+        setActiveChat((prev) => {
+          if (!prev || prev.thread.id !== DRAFT_CHAT_ID) return prev;
+          return {
+            ...prev,
+            thread: {
+              ...prev.thread,
+              ...patch,
+            },
+          };
+        });
+        return;
+      }
       const previous = pendingChatUpdate.current ?? Promise.resolve();
       const request = previous.catch(() => undefined).then(() => api.updateChat(cur.thread.id, patch));
       pendingChatUpdate.current = request;
@@ -673,18 +813,78 @@ export default function App() {
     [handleUpdateChat]
   );
 
+  const ensurePersistedChat = useCallback(async (): Promise<ChatThread | null> => {
+    const cur = activeChatRef.current;
+    if (!cur) return null;
+    if (cur.thread.id !== DRAFT_CHAT_ID) {
+      const saved = await pendingChatUpdate.current;
+      return saved?.thread.id === cur.thread.id ? saved.thread : cur.thread;
+    }
+    const t = cur.thread;
+    let created = await api.createChat({
+      title: "",
+      kind: t.kind,
+      project_dir: t.project_dir,
+      branch_name: t.branch_name,
+      worktree_path: t.worktree_path,
+      provider: t.provider,
+      model: t.model,
+      effort: t.effort,
+      dry_run: t.dry_run,
+      plan_mode: t.plan_mode,
+      orchestrator_enabled: t.orchestrator_enabled,
+      permission_mode: t.permission_mode ?? "turbo",
+      web_search_enabled: t.web_search_enabled ?? true,
+      browser_enabled: t.browser_enabled ?? true,
+    });
+    if (t.orchestrator_mode || t.service_tier) {
+      created = await api.updateChat(created.thread.id, {
+        orchestrator_mode: t.orchestrator_mode || undefined,
+        service_tier: t.service_tier || undefined,
+      });
+    }
+    if (activeChatIdRef.current === DRAFT_CHAT_ID) {
+      activeChatIdRef.current = created.thread.id;
+      setActiveChat(created);
+    }
+    return created.thread;
+  }, []);
+
+  const handleEnsureThreadId = useCallback(async (): Promise<string | null> => {
+    const t = await ensurePersistedChat();
+    return t?.id ?? null;
+  }, [ensurePersistedChat]);
+
   const handleSendChatMessage = useCallback(
-    async (content: string, attachmentIds: string[] = []): Promise<string | null> => {
+    async (
+      content: string,
+      attachmentIds: string[] = [],
+      localFiles: File[] = []
+    ): Promise<string | null> => {
       const cur = activeChatRef.current;
       if (!cur) return null;
-      setBusy(true);
+      const initialId = cur.thread.id;
+      setChatBusy(initialId, true);
       setErrorBanner(null);
+      let persistedId = initialId;
       try {
-        const saved = await pendingChatUpdate.current;
-        const thread = saved?.thread.id === cur.thread.id ? saved.thread : cur.thread;
+        const thread = await ensurePersistedChat();
+        if (!thread) return null;
+        persistedId = thread.id;
+        if (persistedId !== initialId) {
+          setChatBusy(persistedId, true);
+          setChatBusy(initialId, false);
+        }
+
+        let finalAttachmentIds = [...attachmentIds];
+        if (localFiles.length > 0) {
+          const uploaded = await api.uploadChatAttachments(thread.id, localFiles);
+          finalAttachmentIds = [...finalAttachmentIds, ...uploaded.attachments.map((a) => a.id)];
+        }
+
         const updated = await api.sendChatMessage(thread.id, {
           content,
-          attachment_ids: attachmentIds,
+          attachment_ids: finalAttachmentIds,
           provider: thread.provider,
           model: thread.model,
           effort: thread.effort,
@@ -695,21 +895,76 @@ export default function App() {
           web_search_enabled: thread.web_search_enabled ?? true,
           browser_enabled: thread.browser_enabled ?? true,
         });
-        setActiveChat(updated);
+        if (activeChatIdRef.current === thread.id) setActiveChat(updated);
         await Promise.all([refreshChats(), refreshProviders()]);
         const lastAssistant = [...updated.messages]
           .reverse()
           .find((m) => m.role === "assistant");
         return lastAssistant?.content ?? null;
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
+        if (activeChatIdRef.current === persistedId || activeChatIdRef.current === initialId) {
+          setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
+        }
         return null;
       } finally {
-        setBusy(false);
+        setChatBusy(initialId, false);
+        setChatBusy(persistedId, false);
+        setLiveActivityByThread((prev) => {
+          if (!(persistedId in prev) && !(initialId in prev)) return prev;
+          const next = { ...prev };
+          delete next[initialId];
+          delete next[persistedId];
+          return next;
+        });
       }
     },
-    [refreshChats, refreshProviders]
+    [ensurePersistedChat, refreshChats, refreshProviders, setChatBusy]
   );
+
+  const handleStopChat = useCallback(async () => {
+    const cur = activeChatRef.current;
+    if (!cur || cur.thread.id === DRAFT_CHAT_ID) return;
+    const tid = cur.thread.id;
+    setStoppingChats((prev) => {
+      const next = new Set(prev);
+      next.add(tid);
+      return next;
+    });
+    try {
+      const stopped = await api.stopChat(tid);
+      if (activeChatIdRef.current === tid) {
+        setActiveChat(stopped);
+      }
+      setLiveActivityByThread((prev) => {
+        if (!(tid in prev)) return prev;
+        const next = { ...prev };
+        delete next[tid];
+        return next;
+      });
+      await refreshChats();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao interromper execução.");
+    } finally {
+      setStoppingChats((prev) => {
+        const next = new Set(prev);
+        next.delete(tid);
+        return next;
+      });
+    }
+  }, [refreshChats]);
+
+  const handleResumeRun = useCallback(async () => {
+    const cur = activeChatRef.current;
+    const runId = cur?.linked_run?.run.id;
+    if (!runId || !cur) return;
+    setChatBusy(cur.thread.id, true);
+    try {
+      await api.resumeRun(runId);
+      await refreshActiveChat(cur.thread.id);
+    } finally {
+      setChatBusy(cur.thread.id, false);
+    }
+  }, [refreshActiveChat, setChatBusy]);
 
   const handleRefreshAfterVoiceTurn = useCallback(async () => {
     const cur = activeChatRef.current;
@@ -727,15 +982,15 @@ export default function App() {
       const cur = activeChatRef.current;
       const runId = cur?.linked_run?.run.id;
       if (!runId || !cur) return;
-      setBusy(true);
+      setChatBusy(cur.thread.id, true);
       try {
         await api.approveRun(runId, note);
         await refreshActiveChat(cur.thread.id);
       } finally {
-        setBusy(false);
+        setChatBusy(cur.thread.id, false);
       }
     },
-    [refreshActiveChat]
+    [refreshActiveChat, setChatBusy]
   );
 
   const handleAdjustRun = useCallback(
@@ -743,15 +998,15 @@ export default function App() {
       const cur = activeChatRef.current;
       const runId = cur?.linked_run?.run.id;
       if (!runId || !cur) return;
-      setBusy(true);
+      setChatBusy(cur.thread.id, true);
       try {
         await api.adjustPlan(runId, feedback);
         await refreshActiveChat(cur.thread.id);
       } finally {
-        setBusy(false);
+        setChatBusy(cur.thread.id, false);
       }
     },
-    [refreshActiveChat]
+    [refreshActiveChat, setChatBusy]
   );
 
   const handleResumeFlaw = useCallback(
@@ -759,15 +1014,15 @@ export default function App() {
       const cur = activeChatRef.current;
       const runId = cur?.linked_run?.run.id;
       if (!runId || !cur) return;
-      setBusy(true);
+      setChatBusy(cur.thread.id, true);
       try {
         await api.resumeFlaw(runId, note, action);
         await refreshActiveChat(cur.thread.id);
       } finally {
-        setBusy(false);
+        setChatBusy(cur.thread.id, false);
       }
     },
-    [refreshActiveChat]
+    [refreshActiveChat, setChatBusy]
   );
 
   const handlePauseRun = useCallback(async () => {
@@ -865,7 +1120,9 @@ export default function App() {
 
         {activeView === "chat" && activeChat && (
           <ChatWorkspace
+            key={workspaceKey}
             snapshot={activeChat}
+            isDraft={activeChat.thread.id === DRAFT_CHAT_ID}
             providers={providers}
             projects={projects}
             orchestratorSettings={settings}
@@ -873,8 +1130,12 @@ export default function App() {
             branchInfo={branchInfo}
             sseConnected={sseConnected}
             diffSummary={diffSummary}
-            busy={busy}
+            busy={busyChats.has(activeChat.thread.id)}
+            stopping={stoppingChats.has(activeChat.thread.id)}
+            liveActivity={liveActivityByThread[activeChat.thread.id] ?? ""}
             onSendMessage={handleSendChatMessage}
+            onStopChat={handleStopChat}
+            onEnsureThread={handleEnsureThreadId}
             onRefreshAfterVoiceTurn={handleRefreshAfterVoiceTurn}
             onUpdateAppSettings={handleSaveAppSettings}
             onUpdateThread={handleUpdateChat}
@@ -887,6 +1148,7 @@ export default function App() {
             onAdjustRun={handleAdjustRun}
             onResumeFlaw={handleResumeFlaw}
             onPauseRun={handlePauseRun}
+            onResumeRun={handleResumeRun}
             onFailoverRun={handleFailoverRun}
             onRefreshDiff={handleRefreshDiff}
             onCallOpenChange={setCallOverlayOpen}

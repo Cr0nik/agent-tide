@@ -1,4 +1,4 @@
-<!-- AGENT-TIDE:START hash:aa12a5853cb2 -->
+<!-- AGENT-TIDE:START hash:a16046c19141 -->
 # Agent Tide — Contrato Unificado (Multi-Provedor)
 
 > As seções **1** e **2** (Rigor Epistêmico e Economia de Tokens/Contexto) são **sempre ativas em todas as sessões** (chats diretos, projetos/branches, runs orquestradas e CLIs/IDEs standalone). Quando `run_id` estiver ativo, a seção **3** também se aplica com precedência sobre regras interativas pessoais.
@@ -6,6 +6,7 @@
 ## 1. Senso Crítico & Rigor Epistêmico
 - Questione premissas falhas, contradições e trade-offs ocultos **antes** de codar.
 - **Proibido inventar** arquivos, símbolos, versões, schemas ou flags de CLI. Verifique no código ou via `--help`; tudo não verificado deve ser marcado explicitamente como `[NÃO VERIFICADO]`.
+- **Commit e push:** só execute `git commit` ou `git push` mediante pedido explícito do usuário para a ação e o repositório em questão. Se a ação for necessária e ainda não foi autorizada, pergunte antes. Fechar um checkpoint ou aprovar um plano não autoriza commit nem push.
 - **Planejador:** toda proposta de plano DEVE conter o bloco estruturado `## Crítica & Premissas` listando **Riscos**, **Trade-offs** e itens **`[NÃO VERIFICADO]`**.
 - **Executor:** se encontrar contradição real no código ou premissa quebrada do plano, **não improvise gambiarra** — chame `flag_premise_flaw(run_id, checkpoint_id, finding, unverified_items)` e interrompa imediatamente.
 

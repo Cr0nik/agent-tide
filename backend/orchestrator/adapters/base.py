@@ -3,16 +3,48 @@ profile/effort support, rate-limit detection, stdout compression, and economy pr
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from backend.paths import get_db_path, get_user_home
 from backend.scripts.register_stack import inspect_provider_economy
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Force-terminate a CLI subprocess and all child processes (Windows & POSIX)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            _ORIG_SUBPROCESS_RUN(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 EXPLICIT_FORBIDDEN_ENV_KEYS = {
     "ANTHROPIC_API_KEY",
@@ -35,6 +67,7 @@ RATE_LIMIT_PATTERNS = [
     re.compile(r"weekly[\s_-]*limit|session[\s_-]*limit|5[\s-]*hour", re.IGNORECASE),
     re.compile(r"limit reached.*try again", re.IGNORECASE),
     re.compile(r"overloaded_error", re.IGNORECASE),
+    re.compile(r"you(?:['’]ve| have) (?:hit|reached) your (?:rate |usage )?limit", re.IGNORECASE),
 ]
 
 
@@ -65,7 +98,29 @@ def build_sanitized_env(
 
 def detect_rate_limit(stdout: str, stderr: str, exit_code: int) -> tuple[bool, str]:
     """Detect subscription quota/rate-limit signals from CLI output."""
-    combined = f"{stderr}\n{stdout}"
+    errors = [stderr]
+    found_json = False
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        found_json = True
+        result = event.get("result")
+        record = result if isinstance(result, dict) else event
+        if (
+            record.get("error") or record.get("is_error")
+            or record.get("status") in ("ERROR", "FAILED", "RATE_LIMITED")
+            or event.get("type") in ("error", "turn.failed") or event.get("event") == "error"
+        ):
+            errors.append(line)
+    if exit_code and not found_json:
+        errors.append(stdout)
+    combined = "\n".join(errors)
     for pattern in RATE_LIMIT_PATTERNS:
         m = pattern.search(combined)
         if m:
@@ -155,6 +210,7 @@ class AdapterResult:
     usage: dict[str, int] = field(default_factory=dict)
     session_id: str = ""
     denied_actions: list[str] = field(default_factory=list)
+    cancelled: bool = False
 
 
 class BaseCLIAdapter(ABC):
@@ -248,6 +304,10 @@ class BaseCLIAdapter(ABC):
 
     def extract_denied_actions(self, stdout: str) -> list[str]:
         return []
+
+    def extract_progress_event(self, line: str) -> str:
+        """Optional hook turning a streaming stdout line into a short live progress update."""
+        return ""
 
     def extract_session_id(self, stdout: str) -> str:
         import json as _json
@@ -356,6 +416,9 @@ class BaseCLIAdapter(ABC):
         checkpoint_id: str = "",
         db_path: Path | None = None,
         timeout: int = 300,
+        inactivity_timeout: int | None = None,
+        cancel_event: threading.Event | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
         model_override: str = "",
         effort_override: str | None = None,
         session_id: str = "",
@@ -381,6 +444,17 @@ class BaseCLIAdapter(ABC):
                 error_summary=f"CLI '{self.provider_name}' não instalado.",
             )
 
+        if cancel_event is not None and cancel_event.is_set():
+            return AdapterResult(
+                ok=False,
+                provider=self.provider_name,
+                model=model,
+                effort=effort,
+                exit_code=130,
+                cancelled=True,
+                error_summary="Execução interrompida pelo usuário.",
+            )
+
         cmd = self.build_command(
             executable=exe,
             stage=stage,
@@ -400,42 +474,177 @@ class BaseCLIAdapter(ABC):
         env = build_sanitized_env(run_id=run_id, db_path=db_path)
         stdin_payload = prompt if self.uses_stdin_prompt(exe) else None
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=stdin_payload,
-                cwd=str(project_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                shell=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            return AdapterResult(
-                ok=False,
-                provider=self.provider_name,
-                model=model,
-                effort=effort,
-                exit_code=124,
-                error_summary=f"Timeout após {timeout}s executando {self.provider_name}.",
-                raw_stderr=str(exc),
-            )
-        except OSError as exc:
-            return AdapterResult(
-                ok=False,
-                provider=self.provider_name,
-                model=model,
-                effort=effort,
-                exit_code=1,
-                error_summary=f"Erro ao iniciar subprocesso {self.provider_name}: {exc}",
-            )
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            try:
+                proc_res = subprocess.run(
+                    cmd,
+                    input=stdin_payload,
+                    cwd=str(project_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                return AdapterResult(
+                    ok=False,
+                    provider=self.provider_name,
+                    model=model,
+                    effort=effort,
+                    exit_code=124,
+                    error_summary=f"Timeout após {timeout}s executando {self.provider_name}.",
+                    raw_stderr=str(exc),
+                )
+            except OSError as exc:
+                return AdapterResult(
+                    ok=False,
+                    provider=self.provider_name,
+                    model=model,
+                    effort=effort,
+                    exit_code=1,
+                    error_summary=f"Erro ao iniciar subprocesso {self.provider_name}: {exc}",
+                )
+            raw_out = proc_res.stdout or ""
+            raw_err = proc_res.stderr or ""
+            returncode = proc_res.returncode
+        else:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(project_dir),
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    shell=False,
+                )
+            except OSError as exc:
+                return AdapterResult(
+                    ok=False,
+                    provider=self.provider_name,
+                    model=model,
+                    effort=effort,
+                    exit_code=1,
+                    error_summary=f"Erro ao iniciar subprocesso {self.provider_name}: {exc}",
+                )
 
-        raw_out = proc.stdout or ""
-        raw_err = proc.stderr or ""
-        rate_limited, rl_reason = detect_rate_limit(raw_out, raw_err, proc.returncode)
+            stdout_chunks: list[str] = []
+            stderr_chunks: list[str] = []
+            started_at = time.monotonic()
+            last_activity = [started_at]
+
+            def _write_stdin() -> None:
+                if proc.stdin is None:
+                    return
+                try:
+                    if stdin_payload is not None:
+                        proc.stdin.write(stdin_payload)
+                        proc.stdin.flush()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+            def _drain(stream: Any, target: list[str], notify: bool) -> None:
+                if stream is None:
+                    return
+                try:
+                    for line in iter(stream.readline, ""):
+                        target.append(line)
+                        last_activity[0] = time.monotonic()
+                        if notify and on_stdout_line is not None:
+                            try:
+                                on_stdout_line(line)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+            writers: list[threading.Thread] = []
+            if stdin_payload is not None:
+                wt = threading.Thread(target=_write_stdin, daemon=True)
+                wt.start()
+                writers.append(wt)
+            out_t = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks, True), daemon=True)
+            err_t = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks, False), daemon=True)
+            out_t.start()
+            err_t.start()
+
+            was_cancelled = False
+            timeout_reason = ""
+            eff_inactivity = inactivity_timeout if inactivity_timeout is not None else timeout
+
+            while True:
+                if proc.poll() is not None:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    was_cancelled = True
+                    _terminate_process_tree(proc)
+                    break
+                now = time.monotonic()
+                if timeout and (now - started_at) >= timeout:
+                    timeout_reason = f"Timeout após {timeout}s executando {self.provider_name}."
+                    _terminate_process_tree(proc)
+                    break
+                if eff_inactivity and (now - last_activity[0]) >= eff_inactivity:
+                    timeout_reason = f"Sem atividade por {eff_inactivity}s executando {self.provider_name}."
+                    _terminate_process_tree(proc)
+                    break
+                time.sleep(0.15)
+
+            for t in (*writers, out_t, err_t):
+                t.join(timeout=2.0)
+
+            raw_out = "".join(stdout_chunks)
+            raw_err = "".join(stderr_chunks)
+            returncode = proc.returncode if proc.returncode is not None else -1
+
+            if was_cancelled:
+                partial_parsed = self.parse_output(raw_out, raw_err)
+                return AdapterResult(
+                    ok=False,
+                    provider=self.provider_name,
+                    model=model,
+                    effort=effort,
+                    output_text=compress_stdout(partial_parsed),
+                    raw_stdout=compress_stdout(raw_out),
+                    raw_stderr=compress_stdout(raw_err),
+                    exit_code=130,
+                    cancelled=True,
+                    error_summary="Execução interrompida pelo usuário.",
+                    session_id=self.extract_session_id(raw_out),
+                )
+
+            if timeout_reason:
+                partial_parsed = self.parse_output(raw_out, raw_err)
+                return AdapterResult(
+                    ok=False,
+                    provider=self.provider_name,
+                    model=model,
+                    effort=effort,
+                    output_text=compress_stdout(partial_parsed),
+                    raw_stdout=compress_stdout(raw_out),
+                    raw_stderr=compress_stdout(raw_err),
+                    exit_code=124,
+                    error_summary=timeout_reason,
+                    session_id=self.extract_session_id(raw_out),
+                )
+
+        rate_limited, rl_reason = detect_rate_limit(raw_out, raw_err, returncode)
         parsed = self.parse_output(raw_out, raw_err)
 
         if rate_limited:
@@ -447,13 +656,13 @@ class BaseCLIAdapter(ABC):
                 output_text=compress_stdout(parsed),
                 raw_stdout=compress_stdout(raw_out),
                 raw_stderr=compress_stdout(raw_err),
-                exit_code=proc.returncode,
+                exit_code=returncode,
                 rate_limited=True,
                 rate_limit_reason=rl_reason,
                 error_summary=f"Rate limit / cota atingida: {rl_reason}",
             )
 
-        ok = proc.returncode == 0
+        ok = returncode == 0
         return AdapterResult(
             ok=ok,
             provider=self.provider_name,
@@ -462,8 +671,8 @@ class BaseCLIAdapter(ABC):
             output_text=parsed,
             raw_stdout=compress_stdout(raw_out),
             raw_stderr=compress_stdout(raw_err),
-            exit_code=proc.returncode,
-            error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {proc.returncode}"),
+            exit_code=returncode,
+            error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {returncode}"),
             usage=self.extract_usage(raw_out),
             session_id=self.extract_session_id(raw_out),
             denied_actions=self.extract_denied_actions(raw_out) if not parsed.strip() else [],

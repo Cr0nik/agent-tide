@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
@@ -10,12 +10,12 @@ import {
   FileDiff,
   GitCommit,
   Loader2,
-  Pause,
   PauseCircle,
   Play,
   RotateCcw,
   ShieldAlert,
   Shuffle,
+  Square,
   TerminalSquare,
   Waves,
 } from "lucide-react";
@@ -27,10 +27,13 @@ interface InlineOrchestratorCardProps {
   snapshot: RunSnapshot;
   diffSummary: GitDiffSummary | null;
   busy: boolean;
+  replanning?: boolean;
+  liveActivity?: string;
   onApprove: (note: string) => Promise<void>;
   onAdjust: (feedback: string) => Promise<void>;
   onResumeFlaw: (note: string, action: "continue" | "replan") => Promise<void>;
   onPause: () => Promise<void>;
+  onResume: () => Promise<void>;
   onFailover: () => Promise<void>;
   onRefreshDiff: () => Promise<void>;
 }
@@ -39,14 +42,42 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
   snapshot,
   diffSummary,
   busy,
+  replanning = false,
+  liveActivity = "",
   onApprove,
   onAdjust,
   onResumeFlaw,
   onPause,
+  onResume,
   onFailover,
   onRefreshDiff,
 }: InlineOrchestratorCardProps) {
   const { run, checkpoints, critiques, decisions, events } = snapshot;
+  const storageKey = `agent-tide:run-collapsed:${run.id}`;
+  const [collapsed, setCollapsed] = useState(() => {
+    if (run.status === "awaiting_approval" || run.status === "paused_flaw") return false;
+    return window.localStorage.getItem(storageKey) === "1";
+  });
+  const prevStateRef = useRef<{ status: string; updatedAt: string }>({
+    status: run.status,
+    updatedAt: run.updated_at,
+  });
+
+  // Automatically reveal the card whenever a plan/replan finishes awaiting approval or needs a flaw decision
+  useEffect(() => {
+    const prev = prevStateRef.current;
+    const statusChanged = prev.status !== run.status;
+    const replanUpdated =
+      run.status === "awaiting_approval" && prev.updatedAt !== run.updated_at;
+    prevStateRef.current = { status: run.status, updatedAt: run.updated_at };
+    if (
+      (statusChanged && (run.status === "awaiting_approval" || run.status === "paused_flaw")) ||
+      replanUpdated
+    ) {
+      setCollapsed(false);
+      window.localStorage.removeItem(storageKey);
+    }
+  }, [run.status, run.updated_at, storageKey]);
   const [showCritiqueDetails, setShowCritiqueDetails] = useState(true);
   const [showAdjust, setShowAdjust] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -65,6 +96,50 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
   const tradeoffs = critiques.filter((c) => c.kind === "tradeoff");
 
   const isRunning = run.status === "executing" || run.status === "failover";
+  const isPlanning =
+    replanning ||
+    run.status === "planning" ||
+    run.status === "critique_gate" ||
+    run.status === "cross_review";
+  const canResume =
+    (run.status === "paused" || run.status === "failed") &&
+    checkpoints.length > 0 &&
+    !replanning;
+
+  const latestLogMessage = (() => {
+    if (liveActivity) return liveActivity;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.event_type === "checkpoint.log" && typeof ev.payload?.message === "string") {
+        return ev.payload.message;
+      }
+      if (ev.event_type === "checkpoint.started" && typeof ev.payload?.title === "string") {
+        return `Checkpoint #${ev.payload.seq ?? ""}: ${ev.payload.title}`;
+      }
+    }
+    return "";
+  })();
+
+  const statusHeadline = isPlanning
+    ? liveActivity ||
+      (replanning
+        ? "Atualizando plano com sua mensagem..."
+        : run.status === "cross_review"
+        ? `Revisão cruzada em ${run.active_provider ?? "outro provedor"}...`
+        : run.status === "critique_gate"
+        ? "Validando premissas no Critique Gate..."
+        : "Planejando checkpoints e premissas...")
+    : run.status === "awaiting_approval"
+    ? "Plano validado no Critique Gate · Aguardando sua aprovação"
+    : run.status === "paused_flaw"
+    ? "Pausado: contradição detectada no código"
+    : run.status === "completed"
+    ? `Concluído · ${completed}/${total} checkpoints`
+    : run.status === "failed"
+    ? `Falhou · ${completed}/${total} checkpoints`
+    : run.status === "paused"
+    ? `Pausado · ${completed}/${total} checkpoints`
+    : `Ativo em ${run.active_provider ?? "—"} · ${completed}/${total} checkpoints`;
 
   const toggleDrawer = async (tab: "decisions" | "diff" | "logs") => {
     if (openDrawer === tab) {
@@ -84,11 +159,15 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
     >
       {/* Compact Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-tide-light/10 px-5 py-3.5 bg-elevated/40">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-tide-action/15 text-tide-light">
-            <Waves className="h-3.5 w-3.5" />
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-tide-action/15 text-tide-light">
+            {isPlanning || isRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Waves className="h-3.5 w-3.5" />
+            )}
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-slate-100">
                 Orquestrador · {run.mode === "power" ? "Máximo" : run.mode === "eco" ? "Eco" : "Padrão"}
@@ -99,58 +178,102 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-slate-400">
-              {run.status === "awaiting_approval"
-                ? "Plano validado no Critique Gate · Aguardando sua aprovação"
-                : run.status === "paused_flaw"
-                ? "Pausado: contradição detectada no código"
-                : run.status === "completed"
-                ? `Concluído · ${completed}/${total} checkpoints`
-                : `Ativo em ${run.active_provider ?? "—"} · ${completed}/${total} checkpoints`}
+            <div className="truncate text-[11px] text-slate-400">
+              {statusHeadline}
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {(isRunning || isPlanning) && (
+            <button
+              type="button"
+              onClick={() => void onPause()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-500/15 px-2.5 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25 hover:text-white transition-colors"
+            >
+              <Square className="h-2.5 w-2.5 fill-current" /> Parar
+            </button>
+          )}
           {isRunning && (
-            <>
-              <button
-                type="button"
-                onClick={() => void onPause()}
-                className="inline-flex items-center gap-1 rounded-lg border border-tide-light/15 bg-abyss/70 px-2.5 py-1.5 text-[11px] text-slate-200 hover:bg-elevated"
-              >
-                <Pause className="h-3 w-3" /> Pausar
-              </button>
-              <button
-                type="button"
-                onClick={() => void onFailover()}
-                className="inline-flex items-center gap-1 rounded-lg border border-tide-light/15 bg-abyss/70 px-2.5 py-1.5 text-[11px] text-tide-light hover:bg-elevated"
-              >
-                <Shuffle className="h-3 w-3" /> Trocar assinatura
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={() => void onFailover()}
+              className="inline-flex items-center gap-1 rounded-lg border border-tide-light/15 bg-abyss/70 px-2.5 py-1.5 text-[11px] text-tide-light hover:bg-elevated"
+            >
+              <Shuffle className="h-3 w-3" /> Trocar assinatura
+            </button>
+          )}
+          {canResume && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onResume()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-tide-ready/40 bg-tide-ready/15 px-2.5 py-1.5 text-[11px] font-semibold text-tide-ready hover:bg-tide-ready/25 transition-colors disabled:opacity-50"
+            >
+              <Play className="h-3 w-3 fill-current" /> Retomar
+            </button>
           )}
           <span className="font-mono text-xs text-tide-light">{pct}%</span>
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            aria-controls={`run-details-${run.id}`}
+            onClick={() => {
+              window.localStorage.setItem(storageKey, collapsed ? "0" : "1");
+              setCollapsed(!collapsed);
+            }}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-300 hover:bg-elevated"
+          >
+            <ChevronDown className={`h-3.5 w-3.5 ${collapsed ? "" : "rotate-180"}`} />
+            {collapsed ? "Expandir" : "Minimizar"}
+          </button>
         </div>
       </div>
 
       {/* Slim Progress Line */}
-      <div className="h-1 w-full bg-abyss">
-        <motion.div
-          className="h-full"
-          style={{
-            background:
-              run.status === "paused_flaw"
-                ? "linear-gradient(90deg, #FCD34D, #7DD3FC)"
-                : "linear-gradient(90deg, #38BDF8, #5EEAD4)",
-          }}
-          initial={{ width: 0 }}
-          animate={{ width: `${pct}%` }}
-          transition={CALM_SPRING}
-        />
+      <div className="relative h-1 w-full overflow-hidden bg-abyss">
+        {isPlanning ? (
+          <motion.div
+            className="absolute inset-y-0 w-1/2 rounded-full"
+            style={{
+              background: "linear-gradient(90deg, transparent, #38BDF8, #5EEAD4, transparent)",
+            }}
+            animate={{ x: ["-100%", "220%"] }}
+            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut" }}
+          />
+        ) : (
+          <motion.div
+            className="h-full"
+            style={{
+              background:
+                run.status === "paused_flaw"
+                  ? "linear-gradient(90deg, #FCD34D, #7DD3FC)"
+                  : "linear-gradient(90deg, #38BDF8, #5EEAD4)",
+            }}
+            initial={{ width: 0 }}
+            animate={{ width: `${pct}%` }}
+            transition={CALM_SPRING}
+          />
+        )}
       </div>
 
-      <div className="p-5 space-y-4">
+      {isRunning && latestLogMessage && (
+        <div className="flex items-center gap-2 border-b border-tide-light/10 bg-abyss/55 px-5 py-2 text-[11px] text-slate-300">
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-tide-ready animate-pulse" />
+          <span className="truncate font-mono text-[10.5px] text-tide-glacial">
+            {latestLogMessage}
+          </span>
+        </div>
+      )}
+
+      <div id={`run-details-${run.id}`} hidden={collapsed} className="p-5 space-y-4">
+        {run.status === "paused" && checkpoints.length > 0 && !replanning && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-tide-light/20 bg-tide-action/10 px-4 py-3 text-xs text-slate-200">
+            <span>
+              Execução pausada em <span className="font-mono text-tide-light">{completed}/{total}</span> checkpoints. Envie outra mensagem abaixo para ajustar o rumo e continuar de onde parou, ou clique em Retomar.
+            </span>
+          </div>
+        )}
         {/* Human Decision Box when paused by flag_premise_flaw */}
         {run.status === "paused_flaw" && (
           <div className="rounded-xl border border-tide-amber/35 bg-tide-amber/10 p-4 space-y-3">
@@ -326,7 +449,7 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
         )}
 
         {/* Approval Action Bar */}
-        {run.status === "awaiting_approval" && (
+        {run.status === "awaiting_approval" && !replanning && (
           <div className="space-y-2.5 pt-1">
             <div className="flex flex-wrap items-center justify-end gap-2">
               <button

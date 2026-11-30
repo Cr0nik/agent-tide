@@ -22,7 +22,7 @@ from typing import Any, Iterator
 # Suppress noisy Windows symlink cache warning from huggingface_hub
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-from backend.orchestrator.adapters.base import build_sanitized_env
+from backend.orchestrator.adapters.base import build_sanitized_env, detect_rate_limit
 
 # Verified via `edge_tts.list_voices()`
 VOICE_PRESETS: dict[str, dict[str, str]] = {
@@ -529,34 +529,15 @@ def build_jarvis_voice_prompt(
 
 def stream_agy_voice_turn(
     *,
-    agy_executable: str,
-    prompt: str,
+    command: list[str],
     cwd: Path,
     run_id: str,
     db_path: Path,
-    session_id: str = "",
-    model: str = "gemini-4-neon-high",
-    effort: str = "high",
-    allow_web_search: bool = True,
-    allow_browser: bool = True,
 ) -> Iterator[dict[str, Any]]:
     """Spawn `agy.exe --output-format stream-json` with sanitized env and yield live text_delta events."""
-    cmd = [
-        agy_executable,
-        "--output-format",
-        "stream-json",
-        "--disable-slash-commands",
-        "--model",
-        model,
-        "--effort",
-        effort,
-    ]
-    if allow_browser or allow_web_search:
-        cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
-    if session_id:
-        cmd.extend(["--conversation", session_id])
-    safe_prompt = prompt if len(prompt) <= 24000 else prompt[:24000]
-    cmd.append(f"--print={safe_prompt}")
+    cmd = command.copy()
+    cmd[cmd.index("--output-format") + 1] = "stream-json"
+    cmd.insert(1, "--disable-slash-commands")
 
     env = build_sanitized_env(run_id=run_id, db_path=db_path)
     proc = subprocess.Popen(
@@ -571,10 +552,18 @@ def stream_agy_voice_turn(
         shell=False,
     )
 
-    conv_id = session_id
+    stderr_parts: list[str] = []
+    assert proc.stderr is not None
+    stderr_reader = threading.Thread(target=lambda: stderr_parts.extend(proc.stderr), daemon=True)
+    stderr_reader.start()
+    timeout = threading.Timer(240, proc.kill)
+    timeout.daemon = True
+    timeout.start()
+    conv_id = ""
     full_chunks: list[str] = []
     usage: dict[str, int] = {}
     final_response = ""
+    errors: list[str] = []
 
     assert proc.stdout is not None
     try:
@@ -609,6 +598,8 @@ def stream_agy_voice_turn(
                         }
             elif etype == "result":
                 res = evt.get("result") or {}
+                if res.get("error") or res.get("status") not in {None, "SUCCESS"}:
+                    errors.append(line)
                 if res.get("conversation_id"):
                     conv_id = str(res["conversation_id"])
                 if res.get("response"):
@@ -621,6 +612,8 @@ def stream_agy_voice_turn(
                         "cache_read_tokens": int(u.get("cache_read_tokens") or 0),
                         "total_tokens": int(u.get("total_tokens") or 0),
                     }
+            elif etype == "error" or evt.get("type") == "error":
+                errors.append(line)
     finally:
         if proc.poll() is None:
             try:
@@ -631,14 +624,22 @@ def stream_agy_voice_turn(
                     proc.wait(timeout=5)
                 except Exception:
                     proc.kill()
+        timeout.cancel()
+        stderr_reader.join(timeout=2)
 
-    stderr_text = proc.stderr.read().strip() if proc.stderr else ""
+    stderr_text = "".join(stderr_parts).strip()
+    error_output = "\n".join(errors)
+    limited, reason = detect_rate_limit(error_output, stderr_text, proc.returncode or 0)
+    if limited:
+        yield {"type": "error", "error": reason, "rate_limited": True, "rate_limit_reason": reason}
+        return
     assembled = final_response or "".join(full_chunks).strip()
-    if not assembled and proc.returncode != 0:
+    if proc.returncode != 0 or errors or not assembled:
         yield {
             "type": "error",
             "error": stderr_text
-            or f"Falha ao executar J.A.R.V.I.S (código {proc.returncode}).",
+            or error_output
+            or "O CLI encerrou a ligação sem retornar uma resposta.",
         }
         return
 

@@ -128,7 +128,10 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         if stage in {"plan", "cross_review"}:
             cmd.extend(["--permission-mode", "plan", "--no-session-persistence"])
         elif stage == "execute":
-            cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
+            if perm == "turbo" or allow_browser:
+                cmd.extend(["--permission-mode", "bypassPermissions", "--no-session-persistence"])
+            else:
+                cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
         else:
             if perm == "review":
                 cmd.extend(["--permission-mode", "plan"])
@@ -175,8 +178,8 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
             return stderr.strip()
         try:
             data = json.loads(raw)
-            if isinstance(data, dict):
-                return str(data.get("result") or data.get("content") or raw)
+            if isinstance(data, dict) and ("result" in data or "content" in data):
+                return str(data.get("result") or data.get("content") or "")
         except Exception:
             pass
         return raw

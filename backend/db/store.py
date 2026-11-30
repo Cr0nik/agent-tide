@@ -54,6 +54,8 @@ class StateStore:
         schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
         with self.connect() as conn:
             conn.executescript(schema_sql)
+            if not any(row["name"] == "chat_thread_id" for row in conn.execute("PRAGMA table_info(runs)")):
+                conn.execute("ALTER TABLE runs ADD COLUMN chat_thread_id TEXT NOT NULL DEFAULT ''")
             # Safe idempotent migration for existing DBs
             cols = {
                 row["name"]
@@ -121,6 +123,7 @@ class StateStore:
         dry_run: bool = False,
         provider_order: list[str] | None = None,
         run_id: str | None = None,
+        chat_thread_id: str = "",
     ) -> dict[str, Any]:
         rid = run_id or f"run-{uuid.uuid4().hex[:10]}"
         now = utc_now()
@@ -130,15 +133,16 @@ class StateStore:
             conn.execute(
                 """
                 INSERT INTO runs (
-                    id, title, goal, project_dir, mode, cross_review, dry_run,
+                    id, title, goal, project_dir, chat_thread_id, mode, cross_review, dry_run,
                     provider_order, active_provider, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)
                 """,
                 (
                     rid,
                     clean_title,
                     goal,
                     project_dir,
+                    chat_thread_id,
                     mode,
                     1 if cross_review else 0,
                     1 if dry_run else 0,
@@ -365,6 +369,13 @@ class StateStore:
             row = conn.execute("SELECT * FROM critiques WHERE id = ?", (cid,)).fetchone()
         return dict(row)  # type: ignore[arg-type]
 
+    def clear_plan_critiques(self, run_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM critiques WHERE run_id = ? AND source_stage IN ('planner', 'cross_review')",
+                (run_id,),
+            )
+
     def list_critiques(
         self, run_id: str, *, kind: str | None = None, status: str | None = None
     ) -> list[dict[str, Any]]:
@@ -571,12 +582,7 @@ class StateStore:
         perm = (permission_mode or "turbo").strip().lower()
         if perm not in {"review", "default", "auto", "turbo"}:
             perm = "turbo"
-        default_title = (
-            f"{Path(project_dir).name} ({branch_name})"
-            if kind == "project_branch" and project_dir and branch_name
-            else "Nova Conversa"
-        )
-        clean_title = (title or default_title).strip()[:80] or "Nova Conversa"
+        clean_title = (title or "").strip()[:80]
         with self.connect() as conn:
             min_row = conn.execute(
                 "SELECT COALESCE(MIN(sort_order), 0) AS min_ord FROM chat_threads"
@@ -660,6 +666,12 @@ class StateStore:
         }
         updates: list[str] = []
         values: list[Any] = []
+        if fields.get("cli_session_id") is None:
+            session_fields = [(key, fields[key]) for key in ("provider", "model", "project_dir", "worktree_path", "branch_name", "permission_mode") if fields.get(key) is not None]
+            if session_fields:
+                changed = " OR ".join(f"{key} <> ?" for key, _ in session_fields)
+                updates.append(f"cli_session_id = CASE WHEN {changed} THEN '' ELSE cli_session_id END")
+                values.extend(value for _, value in session_fields)
         for k, v in fields.items():
             if k not in allowed or v is None:
                 continue
@@ -829,8 +841,9 @@ class StateStore:
         model: str = "",
         effort: str = "",
         metadata: dict[str, Any] | None = None,
+        message_id: str | None = None,
     ) -> dict[str, Any]:
-        mid = f"msg-{uuid.uuid4().hex[:10]}"
+        mid = message_id or f"msg-{uuid.uuid4().hex[:10]}"
         now = utc_now()
         with self.connect() as conn:
             conn.execute(
@@ -838,6 +851,8 @@ class StateStore:
                 INSERT INTO chat_messages (
                     id, thread_id, role, content, provider, model, effort, metadata, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET content=excluded.content, provider=excluded.provider,
+                    model=excluded.model, effort=excluded.effort, metadata=excluded.metadata
                 """,
                 (
                     mid,
@@ -862,10 +877,10 @@ class StateStore:
     def list_chat_messages(self, thread_id: str, limit: int = 200) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT ?",
+                "SELECT * FROM chat_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (thread_id, limit),
             ).fetchall()
-            return [self._row_to_message(r) for r in rows]
+            return [self._row_to_message(r) for r in reversed(rows)]
 
     def get_chat_snapshot(self, thread_id: str) -> dict[str, Any] | None:
         thread = self.get_chat_thread(thread_id)

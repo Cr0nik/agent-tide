@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from backend.orchestrator.adapters.base import (
     AdapterResult,
@@ -149,28 +150,46 @@ class CodexCLIAdapter(BaseCLIAdapter):
                 str(project_dir),
                 "-s",
                 sandbox,
-                "--ephemeral",
+                "-c",
+                'approval_policy="never"',
             ]
         )
         if stage == "chat":
             cmd.append("--skip-git-repo-check")
+        else:
+            cmd.append("--ephemeral")
         for d in (extra_dirs or []):
             if d:
                 cmd.extend(["--add-dir", str(d)])
-        for img in (image_paths or []):
-            if img:
-                cmd.extend(["-i", str(img)])
         if model:
             cmd.extend(["-m", model])
         if re.fullmatch(r"[a-zA-Z0-9_-]+", effort):
             cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
         if re.fullmatch(r"[a-zA-Z0-9_-]+", service_tier):
             cmd.extend(["-c", f'service_tier="{service_tier}"'])
+        if stage == "chat" and session_id:
+            cmd.append("resume")
+        for img in (image_paths or []):
+            if img:
+                cmd.extend(["-i", str(img)])
+        if stage == "chat" and session_id:
+            cmd.append(session_id)
         cmd.append("-")
         return cmd
 
+    def extract_session_id(self, stdout: str) -> str:
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "thread.started":
+                return str(event.get("thread_id") or "")
+        return super().extract_session_id(stdout)
+
     def parse_output(self, stdout: str, stderr: str) -> str:
         last_msg = ""
+        recognized_stream = False
         for line in stdout.splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -178,18 +197,53 @@ class CodexCLIAdapter(BaseCLIAdapter):
             try:
                 evt = json.loads(line)
                 if isinstance(evt, dict):
-                    item = evt.get("item") if isinstance(evt.get("item"), dict) else {}
-                    text = (
-                        evt.get("message")
-                        or evt.get("text")
-                        or item.get("text")
-                        or ""
-                    )
+                    event_type = str(evt.get("type") or "")
+                    if event_type.startswith(("thread.", "turn.", "item.")) or event_type == "error":
+                        recognized_stream = True
+                        item = evt.get("item") or {}
+                        text = item.get("text") if event_type == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message" else ""
+                    else:
+                        text = evt.get("message") or evt.get("text") or ""
                     if text:
                         last_msg = str(text)
             except Exception:
                 continue
-        return last_msg or stdout.strip() or stderr.strip()
+        return last_msg if recognized_stream else last_msg or stdout.strip() or stderr.strip()
+
+    def extract_progress_event(self, line: str) -> str:
+        s = line.strip()
+        if not s.startswith("{"):
+            return ""
+        try:
+            evt = json.loads(s)
+        except Exception:
+            return ""
+        if not isinstance(evt, dict):
+            return ""
+        etype = str(evt.get("type") or "")
+        item = evt.get("item") if isinstance(evt.get("item"), dict) else {}
+        itype = str(item.get("type") or "")
+        if etype in {"item.started", "item.completed"} and itype:
+            if itype == "command_execution":
+                cmd_txt = str(item.get("command") or "").strip().splitlines()[0][:90]
+                return f"Comando: {cmd_txt}" if cmd_txt else "Executando comando no workspace..."
+            if itype == "file_change":
+                changes = item.get("changes") or []
+                if isinstance(changes, list) and changes:
+                    paths = [str(c.get("path") or "") for c in changes if isinstance(c, dict) and c.get("path")]
+                    if paths:
+                        return f"Alterando arquivo: {', '.join(paths[:3])}"
+                return "Editando arquivos..."
+            if itype == "mcp_tool_call":
+                tool = str(item.get("tool") or item.get("server") or "MCP")
+                return f"Consultando ferramenta {tool}..."
+            if itype == "web_search":
+                return "Pesquisando na web..."
+            if itype == "reasoning" and etype == "item.completed":
+                txt = " ".join(str(item.get("text") or "").split())[:95]
+                if txt:
+                    return f"Raciocinando: {txt}"
+        return ""
 
     def invoke(
         self,
@@ -202,6 +256,9 @@ class CodexCLIAdapter(BaseCLIAdapter):
         checkpoint_id: str = "",
         db_path: Path | None = None,
         timeout: int = 300,
+        inactivity_timeout: int | None = None,
+        cancel_event: threading.Event | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
         model_override: str = "",
         effort_override: str | None = None,
         session_id: str = "",
@@ -222,6 +279,9 @@ class CodexCLIAdapter(BaseCLIAdapter):
             checkpoint_id=checkpoint_id,
             db_path=db_path,
             timeout=timeout,
+            inactivity_timeout=inactivity_timeout,
+            cancel_event=cancel_event,
+            on_stdout_line=on_stdout_line,
             model_override=model_override,
             effort_override=effort_override,
             session_id=session_id,

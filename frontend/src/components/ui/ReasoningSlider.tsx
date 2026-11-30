@@ -39,15 +39,28 @@ export function ReasoningSlider({ options, effort, onCommit }: {
     <div className="space-y-1">
       <div className="flex items-center justify-between px-1 text-xs">
         <label htmlFor={id} className="text-slate-400">Esforço de raciocínio</label>
-        <span className={`inline-flex items-center gap-1 font-semibold ${atTop ? "text-amber-200" : "text-violet-200"}`}>
-          {atTop && <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />}
+        <span
+          className={`inline-flex items-center gap-1 font-semibold ${
+            atTop
+              ? "text-tide-ready drop-shadow-[0_0_8px_rgba(94,234,212,0.5)]"
+              : "text-tide-glacial"
+          }`}
+        >
+          {atTop && <Sparkles aria-hidden="true" className="h-3.5 w-3.5 text-tide-amber" />}
           {label}
         </span>
       </div>
       <div className="relative grid h-8 items-center">
-        <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full border border-slate-200/10 bg-abyss ${atTop ? "reasoning-slider-track-top" : ""}`}>
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full border border-tide-light/15 bg-abyss transition-shadow duration-200 ${
+            atTop ? "reasoning-slider-track-top" : ""
+          }`}
+        >
           <div
-            className={`reasoning-slider-fill h-full rounded-full ${atTop ? "reasoning-slider-fill-top" : ""}`}
+            className={`reasoning-slider-fill relative h-full rounded-full ${
+              atTop ? "reasoning-slider-fill-top" : ""
+            }`}
             style={{ width: `${options.length === 1 ? 100 : (index / max) * 100}%` }}
           />
         </div>
@@ -55,7 +68,9 @@ export function ReasoningSlider({ options, effort, onCommit }: {
           ref={inputRef}
           id={id}
           type="range"
-          className="reasoning-slider relative z-10 h-8 w-full rounded-full bg-transparent"
+          className={`reasoning-slider relative z-10 h-8 w-full rounded-full bg-transparent ${
+            atTop ? "reasoning-slider-top" : ""
+          }`}
           min={0}
           max={max}
           value={index}

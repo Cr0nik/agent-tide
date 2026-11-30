@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS runs (
     title TEXT NOT NULL,
     goal TEXT NOT NULL,
     project_dir TEXT NOT NULL,
+    chat_thread_id TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT 'eco',            -- eco | standard
     cross_review INTEGER NOT NULL DEFAULT 1,     -- 0 | 1
     dry_run INTEGER NOT NULL DEFAULT 0,          -- 0 | 1

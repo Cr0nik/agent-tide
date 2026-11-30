@@ -158,25 +158,44 @@ export function OrchestratorSettingsView({
                         {ecoActive}/{Object.keys(p.economy).length}
                       </span>
                     </div>
-                    {p.usage?.quota?.primary_percent_remaining != null && (
-                      <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-abyss">
-                        <div
-                          className={`h-full rounded-full transition-all duration-300 ${
-                            p.usage.quota.primary_percent_remaining <= 15
-                              ? "bg-rose-500"
-                              : p.usage.quota.primary_percent_remaining <= 35
-                              ? "bg-tide-amber"
-                              : "bg-tide-ready"
-                          }`}
-                          style={{
-                            width: `${Math.max(
-                              2,
-                              Math.min(100, Math.round(p.usage.quota.primary_percent_remaining))
-                            )}%`,
-                          }}
-                        />
-                      </div>
-                    )}
+                    {p.usage?.quota?.primary_percent_remaining != null && (() => {
+                      const qWins = (p.usage?.quota?.windows ?? []).filter(
+                        (w) => w.group === "primary" || w.kind === "session" || w.kind === "weekly"
+                      );
+                      const w5 = qWins.find((w) => w.kind === "session" && w.group !== "secondary");
+                      const w7 = qWins.find((w) => w.kind === "weekly" && w.group !== "secondary");
+                      return (
+                        <div className="mt-2 space-y-1">
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-abyss">
+                            <div
+                              className={`h-full rounded-full transition-all duration-300 ${
+                                p.usage.quota.primary_percent_remaining <= 15
+                                  ? "bg-rose-500"
+                                  : p.usage.quota.primary_percent_remaining <= 35
+                                  ? "bg-tide-amber"
+                                  : "bg-tide-ready"
+                              }`}
+                              style={{
+                                width: `${Math.max(
+                                  2,
+                                  Math.min(100, Math.round(p.usage.quota.primary_percent_remaining))
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                          {(w5?.percent_remaining != null || w7?.percent_remaining != null) && (
+                            <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                              <span>
+                                {w5?.percent_remaining != null ? `5h ${Math.round(w5.percent_remaining)}%` : ""}
+                              </span>
+                              <span>
+                                {w7?.percent_remaining != null ? `7d ${Math.round(w7.percent_remaining)}%` : ""}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </motion.div>
                 </Reorder.Item>
               );

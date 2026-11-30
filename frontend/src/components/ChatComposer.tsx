@@ -24,6 +24,7 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
 import type {
@@ -35,6 +36,7 @@ import type {
   OrchestratorSettings,
   ProjectItem,
   ProviderInfo,
+  RunStatus,
 } from "../types";
 import { ORCHESTRATOR_MODE_LABELS, effortLabel, findModel, modelChoice, reasoningOptions, selectedEffort } from "../modelOptions";
 import { BranchPickerPopover } from "./BranchPickerPopover";
@@ -65,9 +67,13 @@ interface ChatComposerProps {
   transcribingDictation: boolean;
   dictationError: string | null;
   busy: boolean;
+  canStop: boolean;
+  stopping?: boolean;
+  linkedRunStatus?: RunStatus | null;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
   onSubmit: (e?: React.FormEvent) => Promise<void>;
+  onStop: () => Promise<void>;
   onAddFiles: (files: FileList | File[]) => Promise<void>;
   onRemoveStagedAttachment: (attachmentId: string) => Promise<void>;
   onDragResizeStart: (e: React.PointerEvent<HTMLDivElement>) => void;
@@ -214,9 +220,13 @@ export const ChatComposer = memo(function ChatComposer({
   transcribingDictation,
   dictationError,
   busy,
+  canStop,
+  stopping = false,
+  linkedRunStatus = null,
   textareaRef,
   fileInputRef,
   onSubmit,
+  onStop,
   onAddFiles,
   onRemoveStagedAttachment,
   onDragResizeStart,
@@ -320,7 +330,18 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const canSubmit =
-    !busy && !uploadingFiles && (Boolean(draft.trim()) || stagedAttachments.length > 0);
+    !busy && !canStop && !uploadingFiles && (Boolean(draft.trim()) || stagedAttachments.length > 0);
+
+  const orchestratorPlaceholder =
+    canStop
+      ? "Clique em Parar (■) para interromper, digitar outra mensagem e continuar de onde parou..."
+      : linkedRunStatus === "awaiting_approval"
+      ? "Responda ao plano ou peça ajustes (ou clique em Aprovar no card acima)..."
+      : linkedRunStatus === "paused"
+      ? "Envie uma instrução para continuar a execução de onde parou..."
+      : linkedRunStatus === "paused_flaw"
+      ? "Responda para resolver a premissa e retomar a execução..."
+      : "Descreva a tarefa para planejar com Crítica & Premissas e Checkpoints...";
 
   const imageAttachments = stagedAttachments.filter((a) => a.is_image);
   const fileAttachments = stagedAttachments.filter((a) => !a.is_image);
@@ -542,7 +563,7 @@ export const ChatComposer = memo(function ChatComposer({
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  void onSubmit();
+                  if (!canStop) void onSubmit();
                 }
               }}
               style={{ height: `${composerHeight}px` }}
@@ -554,7 +575,9 @@ export const ChatComposer = memo(function ChatComposer({
                   : transcribingDictation
                   ? "Transcrevendo áudio localmente..."
                   : workflowMode === "orchestrator"
-                  ? "Descreva a tarefa para planejar com Crítica & Premissas e Checkpoints..."
+                  ? orchestratorPlaceholder
+                  : canStop
+                  ? "Clique em Parar (■) para interromper e enviar outra mensagem..."
                   : workflowMode === "plan"
                   ? "Descreva o que planejar em modo somente leitura (/plan)..."
                   : "Pergunte, cole prints ou arraste arquivos para o J.A.R.V.I.S..."
@@ -1125,30 +1148,45 @@ export const ChatComposer = memo(function ChatComposer({
                 </button>
               </Tooltip>
 
-              {/* Circular Primary Send Button (anchored far right) */}
-              <button
-                type="submit"
-                disabled={!canSubmit}
-                aria-label={
-                  busy
-                    ? "Processando"
-                    : workflowMode === "orchestrator" || workflowMode === "plan"
-                    ? "Planejar"
-                    : "Enviar mensagem"
-                }
-                title={
-                  workflowMode === "orchestrator" || workflowMode === "plan"
-                    ? "Planejar (Enter)"
-                    : "Enviar (Enter)"
-                }
-                className="ml-0.5 inline-flex h-8 w-8 items-center justify-center rounded-full bg-tide-action text-abyss shadow-[0_0_16px_-2px_rgba(56,189,248,0.45)] transition-all hover:bg-tide-light disabled:opacity-35 disabled:shadow-none"
-              >
-                {busy ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
+              {/* Circular Primary Send / Stop Button (anchored far right) */}
+              {canStop ? (
+                <Tooltip
+                  align="right"
+                  text="Parar execução agora (você pode enviar outra mensagem e continuar de onde parou)"
+                >
+                  <button
+                    type="button"
+                    disabled={stopping}
+                    onClick={() => void onStop()}
+                    aria-label="Parar execução"
+                    className="ml-0.5 inline-flex h-8 w-8 items-center justify-center rounded-full border border-rose-400/50 bg-rose-500/20 text-rose-200 shadow-[0_0_16px_-2px_rgba(244,63,94,0.45)] transition-all hover:bg-rose-500/35 hover:text-white disabled:opacity-50"
+                  >
+                    {stopping ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                    )}
+                  </button>
+                </Tooltip>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!canSubmit}
+                  aria-label={
+                    workflowMode === "orchestrator" || workflowMode === "plan"
+                      ? "Planejar"
+                      : "Enviar mensagem"
+                  }
+                  title={
+                    workflowMode === "orchestrator" || workflowMode === "plan"
+                      ? "Planejar (Enter)"
+                      : "Enviar (Enter)"
+                  }
+                  className="ml-0.5 inline-flex h-8 w-8 items-center justify-center rounded-full bg-tide-action text-abyss shadow-[0_0_16px_-2px_rgba(56,189,248,0.45)] transition-all hover:bg-tide-light disabled:opacity-35 disabled:shadow-none"
+                >
                   <ArrowUp className="h-4 w-4 stroke-[2.5]" />
-                )}
-              </button>
+                </button>
+              )}
             </div>
           </div>
         </form>

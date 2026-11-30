@@ -50,6 +50,10 @@ class ApproveRunRequest(BaseModel):
     adjustment_note: str = ""
 
 
+class ResumeRunRequest(BaseModel):
+    user_note: str = ""
+
+
 class AdjustPlanRequest(BaseModel):
     feedback: str = Field(..., min_length=2)
 

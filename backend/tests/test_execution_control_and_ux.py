@@ -1,0 +1,320 @@
+"""Regression tests for stop/continue execution control, post-plan adjustments,
+cross-review retry, Codex non-interactive policy, and untitled new chats."""
+
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
+from backend.db.store import StateStore
+from backend.orchestrator.adapters.base import AdapterResult
+from backend.orchestrator.engine import OrchestratorEngine
+
+
+def _make_env(tmp_path: Path, monkeypatch):
+    store = StateStore(db_path=tmp_path / "control.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+    engine.set_provider_order(["codex", "gemini", "claude"])
+    engine.update_orchestrator_settings(
+        mode="eco", cross_review=False, dry_run=False, default_project_dir=str(tmp_path)
+    )
+    monkeypatch.setattr(
+        engine, "_provider_preflight", lambda provider: {"installed": True, "authenticated": True}
+    )
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    monkeypatch.setattr(app.state.chats, "_get_lightweight_chat_cwd", lambda: tmp_path)
+    return TestClient(app), store, engine
+
+
+def test_new_chat_has_no_premature_title_until_first_message(tmp_path: Path, monkeypatch) -> None:
+    client, _, _ = _make_env(tmp_path, monkeypatch)
+    created = client.post(
+        "/api/chats",
+        json={"kind": "project_branch", "project_dir": str(tmp_path), "branch_name": "dev", "dry_run": True},
+    )
+    assert created.status_code == 200
+    thread = created.json()["thread"]
+    assert thread["title"] == ""
+
+    sent = client.post(
+        f"/api/chats/{thread['id']}/messages",
+        json={"content": "# Objetivo\nImplementar **matching local** de estoque\nDetalhes..."},
+    )
+    assert sent.status_code == 200
+    assert sent.json()["thread"]["title"] == "Implementar matching local de estoque"
+
+
+def test_post_plan_message_adjusts_existing_run_preserving_original_goal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client, store, engine = _make_env(tmp_path, monkeypatch)
+    plan_v1 = engine.mock_adapter.simulate_plan(
+        run_id="r1", provider="codex", model="m", goal="Original"
+    ).output_text
+    plan_v2 = plan_v1.replace("Checkpoint 1", "Checkpoint 1 Ajustado")
+
+    prompts_seen: list[str] = []
+
+    def fake_invoke(**kw):
+        prompts_seen.append(kw["prompt"])
+        out = plan_v1 if len(prompts_seen) == 1 else plan_v2
+        return AdapterResult(True, "codex", kw["model_override"], effort=kw["effort_override"], output_text=out)
+
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", fake_invoke)
+
+    tid = client.post(
+        "/api/chats",
+        json={"provider": "codex", "project_dir": str(tmp_path), "dry_run": False, "orchestrator_enabled": True},
+    ).json()["thread"]["id"]
+
+    first = client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "Implementar módulo completo de estoque Gold isolado"},
+    )
+    assert first.status_code == 200
+    run_id_1 = first.json()["linked_run"]["run"]["id"]
+    critiques_v1 = len(first.json()["linked_run"]["critiques"])
+    assert first.json()["linked_run"]["run"]["status"] == "awaiting_approval"
+
+    follow = client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "os arquivos estao na pasta downloads, pode seguir"},
+    )
+    assert follow.status_code == 200
+    snap = follow.json()
+    assert snap["linked_run"]["run"]["id"] == run_id_1
+    assert "Implementar módulo completo de estoque Gold isolado" in snap["linked_run"]["run"]["goal"]
+    assert "downloads" in prompts_seen[1]
+    assert "Implementar módulo completo de estoque Gold isolado" in prompts_seen[1]
+    assert len(snap["linked_run"]["critiques"]) == critiques_v1
+    assert any("downloads" in d["rationale"] for d in snap["linked_run"]["decisions"])
+
+
+def test_stop_active_checkpoint_and_continue_with_new_message(tmp_path: Path, monkeypatch) -> None:
+    client, store, engine = _make_env(tmp_path, monkeypatch)
+    tid = client.post(
+        "/api/chats",
+        json={"provider": "codex", "project_dir": str(tmp_path), "dry_run": False, "orchestrator_enabled": True},
+    ).json()["thread"]["id"]
+    run = store.create_run(
+        goal="Rodar pipeline",
+        project_dir=str(tmp_path),
+        mode="eco",
+        cross_review=False,
+        dry_run=False,
+        provider_order=["codex"],
+        chat_thread_id=tid,
+    )
+    store.update_chat_thread(tid, linked_run_id=run["id"])
+    store.create_checkpoints(
+        run["id"],
+        [
+            {"seq": 1, "title": "Passo 1", "description": "Fazer passo 1"},
+            {"seq": 2, "title": "Passo 2", "description": "Fazer passo 2"},
+        ],
+    )
+
+    started_cp2 = threading.Event()
+    resumed_prompts: list[str] = []
+
+    def fake_invoke(**kw):
+        cp_id = kw.get("checkpoint_id", "")
+        cp = store.get_checkpoint(cp_id)
+        cancel_ev = kw.get("cancel_event")
+        if cp and cp["seq"] == 1:
+            return AdapterResult(True, "codex", "gpt-6-luna", output_text="Passo 1 validado com sucesso.")
+        if not started_cp2.is_set():
+            started_cp2.set()
+            assert cancel_ev is not None
+            assert cancel_ev.wait(timeout=5.0), "Expected stop_chat to trigger cancel_event"
+            return AdapterResult(False, "codex", "gpt-6-luna", cancelled=True, exit_code=130)
+        resumed_prompts.append(kw["prompt"])
+        return AdapterResult(True, "codex", "gpt-6-luna", output_text="Passo 2 concluído após diretriz.")
+
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", fake_invoke)
+
+    approve = client.post(f"/api/runs/{run['id']}/approve", json={"adjustment_note": ""})
+    assert approve.status_code == 200
+    assert started_cp2.wait(timeout=5.0)
+
+    stopped = client.post(f"/api/chats/{tid}/stop")
+    assert stopped.status_code == 200
+    stopped_run = stopped.json()["linked_run"]
+    assert stopped_run["run"]["status"] == "paused"
+    assert stopped_run["checkpoints"][0]["status"] == "completed"
+    assert stopped_run["checkpoints"][1]["status"] == "pending"
+
+    cont = client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "Use o caminho C:/Downloads e finalize o passo 2"},
+    )
+    assert cont.status_code == 200
+
+    # Wait for background resume worker to finish
+    deadline = time.monotonic() + 5.0
+    final_snap = None
+    while time.monotonic() < deadline:
+        final_snap = store.get_run_snapshot(run["id"])
+        if final_snap and final_snap["run"]["status"] == "completed":
+            break
+        time.sleep(0.05)
+
+    assert final_snap is not None
+    assert final_snap["run"]["status"] == "completed"
+    assert all(cp["status"] == "completed" for cp in final_snap["checkpoints"])
+    assert len(resumed_prompts) == 1
+    assert "C:/Downloads" in resumed_prompts[0]
+
+
+def test_real_subprocess_cancellation_terminates_quickly(tmp_path: Path, monkeypatch) -> None:
+    store = StateStore(db_path=tmp_path / "proc.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path)
+    adapter = engine.adapters["codex"]
+    monkeypatch.setattr(adapter, "resolve_binary", lambda: sys.executable)
+    monkeypatch.setattr(adapter, "uses_stdin_prompt", lambda _: False)
+    monkeypatch.setattr(
+        adapter,
+        "build_command",
+        lambda **kw: [sys.executable, "-c", "import time; print('hello', flush=True); time.sleep(30)"],
+    )
+
+    cancel_ev = threading.Event()
+    threading.Timer(0.35, cancel_ev.set).start()
+    t0 = time.monotonic()
+    res = adapter.invoke(
+        stage="chat",
+        prompt="hi",
+        model_tier="executor_eco",
+        project_dir=tmp_path,
+        run_id="r-cancel",
+        timeout=30,
+        cancel_event=cancel_ev,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.cancelled is True
+    assert res.ok is False
+    assert elapsed < 4.0
+
+
+def test_cross_review_retries_context_only_after_empty_response(tmp_path: Path, monkeypatch) -> None:
+    _, store, engine = _make_env(tmp_path, monkeypatch)
+    engine.update_orchestrator_settings(cross_review=True)
+    plan = engine.mock_adapter.simulate_plan(
+        run_id="fixture", provider="codex", model="m", goal="Validar"
+    ).output_text
+    monkeypatch.setattr(
+        engine.adapters["codex"],
+        "invoke",
+        lambda **kw: AdapterResult(True, "codex", kw["model_override"], output_text=plan),
+    )
+
+    rev_calls: list[str] = []
+
+    def fake_gemini_review(**kw):
+        rev_calls.append(kw["prompt"])
+        if len(rev_calls) == 1:
+            return AdapterResult(True, "gemini", kw["model_override"], output_text="", denied_actions=["mcp"])
+        return AdapterResult(
+            True, "gemini", kw["model_override"], output_text="- Objeção: Validar encoding do arquivo CSV."
+        )
+
+    monkeypatch.setattr(engine.adapters["gemini"], "invoke", fake_gemini_review)
+
+    run = store.create_run(
+        goal="Auditar pipeline",
+        project_dir=str(tmp_path),
+        mode="eco",
+        cross_review=True,
+        dry_run=False,
+        provider_order=["codex", "gemini"],
+    )
+    snap = engine.run_plan(run["id"])
+    assert snap["run"]["status"] == "awaiting_approval"
+    assert len(rev_calls) == 2
+    assert "Não chame ferramentas, MCPs" in rev_calls[1]
+    assert any(c["source_stage"] == "cross_review" for c in snap["critiques"])
+    assert any(e["event_type"] == "cross_review.completed" for e in snap["events"])
+
+
+def test_codex_build_command_sets_non_interactive_approval_policy(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "cx.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path)
+    cmd = engine.adapters["codex"].build_command(
+        executable="codex.exe",
+        stage="execute",
+        model="gpt-6-luna",
+        effort="high",
+        project_dir=tmp_path,
+        permission_mode="turbo",
+    )
+    assert 'approval_policy="never"' in cmd
+    assert cmd[cmd.index("-s") + 1] == "danger-full-access"
+
+
+def test_stop_direct_chat_mid_turn_and_continue_preserving_context(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client, _, engine = _make_env(tmp_path, monkeypatch)
+    tid = client.post(
+        "/api/chats",
+        json={"provider": "codex", "model": "gpt-6-luna", "dry_run": False},
+    ).json()["thread"]["id"]
+
+    turn1_started = threading.Event()
+    prompts: list[str] = []
+
+    def fake_invoke(**kw):
+        prompts.append(kw["prompt"])
+        if len(prompts) == 1:
+            turn1_started.set()
+            cancel_ev = kw.get("cancel_event")
+            assert cancel_ev is not None
+            assert cancel_ev.wait(timeout=5.0)
+            return AdapterResult(
+                False,
+                "codex",
+                "gpt-6-luna",
+                cancelled=True,
+                exit_code=130,
+                output_text="Iniciando análise do estoque...",
+            )
+        return AdapterResult(
+            True,
+            "codex",
+            "gpt-6-luna",
+            output_text="Continuado com sucesso usando o contexto anterior.",
+        )
+
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", fake_invoke)
+
+    first_res: dict = {}
+
+    def _send_first():
+        r = client.post(f"/api/chats/{tid}/messages", json={"content": "Analise a base de 25/11"})
+        first_res["status"] = r.status_code
+        first_res["json"] = r.json()
+
+    t = threading.Thread(target=_send_first)
+    t.start()
+    assert turn1_started.wait(timeout=5.0)
+
+    stop_r = client.post(f"/api/chats/{tid}/stop")
+    assert stop_r.status_code == 200
+    t.join(timeout=5.0)
+    assert first_res.get("status") == 200
+    last_msg = first_res["json"]["messages"][-1]
+    assert last_msg["metadata"].get("stopped") is True
+    assert "interrompida pelo usuário" in last_msg["content"]
+
+    second = client.post(f"/api/chats/{tid}/messages", json={"content": "Agora foque apenas em C03"})
+    assert second.status_code == 200
+    assert len(prompts) == 2
+    assert "Analise a base de 25/11" in prompts[1]
+    assert "Iniciando análise do estoque" in prompts[1]
+    assert "Agora foque apenas em C03" in prompts[1]
+

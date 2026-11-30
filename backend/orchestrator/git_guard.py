@@ -1,4 +1,4 @@
-"""Git safety guard: clean checkpoint commits and automatic stash on failover."""
+"""Git safety guard for local changes and failover stashes."""
 
 from __future__ import annotations
 
@@ -54,29 +54,6 @@ class GitGuard:
                 files.append(line[3:].strip())
         return files
 
-    def create_checkpoint_commit(
-        self, project_dir: str | Path, checkpoint_seq: int, title: str
-    ) -> dict[str, Any]:
-        if not self.is_git_repo(project_dir):
-            return {"committed": False, "reason": "not_a_git_repo", "commit_sha": "", "files": []}
-        if not self.has_changes(project_dir):
-            return {"committed": False, "reason": "clean_tree", "commit_sha": "", "files": []}
-
-        files = self.changed_files(project_dir)
-        add_res = self._run(project_dir, ["add", "-A"])
-        if add_res.returncode != 0:
-            return {"committed": False, "reason": add_res.stderr.strip(), "commit_sha": "", "files": files}
-
-        clean_title = " ".join(title.strip().split())[:72]
-        msg = f"chore(checkpoint): #{checkpoint_seq} {clean_title}"
-        commit_res = self._run(project_dir, ["commit", "-m", msg])
-        if commit_res.returncode != 0:
-            return {"committed": False, "reason": commit_res.stderr.strip(), "commit_sha": "", "files": files}
-
-        sha_res = self._run(project_dir, ["rev-parse", "--short", "HEAD"])
-        sha = sha_res.stdout.strip() if sha_res.returncode == 0 else ""
-        return {"committed": True, "reason": "ok", "commit_sha": sha, "files": files, "message": msg}
-
     def stash_partial_work(
         self, project_dir: str | Path, run_id: str, checkpoint_id: str, provider: str
     ) -> dict[str, Any]:
@@ -90,9 +67,27 @@ class GitGuard:
         if res.returncode != 0:
             return {"stashed": False, "reason": res.stderr.strip(), "stash_ref": ""}
 
-        ref_res = self._run(project_dir, ["stash", "list", "-n", "1"])
-        ref = ref_res.stdout.strip().splitlines()[0] if ref_res.stdout.strip() else "stash@{0}"
-        return {"stashed": True, "reason": "ok", "stash_ref": ref, "label": label}
+        ref = self._stash_hash(project_dir, label)
+        return {"stashed": True, "reason": "ok", "stash_ref": ref or label, "label": label}
+
+    def _stash_hash(self, project_dir: str | Path, label: str) -> str:
+        listed = self._run(project_dir, ["stash", "list", "--format=%H%x09%gs"])
+        for line in listed.stdout.splitlines():
+            commit, _, subject = line.partition("\t")
+            if subject.endswith(": " + label):
+                return commit
+        return ""
+
+    def restore_stash(self, project_dir: str | Path, reference: str) -> str:
+        # Old checkpoints stored a formatted stash line with a moving stash@{n} index.
+        marker = "agent-tide:failover:"
+        commit = reference
+        if marker in reference:
+            commit = self._stash_hash(project_dir, marker + reference.split(marker, 1)[1])
+        if len(commit) not in (40, 64) or any(char not in "0123456789abcdef" for char in commit):
+            return "A cópia de segurança do checkpoint não foi localizada."
+        result = self._run(project_dir, ["stash", "apply", "--index", commit])
+        return "" if result.returncode == 0 else result.stderr.strip() or result.stdout.strip() or "Falha ao restaurar os arquivos."
 
     def get_diff_summary(self, project_dir: str | Path, max_chars: int = 12000) -> dict[str, Any]:
         if not self.is_git_repo(project_dir):

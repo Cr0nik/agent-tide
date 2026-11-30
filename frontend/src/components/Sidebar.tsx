@@ -278,6 +278,17 @@ export const Sidebar = memo(function Sidebar({
     );
   };
 
+  const visibleThreads = useMemo(
+    () =>
+      threads.filter(
+        (t) =>
+          (t.message_count ?? 0) > 0 ||
+          Boolean(t.linked_run_id) ||
+          (Boolean(t.title?.trim()) && t.title.trim() !== "Nova Conversa")
+      ),
+    [threads]
+  );
+
   const { registeredGroups, otherGroups, looseThreads } = useMemo(() => {
     const groups = new Map<string, ProjectGroup>();
     for (const project of projects) {
@@ -286,7 +297,7 @@ export const Sidebar = memo(function Sidebar({
     }
 
     const looseThreads: ChatThread[] = [];
-    for (const thread of threads) {
+    for (const thread of visibleThreads) {
       const key = projectKey(thread.project_dir);
       if (!key) {
         looseThreads.push(thread);
@@ -308,7 +319,7 @@ export const Sidebar = memo(function Sidebar({
       otherGroups: projectGroups.filter((group) => !group.projectId),
       looseThreads,
     };
-  }, [projects, threads]);
+  }, [projects, visibleThreads]);
   const unaddedDiscovered = useMemo(() => {
     const savedPaths = new Set(projects.map((p) => p.path.toLowerCase()));
     return discoveredProjects.filter((d) => !savedPaths.has(d.path.toLowerCase()));
@@ -771,6 +782,10 @@ export const Sidebar = memo(function Sidebar({
               );
               const win5h = primaryWins.find((w) => w.kind === "session" && w.group !== "secondary");
               const win7d = primaryWins.find((w) => w.kind === "weekly" && w.group !== "secondary");
+              const summaryWindows = [
+                win5h && win5h.percent_remaining != null ? { tag: "5h", win: win5h } : null,
+                win7d && win7d.percent_remaining != null ? { tag: "7d", win: win7d } : null,
+              ].filter((entry): entry is { tag: string; win: NonNullable<typeof win5h> } => entry !== null);
               const limitingWin = quota?.windows.find(
                 (w) => w.id === quota.primary_limiting_window_id
               );
@@ -837,39 +852,80 @@ export const Sidebar = memo(function Sidebar({
                     )}
                   </div>
 
-                  <div className="relative mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-abyss">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        isCooldown
-                          ? "bg-tide-amber/80"
-                          : tone
-                          ? tone.bar
-                          : isReady
-                          ? "bg-slate-600"
-                          : "bg-slate-800"
-                      }`}
-                      style={{ width: `${fillPct}%` }}
-                    />
-                    {paceMarkerPct != null && paceMarkerPct > 0 && paceMarkerPct < 100 && !isCooldown && (
-                      <div
-                        className="absolute top-0 bottom-0 w-[1.5px] bg-white/75"
-                        style={{ left: `${Math.min(99, Math.max(1, paceMarkerPct))}%` }}
-                        title={`Tempo restante do ciclo: ${Math.round(paceMarkerPct)}%`}
-                      />
-                    )}
-                  </div>
-
-                  {hasRealQuota && (
-                    <div className="mt-1 flex items-center justify-between gap-1 font-mono text-[9.5px] text-slate-400">
-                      <span className="truncate">
-                        {win5h?.percent_remaining != null && `5h ${Math.round(win5h.percent_remaining)}%`}
-                        {win5h?.percent_remaining != null && win7d?.percent_remaining != null && " · "}
-                        {win7d?.percent_remaining != null && `7d ${Math.round(win7d.percent_remaining)}%`}
-                      </span>
-                      {resetEta && (
-                        <span className="shrink-0 text-slate-500">↻ {resetEta}</span>
-                      )}
+                  {hasRealQuota && !isCooldown && summaryWindows.length > 0 ? (
+                    <div className="mt-1.5 space-y-1">
+                      {summaryWindows.map(({ tag, win }) => {
+                        const wRem = Math.round(win.percent_remaining!);
+                        const wFill = Math.max(2, Math.min(100, wRem));
+                        const wTone = quotaToneClass(wRem);
+                        const wPace =
+                          win.pace?.status !== "unknown"
+                            ? win.pace?.time_remaining_percent
+                            : undefined;
+                        const wReset = formatResetEta(win.resets_at);
+                        const isBottleneck = win.id === quota?.primary_limiting_window_id;
+                        return (
+                          <div key={win.id} className="flex items-center gap-1.5 font-mono text-[9.5px]">
+                            <span
+                              className={`w-4 shrink-0 ${
+                                isBottleneck ? "font-semibold text-slate-200" : "text-slate-500"
+                              }`}
+                            >
+                              {tag}
+                            </span>
+                            <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-abyss">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${wTone.bar}`}
+                                style={{ width: `${wFill}%` }}
+                              />
+                              {wPace != null && wPace > 0 && wPace < 100 && (
+                                <div
+                                  className="absolute top-0 bottom-0 w-[1.5px] bg-white/75"
+                                  style={{ left: `${Math.min(99, Math.max(1, wPace))}%` }}
+                                  title={`Tempo restante do ciclo ${tag}: ${Math.round(wPace)}%`}
+                                />
+                              )}
+                            </div>
+                            <span className={`w-7 shrink-0 text-right ${wTone.text}`}>
+                              {wRem}%
+                            </span>
+                            <span className="w-[46px] shrink-0 text-right text-[9px] text-slate-500">
+                              {wReset ? `↻ ${wReset}` : "—"}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
+                  ) : (
+                    <>
+                      <div className="relative mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-abyss">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            isCooldown
+                              ? "bg-tide-amber/80"
+                              : tone
+                              ? tone.bar
+                              : isReady
+                              ? "bg-slate-600"
+                              : "bg-slate-800"
+                          }`}
+                          style={{ width: `${fillPct}%` }}
+                        />
+                        {paceMarkerPct != null && paceMarkerPct > 0 && paceMarkerPct < 100 && !isCooldown && (
+                          <div
+                            className="absolute top-0 bottom-0 w-[1.5px] bg-white/75"
+                            style={{ left: `${Math.min(99, Math.max(1, paceMarkerPct))}%` }}
+                            title={`Tempo restante do ciclo: ${Math.round(paceMarkerPct)}%`}
+                          />
+                        )}
+                      </div>
+
+                      {hasRealQuota && resetEta && (
+                        <div className="mt-1 flex items-center justify-end font-mono text-[9.5px] text-slate-500">
+                          <span>↻ {resetEta}</span>
+                        </div>
+                      )}
+                    </>
                   )}
                 </button>
               );

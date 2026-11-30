@@ -29,6 +29,7 @@ def _init_temp_git_repo(repo_dir: Path) -> None:
 def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: Path) -> None:
     project_repo = tmp_path / "target_repo"
     _init_temp_git_repo(project_repo)
+    initial_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project_repo)
 
     store = StateStore(db_path=tmp_path / "e2e_tide.db")
     engine = OrchestratorEngine(
@@ -78,7 +79,7 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
     initial_unverified_count = len([c for c in planned["critiques"] if c["kind"] == "unverified"])
     assert initial_unverified_count >= 2
 
-    # 2. Execute -> Checkpoint #1 fails 2x in Eco -> auto-escalates -> commits cleanly;
+    # 2. Execute -> Checkpoint #1 fails 2x in Eco -> auto-escalates with local edits;
     #    Checkpoint #2 triggers `flag_premise_flaw` -> pauses at `paused_flaw`!
     mid = engine.execute_run_sync(run["id"])
     assert mid["run"]["status"] == "paused_flaw"
@@ -88,7 +89,7 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
     assert cp1["model_tier"] == "escalation"
     assert cp1["model_name"] == "gemini-4-hydrogen-xhigh · xhigh"
     assert cp1["attempts"] == 2  # 2 recorded failures before attempt 3 succeeded
-    assert cp1["commit_sha"] != ""
+    assert cp1["commit_sha"] == ""
     assert cp2["status"] == "paused_flaw"
     assert cp2["model_name"] == "gemini-3.8-flash-low · low"
     assert any(c["kind"] == "premise_flaw" and c["status"] == "open" for c in mid["critiques"])
@@ -114,9 +115,12 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
     assert gemini_cd["status"] == "cooldown"
     assert gemini_cd["remaining_seconds"] > 4 * 3600
 
-    # Verify git stash actually captured partial work and checkpoint commits exist
+    # Verify the backup was kept and local changes survived without advancing HEAD.
     diff_info = engine.git_guard.get_diff_summary(project_repo)
     assert any("agent-tide:failover:" in s for s in diff_info["stashes"])
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project_repo) == initial_head
+    assert engine.git_guard.has_changes(project_repo)
+    assert (project_repo / ".agent-tide-sim/checkpoint_3_partial_wip.tmp").is_file()
 
     # Verify decisions & [NÃO VERIFICADO] items were preserved across failover in SQLite
     assert len(final["decisions"]) >= 3

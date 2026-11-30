@@ -122,6 +122,12 @@ export const api = {
   pauseRun: (runId: string) =>
     req<RunSnapshot>(`/runs/${runId}/pause`, { method: "POST" }),
 
+  resumeRun: (runId: string, userNote = "") =>
+    req<RunSnapshot>(`/runs/${runId}/resume`, {
+      method: "POST",
+      body: JSON.stringify({ user_note: userNote }),
+    }),
+
   resumeFlaw: (
     runId: string,
     resolutionNote: string,
@@ -246,6 +252,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  stopChat: (threadId: string) =>
+    req<ChatSnapshot>(`/chats/${threadId}/stop`, { method: "POST" }),
+
   promoteChat: (
     threadId: string,
     payload: { mode?: ExecutionMode; cross_review: boolean; dry_run: boolean }
@@ -341,6 +350,8 @@ export function subscribeTideEvents(
     "cross_review.skipped",
     "run.awaiting_approval",
     "run.approved",
+    "run.resumed",
+    "run.progress",
     "run.paused",
     "run.paused_flaw",
     "run.premise_flaw_flagged",
@@ -357,6 +368,9 @@ export function subscribeTideEvents(
     "tide.failover",
     "tide.failover_exhausted",
     "chat.created",
+    "chat.updated",
+    "chat.progress",
+    "chat.stopped",
     "chat.message_created",
   ];
 

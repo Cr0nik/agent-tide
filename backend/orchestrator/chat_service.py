@@ -5,13 +5,22 @@ from __future__ import annotations
 
 import mimetypes
 import re
+import threading
+import time
 import uuid
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryDirectory
+from threading import Lock
+from typing import Any, Callable
 
+from backend.db.store import utc_now
+
+from backend.orchestrator.adapters.base import AdapterResult
 from backend.orchestrator.adapters.codex_cli import CodexCLIAdapter
+from backend.orchestrator.adapters.gemini_cli import GeminiCLIAdapter
 from backend.orchestrator.customizations import inspect_git_branches
 from backend.orchestrator.engine import OrchestratorEngine
+from backend.orchestrator.voice import build_jarvis_voice_prompt, stream_agy_voice_turn
 from backend.paths import get_data_dir, get_repo_root
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB per file
@@ -109,12 +118,80 @@ def _public_attachment(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _derive_chat_title(clean_content: str, attachments: list[dict[str, Any]]) -> str:
+    """Derive a clean conversation title from the first user message or attachment."""
+    if clean_content:
+        generic_headings = {"objetivo", "contexto", "tarefa", "resumo", "introdução", "introducao"}
+        candidates: list[str] = []
+        for raw_line in clean_content.splitlines():
+            stripped = re.sub(r"^[#>*\-\s]+", "", raw_line).strip()
+            stripped = re.sub(r"[`*]+", "", stripped).strip()
+            if not stripped or re.fullmatch(r"[-=_]{3,}", stripped):
+                continue
+            candidates.append(stripped)
+        for line in candidates:
+            if line.lower().rstrip(":") not in generic_headings:
+                return line[:56]
+        if candidates:
+            return candidates[0][:56]
+    if attachments:
+        return f"Anexo: {attachments[0]['original_name']}"[:56]
+    return ""
+
+
 class ChatService:
     """Manages unified Gemini-style conversations (Direct Chat OR inline Orchestrated Runs)."""
 
     def __init__(self, engine: OrchestratorEngine) -> None:
         self.engine = engine
         self.store = engine.store
+        self._turn_locks: dict[str, Any] = {}
+        self._cancel_lock = Lock()
+        self._cancel_events: dict[str, threading.Event] = {}
+
+    def turn_lock(self, thread_id: str):
+        return self._turn_locks.setdefault(thread_id, Lock())
+
+    def _begin_turn_cancel_event(self, thread_id: str) -> threading.Event:
+        ev = threading.Event()
+        with self._cancel_lock:
+            self._cancel_events[thread_id] = ev
+        return ev
+
+    def _end_turn_cancel_event(self, thread_id: str, ev: threading.Event) -> None:
+        with self._cancel_lock:
+            if self._cancel_events.get(thread_id) is ev:
+                self._cancel_events.pop(thread_id, None)
+
+    def stop_thread(self, thread_id: str) -> dict[str, Any]:
+        """Interrupt any in-flight chat turn or orchestrated run linked to `thread_id`."""
+        thread = self.store.get_chat_thread(thread_id)
+        if not thread:
+            raise ValueError(f"Conversa '{thread_id}' não encontrada.")
+
+        with self._cancel_lock:
+            ev = self._cancel_events.get(thread_id)
+            if ev is not None:
+                ev.set()
+
+        linked_id = str(thread.get("linked_run_id") or "")
+        if linked_id:
+            run = self.store.get_run(linked_id)
+            if run and run["status"] in {
+                "planning",
+                "critique_gate",
+                "cross_review",
+                "executing",
+                "failover",
+            }:
+                self.engine.pause_run(linked_id, reason="Interrompido pelo usuário")
+
+        self.engine._emit(
+            "chat.stopped",
+            run_id=linked_id or None,
+            payload={"thread_id": thread_id, "linked_run_id": linked_id},
+        )
+        return self.get_snapshot(thread_id)  # type: ignore[return-value]
 
     def _get_lightweight_chat_cwd(self) -> Path:
         sandbox = get_data_dir() / "chat_sandbox"
@@ -275,7 +352,222 @@ class ChatService:
             return None
         linked_id = snap["thread"].get("linked_run_id") or ""
         snap["linked_run"] = self.store.get_run_snapshot(linked_id) if linked_id else None
+        if snap["linked_run"] and not any(message["id"] == f"result-{linked_id}" for message in snap["messages"]):
+            report = self.engine.execution_report(snap["linked_run"])
+            if report:
+                run = snap["linked_run"]["run"]
+                snap["messages"].append({
+                    "id": f"result-{linked_id}", "thread_id": thread_id, "role": "assistant",
+                    "content": report, "provider": run["active_provider"] or "", "model": "", "effort": "",
+                    "metadata": {"orchestrated_run_id": linked_id, "execution_report": True},
+                    "created_at": run["updated_at"],
+                })
         return snap
+
+    def _history_context(
+        self, thread_id: str, messages: list[dict[str, Any]], budget: int,
+    ) -> tuple[str, list[Path]]:
+        if not messages:
+            return "", []
+        if len(messages) >= 200:
+            last_id = messages[-1]["id"]
+            full_history = self.store.list_chat_messages(thread_id, limit=-1)
+            last_index = next((index for index, item in enumerate(full_history) if item["id"] == last_id), None)
+            if last_index is not None:
+                messages = full_history[: last_index + 1]
+        attachments = self.store.list_chat_attachments(thread_id) if any(
+            message["metadata"].get("attachments") for message in messages
+        ) else []
+        files_by_message: dict[str, list[str]] = {}
+        for attachment in attachments:
+            files_by_message.setdefault(attachment["message_id"], []).append(
+                f"{attachment['original_name']} → {attachment['stored_path']}"
+            )
+        turns = []
+        for message in messages:
+            meta = message["metadata"]
+            partial = meta.get("partial_voice_text", "") or meta.get("partial_text", "")
+            if (meta.get("error") or meta.get("rate_limited")) and not partial:
+                continue
+            role = "Usuário" if message["role"] == "user" else "Assistente"
+            attached = files_by_message.get(message["id"], [])
+            if meta.get("stopped"):
+                body = (
+                    f"[Execução interrompida pelo usuário. Saída parcial: {partial}]"
+                    if partial
+                    else "[Execução interrompida pelo usuário — continue a partir da próxima mensagem mantendo o contexto anterior.]"
+                )
+            else:
+                body = partial or message["content"]
+            turns.append(f"{role}: {body}" + ("\nAnexos: " + " | ".join(attached) if attached else ""))
+        dirs = [self._get_thread_attachments_dir(thread_id)] if attachments else []
+        recent = []
+        remaining = budget
+        for turn in reversed(turns):
+            if len(turn) + 2 > remaining:
+                break
+            recent.append(turn)
+            remaining -= len(turn) + 2
+        header = "[Histórico da conversa para retomar o contexto]\n"
+        if len(recent) < len(turns):
+            folder = self._get_thread_attachments_dir(thread_id)
+            transcript = folder / "historico-da-conversa.txt"
+            with TemporaryDirectory(prefix="history-", dir=folder) as temp:
+                pending = Path(temp) / transcript.name
+                pending.write_text("\n\n".join(turns), encoding="utf-8")
+                pending.replace(transcript)
+            if folder not in dirs:
+                dirs.append(folder)
+            header += f"Histórico integral em `{transcript}`. Consulte o arquivo quando precisar de detalhes anteriores.\n"
+        return header + "\n\n".join(reversed(recent)) + "\n\n", dirs
+
+    def _invoke_chat_turn(
+        self,
+        thread: dict[str, Any],
+        history: list[dict[str, Any]],
+        *,
+        selection: tuple[str, str, str],
+        profile_mode: str,
+        stage: str,
+        payload: str,
+        profile_prefix: str,
+        caps_prefix: str,
+        work_dir: Path,
+        options: dict[str, Any],
+        service_tier: str = "",
+        voice_emit: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> AdapterResult:
+        preferred, model, effort = selection
+        order = list(dict.fromkeys([preferred, *self.engine.get_provider_order()]))
+        last = AdapterResult(ok=False, provider=preferred, model=model, effort=effort,
+                             error_summary="Nenhuma assinatura disponível para continuar esta conversa.")
+        cold_history: tuple[str, list[Path]] | None = None
+        spoken = ""
+        for provider in order:
+            if cancel_event is not None and cancel_event.is_set():
+                return AdapterResult(
+                    ok=False,
+                    provider=preferred,
+                    model=model,
+                    effort=effort,
+                    exit_code=130,
+                    cancelled=True,
+                    error_summary="Execução interrompida pelo usuário.",
+                )
+            if not self.engine._is_provider_usable(provider, dry_run=False):
+                continue
+            fallback = provider != preferred
+            if fallback:
+                role = "planner" if stage == "plan" else "executor"
+                model, effort = self.engine.resolve_run_profile(provider, profile_mode, role)
+                self.engine._emit("tide.failover", provider=provider, payload={
+                    "thread_id": thread["id"], "stage": "voice" if voice_emit else stage,
+                    "from_provider": last.provider, "to_provider": provider,
+                    "reason": last.rate_limit_reason or last.error_summary,
+                })
+            adapter = self.engine.adapters[provider]
+            agy = adapter.resolve_agy_binary() if isinstance(adapter, GeminiCLIAdapter) else None
+            session_id = (thread.get("cli_session_id") or "") if (
+                stage == "chat" and provider == thread["provider"] and model == thread["model"]
+                and options["permission_mode"] == thread.get("permission_mode", "turbo")
+                and (not isinstance(adapter, GeminiCLIAdapter) or agy is not None)
+            ) else ""
+            tier = "" if fallback else service_tier
+            if isinstance(adapter, CodexCLIAdapter):
+                effort, tier = adapter.resolve_chat_options(model, effort, tier)
+            if not session_id and cold_history is None:
+                cold_history = self._history_context(thread["id"], history, min(10000, max(0, 20000 - len(payload))))
+            context, history_dirs = ("", []) if session_id else cold_history or ("", [])
+            resumed = ""
+            if last.rate_limited:
+                resumed = "[A assinatura anterior atingiu a cota. Confira o estado atual antes de repetir ações que possam ter sido executadas.]\n"
+            if spoken:
+                resumed += f"[Trecho já falado nesta vez: {spoken[-2400:]}. Continue de onde parou, sem repetir o trecho.]\n"
+            prompt = ("" if session_id else profile_prefix) + caps_prefix + context + resumed + payload
+            attempt_options = {**options, "extra_dirs": [*(options.get("extra_dirs") or []), *history_dirs]}
+            previous_spoken = spoken
+            if agy and voice_emit:
+                command = adapter.build_command(executable=agy, stage=stage, model=model, effort=effort,
+                                                project_dir=work_dir, prompt=prompt, session_id=session_id, **attempt_options)
+                for item in stream_agy_voice_turn(command=command, cwd=work_dir, run_id=thread["id"], db_path=self.store.db_path):
+                    if item["type"] == "delta":
+                        spoken += item["text"]
+                        voice_emit(item)
+                    else:
+                        last = AdapterResult(
+                            ok=item["type"] == "done", provider=provider, model=model, effort=effort,
+                            output_text=item.get("text", ""), session_id=item.get("session_id", ""),
+                            usage=item.get("usage", {}), error_summary=item.get("error", ""),
+                            rate_limited=bool(item.get("rate_limited")), rate_limit_reason=item.get("rate_limit_reason", ""),
+                        )
+            else:
+                last_prog_ts = [0.0]
+                last_prog_msg = [""]
+
+                def _on_chat_line(line: str, _adapter=adapter, _provider=provider) -> None:
+                    msg = _adapter.extract_progress_event(line)
+                    if not msg or msg == last_prog_msg[0]:
+                        return
+                    now_ts = time.monotonic()
+                    if now_ts - last_prog_ts[0] < 1.2:
+                        return
+                    last_prog_ts[0] = now_ts
+                    last_prog_msg[0] = msg
+                    self.engine.bus.publish(
+                        {
+                            "id": 0,
+                            "run_id": None,
+                            "event_type": "chat.progress",
+                            "provider": _provider,
+                            "checkpoint_id": "",
+                            "payload": {"thread_id": thread["id"], "stage": stage, "message": msg},
+                            "created_at": utc_now(),
+                        }
+                    )
+
+                last = adapter.invoke(
+                    stage=stage, prompt=prompt, model_tier="planner" if stage == "plan" else "executor_eco",
+                    project_dir=work_dir, run_id=thread["id"], db_path=self.store.db_path,
+                    model_override=model, effort_override=effort, session_id=session_id, service_tier=tier,
+                    timeout=480 if options.get("allow_browser") or options.get("allow_web_search") else 300,
+                    inactivity_timeout=240,
+                    cancel_event=cancel_event,
+                    on_stdout_line=_on_chat_line,
+                    **attempt_options,
+                )
+            self.engine.quota.invalidate(provider)
+            if last.cancelled:
+                if stage == "chat" and last.session_id:
+                    self.store.update_chat_thread(
+                        thread["id"],
+                        provider=provider,
+                        model=last.model,
+                        effort=last.effort,
+                        cli_session_id=last.session_id,
+                    )
+                return last
+            if last.rate_limited:
+                self.engine.cooldown.trigger_cooldown(provider, last.rate_limit_reason)
+                continue
+            if last.ok:
+                if voice_emit and spoken == previous_spoken and last.output_text:
+                    voice_emit({"type": "delta", "text": (" " if previous_spoken else "") + last.output_text})
+                if previous_spoken:
+                    last.output_text = previous_spoken.rstrip() + " " + last.output_text.lstrip()
+                self.store.update_chat_thread(
+                    thread["id"], provider=provider, model=last.model, effort=last.effort,
+                    cli_session_id=last.session_id if stage == "chat" else "",
+                    service_tier="" if fallback else thread.get("service_tier", ""),
+                )
+            elif voice_emit and spoken:
+                last.output_text = spoken
+            return last
+        if last.rate_limited:
+            self.engine._emit("tide.failover_exhausted", provider=last.provider, payload={"thread_id": thread["id"]})
+        if voice_emit and spoken:
+            last.output_text = spoken
+        return last
 
     def create_thread(
         self,
@@ -418,11 +710,10 @@ class ChatService:
             "web_search_enabled": use_web_search,
             "browser_enabled": use_browser,
         }
-        if not existing_msgs and thread["title"] in {"Nova Conversa", ""}:
-            if clean_content:
-                updates["title"] = clean_content.splitlines()[0][:56]
-            elif attachments:
-                updates["title"] = f"Anexo: {attachments[0]['original_name']}"[:56]
+        if not existing_msgs and thread["title"].strip() in {"Nova Conversa", ""}:
+            derived = _derive_chat_title(clean_content, attachments)
+            if derived:
+                updates["title"] = derived
         self.store.update_chat_thread(thread_id, **updates)
 
         public_attachments = [_public_attachment(a) for a in attachments]
@@ -456,251 +747,395 @@ class ChatService:
             or str(get_repo_root())
         )
 
-        # ---- Branch A: Orchestrator Mode ON -> Plan + Critique Gate inline inside this chat ----
-        if use_orch:
-            proj = effective_project_dir
-            mode = thread["orchestrator_mode"] or settings["mode"]
-            order = list(settings["provider_order"])
-            if use_provider in order:
-                order = [use_provider] + [p for p in order if p != use_provider]
+        cancel_ev = self._begin_turn_cancel_event(thread_id)
+        try:
+            # ---- Branch A: Orchestrator Mode ON -> Plan / Adjust / Continue inline inside this chat ----
+            if use_orch:
+                proj = effective_project_dir
+                mode = thread["orchestrator_mode"] or settings["mode"]
+                linked_id = str(thread.get("linked_run_id") or "")
+                existing_run = self.store.get_run(linked_id) if linked_id else None
 
-            run = self.store.create_run(
-                goal=user_payload_with_files,
-                project_dir=proj,
-                title=effective_user_text.splitlines()[0][:64],
-                mode=mode,
-                cross_review=bool(settings["cross_review"]),
-                dry_run=bool(use_dry),
-                provider_order=order,
-            )
-            self.store.update_chat_thread(thread_id, linked_run_id=run["id"])
-            run_snap = self.engine.run_plan(run["id"])
-            planner_event = next(
-                (event for event in reversed(run_snap["events"]) if event["event_type"] == "run.planning_started"),
-                None,
-            )
-            planner_details = planner_event["payload"] if planner_event else {}
+                # If a linked run is currently active, pause it cleanly before applying the new message
+                if existing_run and existing_run["status"] in {
+                    "executing",
+                    "failover",
+                    "planning",
+                    "critique_gate",
+                    "cross_review",
+                }:
+                    self.engine.pause_run(
+                        existing_run["id"],
+                        reason="Nova mensagem enviada pelo usuário",
+                    )
+                    existing_run = self.store.get_run(existing_run["id"])
 
-            cp_count = len(run_snap["checkpoints"])
-            unverified_count = len(
-                [c for c in run_snap["critiques"] if c["kind"] == "unverified"]
+                # Case A1: Linked run paused by premise flaw -> resolve and resume immediately
+                if existing_run and existing_run["status"] == "paused_flaw":
+                    self.engine.resume_after_flaw(
+                        existing_run["id"],
+                        resolution_note=user_payload_with_files,
+                        background=True,
+                    )
+                    self.store.add_chat_message(
+                        thread_id=thread_id,
+                        role="assistant",
+                        content="Premissa atualizada com sua diretriz. Retomando a execução de onde parou...",
+                        provider=existing_run.get("active_provider") or use_provider,
+                        metadata={"orchestrated_run_id": existing_run["id"], "resumed": True},
+                    )
+                    self.engine._emit(
+                        "chat.message_created",
+                        run_id=existing_run["id"],
+                        provider=use_provider,
+                        payload={"thread_id": thread_id, "orchestrated_run_id": existing_run["id"]},
+                    )
+                    return self.get_snapshot(thread_id)  # type: ignore[return-value]
+
+                # Case A2: Linked run paused with checkpoints -> record user's guidance and continue from next checkpoint
+                if existing_run and existing_run["status"] == "paused":
+                    existing_cps = self.store.list_checkpoints(existing_run["id"])
+                    if existing_cps:
+                        self.store.update_run(
+                            existing_run["id"],
+                            mode=mode,
+                            dry_run=bool(use_dry),
+                        )
+                        next_cp = next((c for c in existing_cps if c["status"] != "completed"), None)
+                        self.engine.resume_run_background(
+                            existing_run["id"],
+                            user_note=user_payload_with_files,
+                        )
+                        cp_hint = (
+                            f" a partir do checkpoint #{next_cp['seq']} ({next_cp['title']})"
+                            if next_cp
+                            else ""
+                        )
+                        self.store.add_chat_message(
+                            thread_id=thread_id,
+                            role="assistant",
+                            content=f"Diretriz registrada. Continuando de onde parou{cp_hint}...",
+                            provider=existing_run.get("active_provider") or use_provider,
+                            metadata={"orchestrated_run_id": existing_run["id"], "resumed": True},
+                        )
+                        self.engine._emit(
+                            "chat.message_created",
+                            run_id=existing_run["id"],
+                            provider=use_provider,
+                            payload={"thread_id": thread_id, "orchestrated_run_id": existing_run["id"]},
+                        )
+                        return self.get_snapshot(thread_id)  # type: ignore[return-value]
+
+                # Case A3: Linked run awaiting approval (or paused before checkpoints) -> adjust SAME plan preserving original goal!
+                replanning_existing = bool(
+                    existing_run
+                    and existing_run["status"] in {"awaiting_approval", "paused"}
+                )
+                if replanning_existing and existing_run is not None:
+                    run = existing_run
+                    self.store.update_run(
+                        run["id"],
+                        mode=mode,
+                        dry_run=bool(use_dry),
+                        provider_order=settings["provider_order"],
+                    )
+                    self.engine.handoff.log_decision(
+                        run["id"],
+                        "user",
+                        "Resposta / ajuste do usuário ao plano",
+                        user_payload_with_files,
+                    )
+                    run_snap = self.engine.run_plan(
+                        run["id"],
+                        feedback=user_payload_with_files,
+                        cancel_event=cancel_ev,
+                    )
+                else:
+                    # Case A4: Brand-new orchestrated run
+                    run = self.store.create_run(
+                        goal=user_payload_with_files,
+                        project_dir=proj,
+                        title=_derive_chat_title(effective_user_text, attachments) or effective_user_text.splitlines()[0][:64],
+                        mode=mode,
+                        cross_review=bool(settings["cross_review"]),
+                        dry_run=bool(use_dry),
+                        provider_order=settings["provider_order"],
+                        chat_thread_id=thread_id,
+                    )
+                    self.store.update_chat_thread(thread_id, linked_run_id=run["id"])
+                    self.engine._emit(
+                        "chat.updated",
+                        run_id=run["id"],
+                        provider=use_provider,
+                        payload={"thread_id": thread_id, "linked_run_id": run["id"]},
+                    )
+                    run_snap = self.engine.run_plan(run["id"], cancel_event=cancel_ev)
+
+                planner_event = next(
+                    (event for event in reversed(run_snap["events"]) if event["event_type"] == "run.planning_started"),
+                    None,
+                )
+                planner_details = planner_event["payload"] if planner_event else {}
+
+                cp_count = len(run_snap["checkpoints"])
+                unverified_count = len(
+                    [c for c in run_snap["critiques"] if c["kind"] == "unverified"]
+                )
+                mode_label = {"power": "Máximo", "standard": "Padrão", "eco": "Eco"}.get(
+                    mode, mode
+                )
+                if cancel_ev.is_set():
+                    reply_text = (
+                        "Planejamento interrompido pelo usuário. O plano anterior foi mantido abaixo — envie outra mensagem ou clique em Aprovar para continuar."
+                        if cp_count > 0
+                        else "Planejamento interrompido pelo usuário. Envie sua próxima mensagem para continuar de onde parou."
+                    )
+                    reply_meta: dict[str, Any] = {
+                        "orchestrated_run_id": run["id"],
+                        "stopped": True,
+                    }
+                elif run_snap["run"]["status"] == "awaiting_approval":
+                    action_verb = "Plano atualizado" if replanning_existing else "Plano gerado"
+                    reply_text = (
+                        f"{action_verb} com {cp_count} checkpoints no perfil {mode_label} "
+                        f"({unverified_count} itens [NÃO VERIFICADO] identificados). "
+                        "Revise o card abaixo para aprovar ou ajustar antes de executar."
+                    )
+                    reply_meta = {
+                        "orchestrated_run_id": run["id"],
+                        "planner_attempt": planner_details.get("attempt"),
+                    }
+                else:
+                    reply_text = f"Status do planejamento: {run_snap['run']['status']} — {run_snap['run'].get('last_error') or run_snap['run'].get('plan_summary')}"
+                    reply_meta = {
+                        "orchestrated_run_id": run["id"],
+                        "planner_attempt": planner_details.get("attempt"),
+                    }
+
+                self.store.add_chat_message(
+                    thread_id=thread_id,
+                    role="assistant",
+                    content=reply_text,
+                    provider=planner_event["provider"] if planner_event else use_provider,
+                    model=planner_details.get("model", ""),
+                    effort=planner_details.get("effort", ""),
+                    metadata=reply_meta,
+                )
+                self.engine._emit(
+                    "chat.message_created",
+                    run_id=run["id"],
+                    provider=use_provider,
+                    payload={"thread_id": thread_id, "orchestrated_run_id": run["id"]},
+                )
+                return self.get_snapshot(thread_id)  # type: ignore[return-value]
+
+            # ---- Branch B: Direct Conversation Mode (NO /plan mode; reuse CLI session for prompt cache) ----
+            is_normal_chat = thread["kind"] == "normal"
+            app_settings = self.store.get_app_settings()
+            profile_bits: list[str] = []
+            if app_settings.get("user_name"):
+                profile_bits.append(f"Nome: {app_settings['user_name']}")
+            if app_settings.get("user_role"):
+                profile_bits.append(f"Papel: {app_settings['user_role']}")
+            if app_settings.get("user_context"):
+                profile_bits.append(f"Contexto: {str(app_settings['user_context']).strip()[:600]}")
+            profile_prefix = (
+                f"[Perfil do usuário — {' | '.join(profile_bits)}]\n"
+                if profile_bits
+                else ""
             )
-            mode_label = {"power": "Máximo", "standard": "Padrão", "eco": "Eco"}.get(
-                mode, mode
+            caps_prefix = self._format_capabilities_note(
+                allow_web_search=use_web_search,
+                allow_browser=use_browser,
+                has_attachments=bool(attachments),
+                permission_mode=use_perm,
             )
-            reply_text = (
-                f"Plano gerado com {cp_count} checkpoints no perfil {mode_label} "
-                f"({unverified_count} itens [NÃO VERIFICADO] identificados). "
-                "Revise o card abaixo para aprovar ou ajustar antes de executar."
-                if run_snap["run"]["status"] == "awaiting_approval"
-                else f"Status do planejamento: {run_snap['run']['status']} — {run_snap['run'].get('last_error') or run_snap['run'].get('plan_summary')}"
-            )
-            self.store.add_chat_message(
+
+            if thread["project_dir"]:
+                profile_prefix += f"[Projeto: {Path(thread['project_dir']).name} | Branch: {thread['branch_name'] or 'main'}]\n"
+
+            usage_tokens = {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "total_tokens": 0,
+            }
+            if use_dry:
+                scope = (
+                    f"na branch `{thread['branch_name'] or 'main'}` de `{Path(thread['project_dir']).name}`"
+                    if thread["kind"] == "project_branch" and thread["project_dir"]
+                    else "em conversa direta"
+                )
+                perm_labels = {
+                    "review": "Request Review",
+                    "default": "Default",
+                    "auto": "Auto",
+                    "turbo": "Turbo",
+                }
+                mode_tag = f"Modo Plan · " if use_plan else f"{perm_labels.get(use_perm, use_perm)} · "
+                caps_tags: list[str] = []
+                if use_web_search:
+                    caps_tags.append("Pesquisa Web")
+                if use_browser:
+                    caps_tags.append("Navegador")
+                caps_line = (
+                    f"- Capacidades ativas: {', '.join(caps_tags)}.\n" if caps_tags else ""
+                )
+                files_line = (
+                    "- Anexos recebidos: "
+                    + ", ".join(
+                        f"`{a['original_name']}` ({_format_size(a['size_bytes'])})"
+                        for a in attachments
+                    )
+                    + ".\n"
+                    if attachments
+                    else ""
+                )
+                reply_text = (
+                    f"[Simulação · {mode_tag}{adapter.config.get('display_name', use_provider)} · {use_model} · {use_effort}]\n\n"
+                    f"Recebi sua mensagem {scope}:\n> {effective_user_text[:240]}\n\n"
+                    + files_line
+                    + caps_line
+                    + (
+                        "- Modo Plan ativo: resposta em modo somente leitura para planejamento antes de editar arquivos.\n"
+                        if use_plan
+                        else "- Para planejamento somente leitura ative Plan; para esteira completa com Checkpoints e Failover ative Orquestrador.\n"
+                    )
+                    + "- Para enviar ao CLI autenticado via assinatura OAuth, alterne Simulação → OAuth Real."
+                )
+                reply_meta = {
+                    "dry_run": True,
+                    "plan_mode": use_plan,
+                    "permission_mode": use_perm,
+                    "web_search_enabled": use_web_search,
+                    "browser_enabled": use_browser,
+                }
+            else:
+                work_dir = (
+                    self._get_lightweight_chat_cwd()
+                    if (is_normal_chat and not use_plan)
+                    else (
+                        Path(effective_project_dir)
+                        if effective_project_dir and Path(effective_project_dir).exists()
+                        else get_repo_root()
+                    )
+                )
+                extra_dirs: list[Path] = []
+                image_paths: list[Path] = []
+                if attachments:
+                    extra_dirs.append(self._get_thread_attachments_dir(thread_id))
+                    for att in attachments:
+                        if att["is_image"]:
+                            p = Path(att["stored_path"])
+                            if p.exists():
+                                image_paths.append(p)
+                cli_stage = "plan" if use_plan else "chat"
+                res = self._invoke_chat_turn(
+                    thread, existing_msgs, selection=(use_provider, use_model, use_effort),
+                    profile_mode=thread["orchestrator_mode"] or settings["mode"], stage=cli_stage,
+                    payload=f"Usuário: {user_payload_with_files}", profile_prefix=profile_prefix,
+                    caps_prefix=caps_prefix, work_dir=work_dir, service_tier=service_tier,
+                    cancel_event=cancel_ev,
+                    options={
+                        "lightweight_chat": is_normal_chat and not use_plan,
+                        "allow_web_search": use_web_search, "allow_browser": use_browser,
+                        "permission_mode": use_perm, "extra_dirs": extra_dirs, "image_paths": image_paths,
+                    },
+                )
+                use_provider, use_model, use_effort = res.provider, res.model, res.effort
+                usage_tokens = res.usage or usage_tokens
+                if res.cancelled:
+                    partial_out = (res.output_text or "").strip()
+                    reply_text = (
+                        f"{partial_out}\n\n⏹️ Execução interrompida pelo usuário. Envie sua próxima mensagem para continuar de onde parou."
+                        if partial_out
+                        else "⏹️ Execução interrompida pelo usuário. Envie sua próxima mensagem para continuar de onde parou."
+                    )
+                    reply_meta = {"stopped": True, "partial_text": partial_out}
+                elif res.rate_limited:
+                    reply_text = "⚠️ A cota foi atingida. Nenhuma outra assinatura da fila está disponível no momento."
+                    reply_meta = {"rate_limited": True}
+                elif not res.ok:
+                    reply_text = f"⚠️ Erro ao executar {use_provider} ({use_model} / {use_effort}):\n{res.error_summary}"
+                    reply_meta = {"error": True}
+                else:
+                    reply_text = res.output_text or "(sem saída textual)"
+                    reply_meta = {"dry_run": False, "exit_code": res.exit_code, "usage": usage_tokens}
+
+            assistant_msg = self.store.add_chat_message(
                 thread_id=thread_id,
                 role="assistant",
                 content=reply_text,
-                provider=planner_event["provider"] if planner_event else use_provider,
-                model=planner_details.get("model", ""),
-                effort=planner_details.get("effort", ""),
-                metadata={"orchestrated_run_id": run["id"], "planner_attempt": planner_details.get("attempt")},
+                provider=use_provider,
+                model=use_model,
+                effort=use_effort,
+                metadata=reply_meta,
             )
             self.engine._emit(
                 "chat.message_created",
-                run_id=run["id"],
                 provider=use_provider,
-                payload={"thread_id": thread_id, "orchestrated_run_id": run["id"]},
+                payload={
+                    "thread_id": thread_id,
+                    "message_id": assistant_msg["id"],
+                    "model": use_model,
+                    "effort": use_effort,
+                },
             )
             return self.get_snapshot(thread_id)  # type: ignore[return-value]
+        finally:
+            self._end_turn_cancel_event(thread_id, cancel_ev)
 
-        # ---- Branch B: Direct Conversation Mode (NO /plan mode; reuse CLI session for prompt cache) ----
-        is_normal_chat = thread["kind"] == "normal"
-        prev_session_id = (thread.get("cli_session_id") or "") if thread["provider"] == use_provider else ""
-        app_settings = self.store.get_app_settings()
-        profile_bits: list[str] = []
-        if app_settings.get("user_name"):
-            profile_bits.append(f"Nome: {app_settings['user_name']}")
-        if app_settings.get("user_role"):
-            profile_bits.append(f"Papel: {app_settings['user_role']}")
-        if app_settings.get("user_context"):
-            profile_bits.append(f"Contexto: {str(app_settings['user_context']).strip()[:600]}")
-        profile_prefix = (
-            f"[Perfil do usuário — {' | '.join(profile_bits)}]\n"
-            if (profile_bits and not prev_session_id and len(existing_msgs) == 0)
-            else ""
-        )
-        caps_prefix = self._format_capabilities_note(
-            allow_web_search=use_web_search,
-            allow_browser=use_browser,
-            has_attachments=bool(attachments),
-            permission_mode=use_perm,
-        )
-
-        if prev_session_id:
-            # Continuing existing CLI session -> send ONLY the new message + any attachments (hits prompt cache!)
-            prompt = (
-                f"{caps_prefix}{user_payload_with_files}"
-                if (attachments or use_web_search or use_browser or use_perm != "turbo")
-                else user_payload_with_files
-            )
-        elif is_normal_chat:
-            prompt = f"{profile_prefix}{caps_prefix}{user_payload_with_files}"
-        else:
-            history = self.store.list_chat_messages(thread_id)[-6:]
-            ctx_header = (
-                f"[Projeto: {Path(thread['project_dir']).name} | "
-                f"Branch: {thread['branch_name'] or 'main'}]\n"
-                if thread["project_dir"]
-                else ""
-            )
-            if len(history) <= 1:
-                prompt = f"{profile_prefix}{ctx_header}{caps_prefix}{user_payload_with_files}"
-            else:
-                prior = history[:-1]
-                transcript = "\n".join(
-                    f"{'Usuário' if m['role'] == 'user' else 'Assistente'}: {m['content']}"
-                    for m in prior
-                )
-                prompt = (
-                    f"{profile_prefix}{ctx_header}{caps_prefix}"
-                    f"{transcript}\nUsuário: {user_payload_with_files}"
-                )
-
-        usage_tokens = {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "total_tokens": 0,
+    def send_voice_turn(self, thread_id: str, content: str, emit: Callable[[dict[str, Any]], None]) -> None:
+        thread = self.store.get_chat_thread(thread_id)
+        if not thread:
+            raise ValueError("Conversa não encontrada.")
+        if not content.strip():
+            raise ValueError("A mensagem de voz está vazia.")
+        history = self.store.list_chat_messages(thread_id)
+        if not history and thread["title"].strip() in {"Nova Conversa", ""}:
+            derived = _derive_chat_title(content.strip(), [])
+            if derived:
+                self.store.update_chat_thread(thread_id, title=derived)
+        mode = thread["orchestrator_mode"] or self.engine.get_orchestrator_settings()["mode"]
+        provider = thread["provider"]
+        model, effort = thread["model"], thread["effort"]
+        if not model:
+            model, effort = self.engine.resolve_run_profile(provider, mode, "executor")
+        voice_meta = {"voice_call": True}
+        self.store.add_chat_message(thread_id=thread_id, role="user", content=content, provider=provider, model=model, effort=effort, metadata=voice_meta)
+        project_dir = thread.get("worktree_path") or thread["project_dir"]
+        work_dir = Path(project_dir) if project_dir and Path(project_dir).is_dir() else self._get_lightweight_chat_cwd()
+        app = self.store.get_app_settings()
+        options = {
+            "allow_web_search": thread["web_search_enabled"], "allow_browser": thread["browser_enabled"],
+            "permission_mode": thread["permission_mode"], "lightweight_chat": not project_dir,
         }
-        if use_dry:
-            scope = (
-                f"na branch `{thread['branch_name'] or 'main'}` de `{Path(thread['project_dir']).name}`"
-                if thread["kind"] == "project_branch" and thread["project_dir"]
-                else "em conversa direta"
-            )
-            perm_labels = {
-                "review": "Request Review",
-                "default": "Default",
-                "auto": "Auto",
-                "turbo": "Turbo",
-            }
-            mode_tag = f"Modo Plan · " if use_plan else f"{perm_labels.get(use_perm, use_perm)} · "
-            caps_tags: list[str] = []
-            if use_web_search:
-                caps_tags.append("Pesquisa Web")
-            if use_browser:
-                caps_tags.append("Navegador")
-            caps_line = (
-                f"- Capacidades ativas: {', '.join(caps_tags)}.\n" if caps_tags else ""
-            )
-            files_line = (
-                "- Anexos recebidos: "
-                + ", ".join(
-                    f"`{a['original_name']}` ({_format_size(a['size_bytes'])})"
-                    for a in attachments
-                )
-                + ".\n"
-                if attachments
-                else ""
-            )
-            reply_text = (
-                f"[Simulação · {mode_tag}{adapter.config.get('display_name', use_provider)} · {use_model} · {use_effort}]\n\n"
-                f"Recebi sua mensagem {scope}:\n> {effective_user_text[:240]}\n\n"
-                + files_line
-                + caps_line
-                + (
-                    "- Modo Plan ativo: resposta em modo somente leitura para planejamento antes de editar arquivos.\n"
-                    if use_plan
-                    else "- Para planejamento somente leitura ative Plan; para esteira completa com Checkpoints e Failover ative Orquestrador.\n"
-                )
-                + "- Para enviar ao CLI autenticado via assinatura OAuth, alterne Simulação → OAuth Real."
-            )
-            reply_meta = {
-                "dry_run": True,
-                "plan_mode": use_plan,
-                "permission_mode": use_perm,
-                "web_search_enabled": use_web_search,
-                "browser_enabled": use_browser,
-            }
+        voice_options = {key: options[key] for key in ("allow_web_search", "allow_browser")}
+        result = self._invoke_chat_turn(
+            thread, history, selection=(provider, model, effort), profile_mode=mode, stage="chat",
+            payload=f"Usuário: {content}", work_dir=work_dir, options=options,
+            service_tier=thread.get("service_tier", ""), voice_emit=emit,
+            profile_prefix=build_jarvis_voice_prompt(
+                "", is_first_turn=True, project_name=Path(project_dir).name if project_dir else "",
+                branch_name=thread["branch_name"], user_name=app.get("user_name", ""),
+                user_role=app.get("user_role", ""), user_context=app.get("user_context", ""), **voice_options,
+            ),
+            caps_prefix=build_jarvis_voice_prompt("", is_first_turn=False, **voice_options),
+        )
+        text = result.output_text if result.ok else (
+            "Nenhuma outra assinatura está disponível após o limite de cota."
+            if result.rate_limited else result.error_summary
+        )
+        partial = result.output_text.strip() if not result.ok else ""
+        self.store.add_chat_message(
+            thread_id=thread_id, role="assistant", content=text, provider=result.provider, model=result.model, effort=result.effort,
+            metadata={**voice_meta, "usage": result.usage, "error": not result.ok, "partial_voice_text": partial},
+        )
+        self.engine._emit("chat.message_created", provider=result.provider, payload={"thread_id": thread_id, **voice_meta})
+        if result.ok:
+            emit({"type": "done", "text": text, "session_id": result.session_id, "usage": result.usage})
         else:
-            work_dir = (
-                self._get_lightweight_chat_cwd()
-                if (is_normal_chat and not use_plan)
-                else (
-                    Path(effective_project_dir)
-                    if effective_project_dir and Path(effective_project_dir).exists()
-                    else get_repo_root()
-                )
-            )
-            extra_dirs: list[Path] = []
-            image_paths: list[Path] = []
-            if attachments:
-                extra_dirs.append(self._get_thread_attachments_dir(thread_id))
-                for att in attachments:
-                    if att["is_image"]:
-                        p = Path(att["stored_path"])
-                        if p.exists():
-                            image_paths.append(p)
-            cli_stage = "plan" if use_plan else "chat"
-            res = adapter.invoke(
-                stage=cli_stage,
-                prompt=prompt,
-                model_tier="planner" if use_plan else ("executor_eco" if is_normal_chat else "planner"),
-                project_dir=work_dir,
-                run_id=thread_id,
-                db_path=self.store.db_path,
-                model_override=use_model,
-                effort_override=use_effort,
-                session_id="" if use_plan else prev_session_id,
-                lightweight_chat=is_normal_chat and not use_plan,
-                allow_web_search=use_web_search,
-                allow_browser=use_browser,
-                permission_mode=use_perm,
-                service_tier=service_tier,
-                extra_dirs=extra_dirs or None,
-                image_paths=image_paths or None,
-                timeout=240 if (use_browser or use_web_search) else 180,
-            )
-            usage_tokens = res.usage or usage_tokens
-            if res.session_id:
-                self.store.update_chat_thread(thread_id, cli_session_id=res.session_id)
-
-            if res.rate_limited:
-                self.engine.cooldown.trigger_cooldown(use_provider, res.rate_limit_reason)
-                reply_text = (
-                    f"⚠️ Limite de cota atingido em {use_provider} ({use_model}): {res.rate_limit_reason}\n\n"
-                    "Assinatura colocada em cooldown de 5h. Troque o provedor na barra abaixo para continuar sem perder o histórico."
-                )
-                reply_meta = {"rate_limited": True}
-            elif not res.ok:
-                reply_text = f"⚠️ Erro ao executar {use_provider} ({use_model} / {use_effort}):\n{res.error_summary}"
-                reply_meta = {"error": True}
-            else:
-                reply_text = res.output_text or "(sem saída textual)"
-                reply_meta = {"dry_run": False, "exit_code": res.exit_code, "usage": usage_tokens}
-
-        if not use_dry:
-            self.engine.quota.invalidate(use_provider)
-
-        assistant_msg = self.store.add_chat_message(
-            thread_id=thread_id,
-            role="assistant",
-            content=reply_text,
-            provider=use_provider,
-            model=use_model,
-            effort=use_effort,
-            metadata=reply_meta,
-        )
-        self.engine._emit(
-            "chat.message_created",
-            provider=use_provider,
-            payload={
-                "thread_id": thread_id,
-                "message_id": assistant_msg["id"],
-                "model": use_model,
-                "effort": use_effort,
-            },
-        )
-        return self.get_snapshot(thread_id)  # type: ignore[return-value]
+            emit({"type": "error", "error": text})
 
     def promote_to_run(
         self,
@@ -716,20 +1151,22 @@ class ChatService:
 
         msgs = self.store.list_chat_messages(thread_id)
         user_prompts = [m["content"] for m in msgs if m["role"] == "user" and m["content"].strip()]
-        goal = "\n".join(user_prompts[-3:]).strip() or thread["title"]
         project_dir = thread["project_dir"] or str(get_repo_root())
-        order = self.engine.get_provider_order()
-        if thread["provider"] in order:
-            order = [thread["provider"]] + [p for p in order if p != thread["provider"]]
-
+        fallback_label = (
+            f"{Path(project_dir).name} ({thread['branch_name']})"
+            if thread["project_dir"] and thread.get("branch_name")
+            else (Path(project_dir).name if thread["project_dir"] else "Nova tarefa")
+        )
+        goal = "\n".join(user_prompts[-3:]).strip() or thread["title"] or fallback_label
         run = self.store.create_run(
             goal=goal,
             project_dir=project_dir,
-            title=thread["title"],
+            title=thread["title"] or goal[:64],
             mode=mode or thread["orchestrator_mode"] or self.engine.get_orchestrator_settings()["mode"],
             cross_review=cross_review,
             dry_run=dry_run,
-            provider_order=order,
+            provider_order=self.engine.get_provider_order(),
+            chat_thread_id=thread_id,
         )
         self.store.update_chat_thread(
             thread_id, linked_run_id=run["id"], orchestrator_enabled=True

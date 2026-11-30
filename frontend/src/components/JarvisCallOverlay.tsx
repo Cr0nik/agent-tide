@@ -35,6 +35,7 @@ import { Tooltip } from "./ui/Tooltip";
 interface JarvisCallOverlayProps {
   open: boolean;
   threadId: string;
+  onEnsureThread?: () => Promise<string | null>;
   projectName?: string;
   userName?: string;
   customGreeting?: string;
@@ -77,6 +78,7 @@ const ThinkingElapsedSuffix = memo(function ThinkingElapsedSuffix() {
 export const JarvisCallOverlay = memo(function JarvisCallOverlay({
   open,
   threadId,
+  onEnsureThread,
   projectName = "",
   userName = "",
   customGreeting = "",
@@ -579,8 +581,14 @@ export const JarvisCallOverlay = memo(function JarvisCallOverlay({
       speechQueueRef.current = queue;
 
       try {
+        const targetThreadId = onEnsureThread
+          ? (await onEnsureThread()) ?? threadIdRef.current
+          : threadIdRef.current;
+        if (!targetThreadId) {
+          throw new Error("Conversa indisponível para ligação.");
+        }
         await streamVoiceCallTurn(
-          threadIdRef.current,
+          targetThreadId,
           cleanUser,
           {
             onDelta: (delta, fullText) => {

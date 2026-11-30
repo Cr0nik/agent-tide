@@ -4,6 +4,7 @@ import {
   FileText,
   GitBranch,
   Loader2,
+  Square,
   User,
   Volume2,
   VolumeX,
@@ -42,6 +43,7 @@ const CALM_SPRING = { type: "spring" as const, stiffness: 140, damping: 26, mass
 
 interface ChatWorkspaceProps {
   snapshot: ChatSnapshot;
+  isDraft?: boolean;
   providers: ProviderInfo[];
   projects: ProjectItem[];
   orchestratorSettings: OrchestratorSettings;
@@ -50,7 +52,15 @@ interface ChatWorkspaceProps {
   sseConnected: boolean;
   diffSummary: GitDiffSummary | null;
   busy: boolean;
-  onSendMessage: (content: string, attachmentIds?: string[]) => Promise<string | null>;
+  stopping?: boolean;
+  liveActivity?: string;
+  onSendMessage: (
+    content: string,
+    attachmentIds?: string[],
+    localFiles?: File[]
+  ) => Promise<string | null>;
+  onStopChat: () => Promise<void>;
+  onEnsureThread?: () => Promise<string | null>;
   onRefreshAfterVoiceTurn: () => Promise<void>;
   onUpdateAppSettings: (patch: Partial<AppUserSettings>) => Promise<void>;
   onUpdateThread: (patch: {
@@ -79,6 +89,7 @@ interface ChatWorkspaceProps {
   onAdjustRun: (feedback: string) => Promise<void>;
   onResumeFlaw: (note: string, action: "continue" | "replan") => Promise<void>;
   onPauseRun: () => Promise<void>;
+  onResumeRun: () => Promise<void>;
   onFailoverRun: () => Promise<void>;
   onRefreshDiff: () => Promise<void>;
   onCallOpenChange?: (open: boolean) => void;
@@ -308,6 +319,7 @@ const ChatMessageList = memo(function ChatMessageList({
 
 export const ChatWorkspace = memo(function ChatWorkspace({
   snapshot,
+  isDraft = false,
   providers,
   projects,
   orchestratorSettings,
@@ -316,7 +328,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   sseConnected,
   diffSummary,
   busy,
+  stopping = false,
+  liveActivity = "",
   onSendMessage,
+  onStopChat,
+  onEnsureThread,
   onRefreshAfterVoiceTurn,
   onUpdateAppSettings,
   onUpdateThread,
@@ -329,6 +345,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   onAdjustRun,
   onResumeFlaw,
   onPauseRun,
+  onResumeRun,
   onFailoverRun,
   onRefreshDiff,
   onCallOpenChange,
@@ -360,6 +377,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prevThreadIdRef = useRef<string>(snapshot.thread.id);
+  const localDraftFilesRef = useRef<Map<string, { file: File; objectUrl?: string }>>(new Map());
   const speakingMsgIdRef = useRef<string | null>(null);
   const appSettingsRef = useRef<AppUserSettings>(appSettings);
   const browserDictationRef = useRef<SpeechRecognitionLike | null>(null);
@@ -385,14 +403,25 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }, [appSettings.composer_height, resizingComposer]);
 
-  // Reset transient composer draft & staged files when opening a new or different conversation
+  // Reset transient composer draft & staged files when switching to a different conversation
+  // (but NOT when a local draft transitions to its persisted thread ID on first message send!)
   useEffect(() => {
-    setDraft("");
-    setPendingUserText(null);
-    setPendingUserAttachments([]);
-    setStagedAttachments([]);
-    setUploadError(null);
-    setDictationError(null);
+    const prev = prevThreadIdRef.current;
+    if (prev === "__draft__" && thread.id !== "__draft__") {
+      return;
+    }
+    if (prev !== thread.id) {
+      for (const entry of localDraftFilesRef.current.values()) {
+        if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+      }
+      localDraftFilesRef.current.clear();
+      setDraft("");
+      setPendingUserText(null);
+      setPendingUserAttachments([]);
+      setStagedAttachments([]);
+      setUploadError(null);
+      setDictationError(null);
+    }
   }, [thread.id]);
 
   const chatWidthClass =
@@ -475,6 +504,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       dictationStreamRef.current?.getTracks().forEach((t) => t.stop());
       playbackRef.current?.stop();
+      for (const entry of localDraftFilesRef.current.values()) {
+        if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+      }
+      localDraftFilesRef.current.clear();
     };
   }, []);
 
@@ -495,6 +528,28 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       return;
     }
 
+    if (isDraft) {
+      const staged: ChatAttachment[] = batch.map((file, idx) => {
+        const localId = `local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`;
+        const isImage =
+          file.type.startsWith("image/") ||
+          /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(file.name);
+        const objectUrl = isImage ? URL.createObjectURL(file) : undefined;
+        localDraftFilesRef.current.set(localId, { file, objectUrl });
+        return {
+          id: localId,
+          thread_id: thread.id,
+          original_name: file.name,
+          mime_type: file.type || "application/octet-stream",
+          size_bytes: file.size,
+          is_image: isImage,
+          url: objectUrl ?? "",
+        };
+      });
+      setStagedAttachments((prev) => [...prev, ...staged]);
+      return;
+    }
+
     setUploadingFiles(true);
     try {
       const res = await api.uploadChatAttachments(thread.id, batch);
@@ -510,6 +565,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   const handleRemoveStagedAttachment = async (attachmentId: string) => {
     setStagedAttachments((prev) => prev.filter((a) => a.id !== attachmentId));
+    const localEntry = localDraftFilesRef.current.get(attachmentId);
+    if (localEntry) {
+      if (localEntry.objectUrl) URL.revokeObjectURL(localEntry.objectUrl);
+      localDraftFilesRef.current.delete(attachmentId);
+      return;
+    }
     try {
       await api.deleteChatAttachment(thread.id, attachmentId);
     } catch {
@@ -523,19 +584,32 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if ((!text && stagedAttachments.length === 0) || busy || uploadingFiles) return;
     if (dictating) stopDictation(true);
     const attachmentsToSend = stagedAttachments;
+    const remoteIds: string[] = [];
+    const localFilesToUpload: File[] = [];
+    const objectUrlsToRevoke: string[] = [];
+    for (const att of attachmentsToSend) {
+      const localEntry = localDraftFilesRef.current.get(att.id);
+      if (localEntry) {
+        localFilesToUpload.push(localEntry.file);
+        if (localEntry.objectUrl) objectUrlsToRevoke.push(localEntry.objectUrl);
+        localDraftFilesRef.current.delete(att.id);
+      } else {
+        remoteIds.push(att.id);
+      }
+    }
     setDraft("");
     setStagedAttachments([]);
     setUploadError(null);
     setPendingUserText(text);
     setPendingUserAttachments(attachmentsToSend);
     try {
-      await onSendMessage(
-        text,
-        attachmentsToSend.map((a) => a.id)
-      );
+      await onSendMessage(text, remoteIds, localFilesToUpload);
     } finally {
       setPendingUserText(null);
       setPendingUserAttachments([]);
+      for (const url of objectUrlsToRevoke) {
+        URL.revokeObjectURL(url);
+      }
     }
   };
 
@@ -735,16 +809,40 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const browserEnabled = thread.browser_enabled ?? true;
 
   const profileLabel = ORCHESTRATOR_MODE_LABELS[thread.orchestrator_mode || orchestratorSettings.mode];
-  const thinkingLabel = thread.orchestrator_enabled
-    ? "J.A.R.V.I.S está planejando e validando premissas..."
-    : thread.plan_mode
-    ? "J.A.R.V.I.S está analisando em modo Plan..."
-    : browserEnabled || webSearchEnabled
-    ? "J.A.R.V.I.S está pesquisando e processando..."
-    : "J.A.R.V.I.S está pensando...";
+  const isRunActive =
+    linked_run != null &&
+    ["planning", "critique_gate", "cross_review", "executing", "failover"].includes(
+      linked_run.run.status
+    );
+  const canStop = busy || isRunActive;
+  const isReplanning =
+    busy &&
+    thread.orchestrator_enabled &&
+    linked_run != null &&
+    ["awaiting_approval", "planning", "critique_gate", "cross_review"].includes(
+      linked_run.run.status
+    );
+  const thinkingLabel =
+    liveActivity ||
+    (isReplanning
+      ? "J.A.R.V.I.S está atualizando o plano com sua resposta..."
+      : thread.orchestrator_enabled
+      ? "J.A.R.V.I.S está planejando e validando premissas..."
+      : thread.plan_mode
+      ? "J.A.R.V.I.S está analisando em modo Plan..."
+      : browserEnabled || webSearchEnabled
+      ? "J.A.R.V.I.S está pesquisando e processando..."
+      : "J.A.R.V.I.S está pensando...");
 
   const hasPendingTurn = pendingUserText !== null || pendingUserAttachments.length > 0;
   const showEmptyHero = messages.length === 0 && !linked_run && !hasPendingTurn;
+
+  const headerQuota = currentProvider?.usage?.quota;
+  const headerPrimaryWins = (headerQuota?.windows ?? []).filter(
+    (w) => w.group === "primary" || w.kind === "session" || w.kind === "weekly"
+  );
+  const headerWin5h = headerPrimaryWins.find((w) => w.kind === "session" && w.group !== "secondary");
+  const headerWin7d = headerPrimaryWins.find((w) => w.kind === "weekly" && w.group !== "secondary");
 
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col">
@@ -757,7 +855,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               title={`Cor: ${getChatColorSpec(thread.color).label}`}
             />
           )}
-          <h1 className="text-sm font-medium text-slate-100 truncate">{thread.title}</h1>
+          {thread.title.trim() && (
+            <h1 className="text-sm font-medium text-slate-100 truncate">{thread.title}</h1>
+          )}
           {thread.project_dir && (
             <span className="inline-flex items-center gap-1 rounded-full border border-tide-ready/25 bg-tide-ready/10 px-2.5 py-0.5 font-mono text-[10px] text-tide-ready shrink-0">
               <GitBranch className="h-2.5 w-2.5" />
@@ -792,23 +892,34 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               <span>{currentProvider.display_name}</span>
               <span
                 className={`font-mono text-[10px] ${
-                  currentProvider.usage?.quota?.primary_percent_remaining != null
-                    ? currentProvider.usage.quota.primary_percent_remaining <= 15
+                  headerQuota?.primary_percent_remaining != null
+                    ? headerQuota.primary_percent_remaining <= 15
                       ? "text-rose-400"
-                      : currentProvider.usage.quota.primary_percent_remaining <= 35
+                      : headerQuota.primary_percent_remaining <= 35
                       ? "text-tide-amber"
                       : "text-tide-ready"
                     : "text-slate-500"
                 }`}
               >
-                {currentProvider.usage?.quota?.primary_percent_remaining != null
-                  ? `${Math.round(currentProvider.usage.quota.primary_percent_remaining)}% livre${
-                      currentProvider.usage.quota.stale ? " (cache)" : ""
+                {headerWin5h?.percent_remaining != null || headerWin7d?.percent_remaining != null
+                  ? [
+                      headerWin5h?.percent_remaining != null
+                        ? `5h ${Math.round(headerWin5h.percent_remaining)}%`
+                        : "",
+                      headerWin7d?.percent_remaining != null
+                        ? `7d ${Math.round(headerWin7d.percent_remaining)}%`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") + (headerQuota?.stale ? " (cache)" : "")
+                  : headerQuota?.primary_percent_remaining != null
+                  ? `${Math.round(headerQuota.primary_percent_remaining)}% livre${
+                      headerQuota.stale ? " (cache)" : ""
                     }`
-                  : currentProvider.usage?.quota?.auth_status === "expired_refreshable"
+                  : headerQuota?.auth_status === "expired_refreshable"
                   ? "Renovar OAuth"
                   : !currentProvider.authenticated ||
-                    currentProvider.usage?.quota?.status === "auth_required"
+                    headerQuota?.status === "auth_required"
                   ? "Fazer login"
                   : "Cota indisponível"}
               </span>
@@ -941,16 +1052,30 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                         paused={callOpen}
                       />
                     </div>
-                    <div className="tide-panel min-w-[260px] max-w-md rounded-2xl px-4 py-3 space-y-2.5 border-tide-action/25 shadow-tideGlow">
+                    <div className="tide-panel min-w-[280px] max-w-lg rounded-2xl px-4 py-3 space-y-2.5 border-tide-action/25 shadow-tideGlow">
                       <div className="flex items-center justify-between gap-4">
                         <span className="text-xs font-semibold tracking-wider text-tide-glacial">
                           J.A.R.V.I.S
                         </span>
-                        <ThinkingElapsedClock />
+                        <div className="flex items-center gap-2.5">
+                          <ThinkingElapsedClock />
+                          {!isDraft && (
+                            <button
+                              type="button"
+                              disabled={stopping}
+                              onClick={() => void onStopChat()}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 text-[10.5px] font-medium text-rose-200 hover:bg-rose-500/25 hover:text-white transition-colors disabled:opacity-50"
+                              title="Interromper agora para mandar outra mensagem"
+                            >
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                              {stopping ? "Parando..." : "Parar"}
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="flex items-center gap-2 text-xs text-slate-300">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-tide-ready" />
-                        <span>{thinkingLabel}</span>
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-tide-ready" />
+                        <span className="break-words">{thinkingLabel}</span>
                       </div>
                       {/* Smooth fluid shimmer loading wave */}
                       <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-abyss">
@@ -980,13 +1105,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
               {linked_run && (
                 <InlineOrchestratorCard
+                  key={linked_run.run.id}
                   snapshot={linked_run}
                   diffSummary={diffSummary}
                   busy={busy}
+                  replanning={isReplanning}
+                  liveActivity={liveActivity}
                   onApprove={onApproveRun}
                   onAdjust={onAdjustRun}
                   onResumeFlaw={onResumeFlaw}
                   onPause={onPauseRun}
+                  onResume={onResumeRun}
                   onFailover={onFailoverRun}
                   onRefreshDiff={onRefreshDiff}
                 />
@@ -1019,9 +1148,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         transcribingDictation={transcribingDictation}
         dictationError={dictationError}
         busy={busy}
+        canStop={canStop}
+        stopping={stopping}
+        linkedRunStatus={linked_run?.run.status ?? null}
         textareaRef={textareaRef}
         fileInputRef={fileInputRef}
         onSubmit={handleSubmit}
+        onStop={onStopChat}
         onAddFiles={handleAddFiles}
         onRemoveStagedAttachment={handleRemoveStagedAttachment}
         onDragResizeStart={handleComposerDragStart}
@@ -1039,6 +1172,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       <JarvisCallOverlay
         open={callOpen}
         threadId={thread.id}
+        onEnsureThread={onEnsureThread}
         projectName={thread.project_dir ? thread.project_dir.split(/[\\/]/).pop() ?? "" : ""}
         userName={appSettings.user_name}
         customGreeting={appSettings.voice_custom_greeting}

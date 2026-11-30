@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from backend.db.store import StateStore, utc_now
 from backend.mcp_handoff.tools import HandoffToolbox
@@ -198,13 +198,7 @@ class OrchestratorEngine:
 
         items: list[dict[str, Any]] = []
         for pname in order:
-            adapter = self.adapters[pname]
-            if refresh or time.monotonic() >= self._preflight_expires_at.get(pname, 0):
-                pf = adapter.preflight().to_dict()
-                self._preflight_cache[pname] = pf
-                self._preflight_expires_at[pname] = time.monotonic() + 60
-            else:
-                pf = dict(self._preflight_cache[pname])
+            pf = dict(self._provider_preflight(pname, refresh=refresh))
 
             cd = self.cooldown.get_state(pname)
             # Combine preflight & cooldown truthfully
@@ -237,6 +231,12 @@ class OrchestratorEngine:
                 pf["usage"] = {"official_quota_verified": False}
             items.append(pf)
         return items
+
+    def _provider_preflight(self, provider: str, *, refresh: bool = False) -> dict[str, Any]:
+        if refresh or time.monotonic() >= self._preflight_expires_at.get(provider, 0):
+            self._preflight_cache[provider] = self.adapters[provider].preflight().to_dict()
+            self._preflight_expires_at[provider] = time.monotonic() + 60
+        return self._preflight_cache[provider]
 
     def refresh_quotas(self, provider: str | None = None) -> list[dict[str, Any]]:
         if provider:
@@ -331,26 +331,7 @@ class OrchestratorEngine:
         exclude: set[str] | None = None,
     ) -> str | None:
         excluded = exclude or set()
-        if dry_run:
-            for p in order:
-                if p in excluded:
-                    continue
-                cd = self.cooldown.get_state(p)
-                if cd["status"] == "cooldown" and cd["remaining_seconds"] > 0:
-                    continue
-                if cd["status"] == "disabled":
-                    continue
-                return p
-            return None
-
-        statuses = {p["provider"]: p for p in self.list_providers_status(refresh=False, include_quota=False)}
-        for p in order:
-            if p in excluded:
-                continue
-            info = statuses.get(p)
-            if info and info["status"] in {"ready", "active"}:
-                return p
-        return None
+        return next((provider for provider in order if provider not in excluded and self._is_provider_usable(provider, dry_run=dry_run)), None)
 
     def _build_plan_prompt(
         self, run: dict[str, Any], feedback: str = "", gate_error: str = "", *, context_only: bool = False
@@ -392,14 +373,81 @@ class OrchestratorEngine:
             f"## Tarefa\n{run['goal']}\n"
         )
 
-    def _build_cross_review_prompt(self, run: dict[str, Any], plan_markdown: str, planner_provider: str) -> str:
+    def _make_progress_callback(
+        self,
+        *,
+        run_id: str,
+        provider: str,
+        adapter: BaseCLIAdapter,
+        stage: str,
+        checkpoint_id: str = "",
+        thread_id: str = "",
+    ) -> Callable[[str], None]:
+        last_sent = [0.0]
+        last_msg = [""]
+
+        def _on_line(line: str) -> None:
+            msg = adapter.extract_progress_event(line)
+            if not msg or msg == last_msg[0]:
+                return
+            now = time.monotonic()
+            if now - last_sent[0] < 1.5:
+                return
+            last_sent[0] = now
+            last_msg[0] = msg
+            if stage == "execute" and checkpoint_id:
+                self._emit(
+                    "checkpoint.log",
+                    run_id=run_id,
+                    provider=provider,
+                    checkpoint_id=checkpoint_id,
+                    payload={"level": "info", "message": msg},
+                )
+            else:
+                self.bus.publish(
+                    {
+                        "id": 0,
+                        "run_id": run_id,
+                        "event_type": "run.progress",
+                        "provider": provider,
+                        "checkpoint_id": checkpoint_id,
+                        "payload": {
+                            "stage": stage,
+                            "message": msg,
+                            "thread_id": thread_id,
+                        },
+                        "created_at": utc_now(),
+                    }
+                )
+
+        return _on_line
+
+    def _build_cross_review_prompt(
+        self,
+        run: dict[str, Any],
+        plan_markdown: str,
+        planner_provider: str,
+        *,
+        context_only: bool = False,
+    ) -> str:
+        tool_guidance = (
+            "Nesta revisão, use exclusivamente o texto do plano abaixo. Não chame ferramentas, MCPs ou habilidades. "
+            "Entregue seu parecer diretamente em Markdown.\n"
+            if context_only
+            else (
+                "Audite o plano abaixo usando o contexto fornecido (e leitura direta apenas se disponível). "
+                "NÃO dependa de chamadas MCP; se qualquer ferramenta for bloqueada, prossiga imediatamente "
+                "com o texto do plano e entregue seu parecer em Markdown.\n"
+            )
+        )
         return (
             f"Você é o Revisor Adversarial do Agent Tide (run_id={run['id']}).\n"
-            "Economia always-on: estilo Caveman, `codegraph_explore` antes de ler arquivos, Context Mode/RTK para logs.\n"
+            "Economia always-on: estilo Caveman, direto ao ponto.\n"
+            f"{tool_guidance}"
             f"O provedor `{planner_provider}` propôs o plano abaixo. Sua função é:\n"
-            "1. Contestar premissas frágeis e pontos cegos.\n"
-            "2. Checar itens `[NÃO VERIFICADO]` nos arquivos reais do projeto (use CodeGraph / busca direcionada).\n"
-            "3. Listar objeções concretas em bullets começando com `- Objeção:` ou `- [NÃO VERIFICADO]`.\n\n"
+            "1. Contestar premissas frágeis, riscos ocultos e pontos cegos.\n"
+            "2. Apontar lacunas ou itens `[NÃO VERIFICADO]` que merecem atenção.\n"
+            "3. Responder com bullets começando com `- Objeção:` ou `- [NÃO VERIFICADO]` (ou `- Sem objeções bloqueantes.` se o plano estiver sólido).\n\n"
             f"## Plano a auditar\n{plan_markdown}\n"
         )
 
@@ -411,12 +459,15 @@ class OrchestratorEngine:
     ) -> str:
         return (
             f"Agent Tide Executor — run_id={run['id']} | checkpoint_id={checkpoint['id']} (#{checkpoint['seq']})\n"
-            "Economia always-on: estilo Caveman, `codegraph_explore` antes de ler arquivos inteiros, Context Mode/RTK para outputs longos, diffs cirúrgicos.\n"
-            "1. Chame `read_state(run_id)` do MCP `handoff` para confirmar o estado atual.\n"
-            "2. Respeite todas as `active_decisions` abaixo; NÃO desfaça escolhas anteriores.\n"
+            "Economia always-on: estilo Caveman, busca direcionada antes de ler arquivos inteiros, outputs compactos, diffs cirúrgicos.\n"
+            "1. O Agent Tide já executou `read_state(run_id)` e forneceu o estado de handoff abaixo — não precisa repetir `read_state` se o MCP estiver lento ou bloqueado.\n"
+            "2. Respeite todas as `active_decisions` abaixo (incluindo diretrizes do usuário); NÃO desfaça escolhas anteriores.\n"
             "3. Se encontrar contradição real no código ou premissa quebrada do plano, NÃO improvise gambiarra: "
-            "chame `flag_premise_flaw(run_id, checkpoint_id, finding, unverified_items)` e pare.\n"
-            "4. Ao concluir e validar, chame `save_checkpoint(checkpoint_id, summary, files_changed)`.\n\n"
+            "chame `flag_premise_flaw(run_id, checkpoint_id, finding, unverified_items)` (ou reporte explicitamente o bloqueio no relato) e pare.\n"
+            "4. Ao concluir e validar, chame `save_checkpoint(checkpoint_id, summary, files_changed)` se disponível, "
+            "e SEMPRE devolva um relato textual objetivo com os arquivos, verificações e resultados reais. Se o MCP `handoff` não estiver disponível, conclua normalmente pelo relato textual.\n\n"
+            "Só execute commit ou push quando o usuário pedir explicitamente essa ação neste repositório. "
+            "Se precisar de autorização, solicite-a no relato.\n\n"
             f"## Checkpoint Atual\n- Título: {checkpoint['title']}\n- Descrição: {checkpoint['description']}\n"
             f"- Critério de aceitação: {checkpoint['acceptance_criteria']}\n"
             f"- Tentativa anterior / erro: {checkpoint.get('last_error') or 'nenhum'}\n\n"
@@ -424,10 +475,39 @@ class OrchestratorEngine:
         )
 
     # ---- Stage 1: Planning -> Critique Gate -> Optional Cross-Review -> Awaiting Approval ----
-    def run_plan(self, run_id: str, *, feedback: str = "") -> dict[str, Any]:
+    def run_plan(
+        self,
+        run_id: str,
+        *,
+        feedback: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         if not run:
             raise ValueError(f"Run '{run_id}' não encontrada.")
+
+        stop_ev = cancel_event if cancel_event is not None else threading.Event()
+        self._pause_flags[run_id] = stop_ev
+        had_checkpoints = bool(self.store.list_checkpoints(run_id))
+        thread_id = str(run.get("chat_thread_id") or "")
+
+        def _handle_plan_cancelled() -> dict[str, Any]:
+            restored_status = "awaiting_approval" if had_checkpoints else "paused"
+            self.store.update_run(
+                run_id,
+                status=restored_status,
+                last_error="" if had_checkpoints else "Planejamento interrompido pelo usuário.",
+            )
+            self._emit(
+                "run.paused",
+                run_id=run_id,
+                payload={
+                    "reason": "Planejamento interrompido pelo usuário.",
+                    "stage": "plan",
+                    "thread_id": thread_id,
+                },
+            )
+            return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
         order = run["provider_order"]
         dry_run = bool(run["dry_run"])
@@ -447,8 +527,12 @@ class OrchestratorEngine:
         plan_output = ""
         plan_decisions: list[dict[str, str]] = []
 
-        # Allow 1 automatic revision if Critique Gate rejects missing `## Crítica & Premissas`
-        for attempt in range(1, 3):
+        # Provider quota failures do not consume the budget for one Critique Gate revision.
+        rejected = 0
+        exhausted: set[str] = set()
+        for attempt in range(1, len(order) + 2):
+            if stop_ev.is_set():
+                return _handle_plan_cancelled()
             self._emit(
                 "run.planning_started",
                 run_id=run_id,
@@ -456,9 +540,12 @@ class OrchestratorEngine:
                 payload={
                     "dry_run": dry_run, "feedback": feedback, "attempt": attempt,
                     "model": model, "effort": planner_effort, "context_only": context_only,
+                    "thread_id": thread_id,
                 },
             )
             self._sleep_if_paced()
+            if stop_ev.is_set():
+                return _handle_plan_cancelled()
             if dry_run:
                 res = self.mock_adapter.simulate_plan(
                     run_id=run_id,
@@ -471,6 +558,13 @@ class OrchestratorEngine:
                 prompt = self._build_plan_prompt(
                     run, feedback=feedback, gate_error=gate_error, context_only=context_only
                 )
+                on_line = self._make_progress_callback(
+                    run_id=run_id,
+                    provider=planner,
+                    adapter=adapter,
+                    stage="plan",
+                    thread_id=thread_id,
+                )
                 res = adapter.invoke(
                     stage="plan",
                     prompt=prompt,
@@ -478,19 +572,28 @@ class OrchestratorEngine:
                     project_dir=Path(run["project_dir"]),
                     run_id=run_id,
                     db_path=self.store.db_path,
+                    timeout=480,
+                    inactivity_timeout=240,
+                    cancel_event=stop_ev,
+                    on_stdout_line=on_line,
                     model_override=model,
                     effort_override=planner_effort,
                 )
 
+            if res.cancelled or stop_ev.is_set():
+                return _handle_plan_cancelled()
+
             if res.rate_limited:
                 self.cooldown.trigger_cooldown(planner, res.rate_limit_reason)
+                self.quota.invalidate(planner)
+                exhausted.add(planner)
+                fallback = self._select_provider(order, dry_run=dry_run, exclude=exhausted)
                 self._emit(
                     "tide.failover",
                     run_id=run_id,
                     provider=planner,
-                    payload={"reason": res.rate_limit_reason, "stage": "plan"},
+                    payload={"reason": res.rate_limit_reason, "stage": "plan", "from_provider": planner, "to_provider": fallback},
                 )
-                fallback = self._select_provider(order, dry_run=dry_run, exclude={planner})
                 if not fallback:
                     self.store.update_run(run_id, status="failed", last_error=res.error_summary)
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
@@ -544,6 +647,9 @@ class OrchestratorEngine:
                 provider=planner,
                 payload={"attempt": attempt, "reasons": gate_result.reasons},
             )
+            rejected += 1
+            if rejected >= 2:
+                break
 
         if not gate_result or not gate_result.passed:
             err = f"Critique Gate bloqueou aprovação: {gate_error}"
@@ -551,7 +657,8 @@ class OrchestratorEngine:
             self._emit("run.failed", run_id=run_id, provider=planner, payload={"error": err})
             return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
-        # Persist parsed critiques, decisions, and checkpoints
+        # Replace prior plan critiques & persist parsed critiques, decisions, and checkpoints
+        self.store.clear_plan_critiques(run_id)
         for r in gate_result.risks:
             self.store.add_critique(
                 run_id=run_id, source_stage="planner", provider=planner, kind="risk", content=r
@@ -590,17 +697,22 @@ class OrchestratorEngine:
         )
 
         # Optional Adversarial Cross-Review by next provider in rail
-        if run["cross_review"]:
-            reviewer = self._select_provider(order, dry_run=dry_run, exclude={planner})
-            if reviewer:
+        if run["cross_review"] and not stop_ev.is_set():
+            reviewed = {planner}
+            reviewer = self._select_provider(order, dry_run=dry_run, exclude=reviewed)
+            while reviewer:
+                if stop_ev.is_set():
+                    break
                 self.store.update_run(run_id, status="cross_review", active_provider=reviewer)
                 self._emit(
                     "cross_review.started",
                     run_id=run_id,
                     provider=reviewer,
-                    payload={"planner": planner},
+                    payload={"planner": planner, "thread_id": thread_id},
                 )
                 self._sleep_if_paced()
+                if stop_ev.is_set():
+                    break
                 rev_adapter = self.adapters[reviewer]
                 rev_model, rev_effort = self.resolve_run_profile(reviewer, run["mode"], "planner")
                 if dry_run:
@@ -619,11 +731,54 @@ class OrchestratorEngine:
                         project_dir=Path(run["project_dir"]),
                         run_id=run_id,
                         db_path=self.store.db_path,
+                        timeout=240,
+                        inactivity_timeout=150,
+                        cancel_event=stop_ev,
                         model_override=rev_model,
                         effort_override=rev_effort,
                     )
+                    # If the reviewer returned an empty envelope (e.g. MCP blocked in plan mode),
+                    # retry once strictly in context-only mode without tool calls.
+                    if (
+                        not rev_res.cancelled
+                        and not stop_ev.is_set()
+                        and rev_res.ok
+                        and not rev_res.output_text.strip()
+                        and not rev_res.critiques
+                    ):
+                        retry_prompt = self._build_cross_review_prompt(
+                            run, plan_output, planner, context_only=True
+                        )
+                        rev_res = rev_adapter.invoke(
+                            stage="cross_review",
+                            prompt=retry_prompt,
+                            model_tier="planner",
+                            project_dir=Path(run["project_dir"]),
+                            run_id=run_id,
+                            db_path=self.store.db_path,
+                            timeout=180,
+                            inactivity_timeout=120,
+                            cancel_event=stop_ev,
+                            model_override=rev_model,
+                            effort_override=rev_effort,
+                        )
 
-                if rev_res.ok:
+                if rev_res.cancelled or stop_ev.is_set():
+                    break
+
+                if rev_res.rate_limited:
+                    self.cooldown.trigger_cooldown(reviewer, rev_res.rate_limit_reason)
+                    self.quota.invalidate(reviewer)
+                    reviewed.add(reviewer)
+                    next_reviewer = self._select_provider(order, dry_run=dry_run, exclude=reviewed)
+                    self._emit("tide.failover", run_id=run_id, provider=next_reviewer or "", payload={
+                        "stage": "cross_review", "from_provider": reviewer, "to_provider": next_reviewer,
+                        "reason": rev_res.rate_limit_reason,
+                    })
+                    reviewer = next_reviewer
+                    continue
+
+                if rev_res.ok and (rev_res.output_text.strip() or rev_res.critiques):
                     if rev_res.critiques:
                         for c in rev_res.critiques:
                             self.store.add_critique(
@@ -661,12 +816,16 @@ class OrchestratorEngine:
                         payload={"log": compress_stdout(rev_res.output_text, 1200)},
                     )
                 else:
+                    reason = rev_res.error_summary or "O Revisor terminou sem registrar parecer."
+                    if rev_res.denied_actions:
+                        reason += " Ações bloqueadas: " + ", ".join(rev_res.denied_actions) + "."
                     self._emit(
                         "cross_review.skipped",
                         run_id=run_id,
                         provider=reviewer,
-                        payload={"reason": rev_res.error_summary},
+                        payload={"reason": reason},
                     )
+                break
             else:
                 self._emit(
                     "cross_review.skipped",
@@ -674,13 +833,23 @@ class OrchestratorEngine:
                     payload={"reason": "Apenas 1 provedor disponível no momento (assinaturas parciais)."},
                 )
 
+        if stop_ev.is_set():
+            self.store.update_run(run_id, status="awaiting_approval", active_provider=planner)
+            self._emit(
+                "run.paused",
+                run_id=run_id,
+                provider=planner,
+                payload={"reason": "Revisão cruzada interrompida pelo usuário; plano pronto para revisão.", "thread_id": thread_id},
+            )
+            return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+
         # User Approval Gate
         self.store.update_run(run_id, status="awaiting_approval", active_provider=planner)
         self._emit(
             "run.awaiting_approval",
             run_id=run_id,
             provider=planner,
-            payload={"checkpoints": len(cps)},
+            payload={"checkpoints": len(cps), "thread_id": thread_id},
         )
         return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
@@ -689,23 +858,74 @@ class OrchestratorEngine:
         run = self.store.get_run(run_id)
         if not run:
             raise ValueError(f"Run '{run_id}' não encontrada.")
-        if adjustment_note.strip():
-            self.handoff.log_decision(run_id, "user", "Diretriz de aprovação", adjustment_note.strip())
-        self._pause_flags[run_id] = threading.Event()
-        self.store.update_run(run_id, status="executing", last_error="")
-        self._emit("run.approved", run_id=run_id, payload={"adjustment_note": adjustment_note})
-
-        t = threading.Thread(target=self.execute_run_sync, args=(run_id,), daemon=True)
         with self._worker_lock:
+            existing = self._active_workers.get(run_id)
+            if existing and existing.is_alive():
+                return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+            if adjustment_note.strip():
+                self.handoff.log_decision(run_id, "user", "Diretriz de aprovação", adjustment_note.strip())
+            self._pause_flags[run_id] = threading.Event()
+            self.store.update_run(run_id, status="executing", last_error="")
+            self._emit("run.approved", run_id=run_id, payload={"adjustment_note": adjustment_note})
+            t = threading.Thread(target=self.execute_run_sync, args=(run_id,), daemon=True)
             self._active_workers[run_id] = t
-        t.start()
+            t.start()
         return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
-    def pause_run(self, run_id: str) -> dict[str, Any]:
+    def pause_run(self, run_id: str, reason: str = "Pausado pelo usuário") -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise ValueError(f"Run '{run_id}' não encontrada.")
         ev = self._pause_flags.setdefault(run_id, threading.Event())
         ev.set()
-        self.store.update_run(run_id, status="paused")
-        self._emit("run.paused", run_id=run_id, payload={"reason": "Pausado pelo usuário"})
+        with self._worker_lock:
+            worker = self._active_workers.get(run_id)
+        if worker and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=2.0)
+        for cp in self.store.list_checkpoints(run_id):
+            if cp["status"] == "running":
+                self.store.update_checkpoint(cp["id"], status="pending")
+        if run["status"] != "completed":
+            self.store.update_run(run_id, status="paused")
+        self._emit(
+            "run.paused",
+            run_id=run_id,
+            payload={"reason": reason, "thread_id": run.get("chat_thread_id") or ""},
+        )
+        return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+
+    def resume_run_background(self, run_id: str, user_note: str = "") -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise ValueError(f"Run '{run_id}' não encontrada.")
+        with self._worker_lock:
+            existing = self._active_workers.get(run_id)
+            if existing and existing.is_alive():
+                existing.join(timeout=2.0)
+                if existing.is_alive():
+                    return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+            if user_note.strip():
+                self.handoff.log_decision(
+                    run_id,
+                    "user",
+                    "Diretriz do usuário ao continuar",
+                    user_note.strip(),
+                )
+            for cp in self.store.list_checkpoints(run_id):
+                if cp["status"] in {"running", "paused_flaw"}:
+                    self.store.update_checkpoint(cp["id"], status="pending")
+                elif cp["status"] == "failed":
+                    self.store.update_checkpoint(cp["id"], status="pending", same_error_count=0)
+            self._pause_flags[run_id] = threading.Event()
+            self.store.update_run(run_id, status="executing", last_error="")
+            self._emit(
+                "run.resumed",
+                run_id=run_id,
+                payload={"user_note": user_note.strip(), "thread_id": run.get("chat_thread_id") or ""},
+            )
+            t = threading.Thread(target=self.execute_run_sync, args=(run_id,), daemon=True)
+            self._active_workers[run_id] = t
+            t.start()
         return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
     def resume_after_flaw(
@@ -804,7 +1024,60 @@ class OrchestratorEngine:
         run = self.store.get_run(run_id)
         if not run:
             raise ValueError(f"Run '{run_id}' não encontrada.")
+        try:
+            snapshot = self._execute_checkpoints(run)
+        except Exception as exc:
+            error = f"A execução foi interrompida: {exc}"
+            self.store.update_run(run_id, status="failed", last_error=error)
+            self._emit("run.failed", run_id=run_id, payload={"error": error})
+            snapshot = self.store.get_run_snapshot(run_id)
+        thread_id = run.get("chat_thread_id")
+        if thread_id and snapshot and self.store.get_chat_thread(thread_id):
+            report = self.execution_report(snapshot)
+            if report:
+                workspace_changes = self.git_guard.changed_files(run["project_dir"]) if not run["dry_run"] else []
+                if workspace_changes:
+                    report += "\n\nAlterações locais no workspace ao finalizar · " + ", ".join(workspace_changes)
+                message = self.store.add_chat_message(
+                    thread_id=thread_id, role="assistant", content=report,
+                    provider=snapshot["run"].get("active_provider") or "",
+                    metadata={"orchestrated_run_id": run_id, "execution_report": True},
+                    message_id=f"result-{run_id}",
+                )
+                self._emit("chat.message_created", run_id=run_id, payload={"thread_id": thread_id, "message_id": message["id"]})
+        return snapshot  # type: ignore[return-value]
 
+    @staticmethod
+    def execution_report(snapshot: dict[str, Any]) -> str:
+        run, checkpoints = snapshot["run"], snapshot["checkpoints"]
+        status = {"completed": "Concluída", "failed": "Falhou", "paused": "Pausada", "paused_flaw": "Pausada por premissa"}.get(run["status"])
+        if not status or not checkpoints:
+            return ""
+        completed = [checkpoint for checkpoint in checkpoints if checkpoint["status"] == "completed"]
+        lines = [f"Execução {status.lower()} · {len(completed)}/{len(checkpoints)} checkpoints registrados."]
+        if run.get("last_error"):
+            lines.append(run["last_error"])
+        elif run["status"] == "paused":
+            lines.append("Envie uma nova mensagem ou clique em Retomar para continuar de onde parou.")
+        missing = 0
+        for checkpoint in completed:
+            summary = checkpoint.get("summary") or ""
+            model = (checkpoint.get("model_name") or "").split(" · ")[0]
+            if not summary or summary == f"Checkpoint #{checkpoint['seq']} concluído por {checkpoint['provider']}/{model}.":
+                missing += 1
+                summary = "O CLI não registrou um relato do trabalho ou da validação."
+            lines.append(f"{checkpoint['seq']}. {checkpoint['title']}\n{summary}")
+            files = checkpoint.get("files_changed") or []
+            if files:
+                lines.append(f"Arquivos registrados · {', '.join(files)}")
+            if checkpoint.get("commit_sha"):
+                lines.append(f"Commit `{checkpoint['commit_sha']}`")
+        if missing:
+            lines.insert(1, f"Validação sem evidência registrada em {missing} checkpoint(s) deste histórico.")
+        return "\n\n".join(lines)
+
+    def _execute_checkpoints(self, run: dict[str, Any]) -> dict[str, Any]:
+        run_id = run["id"]
         pause_ev = self._pause_flags.setdefault(run_id, threading.Event())
         dry_run = bool(run["dry_run"])
         project_dir = Path(run["project_dir"])
@@ -847,6 +1120,15 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 self.store.update_run(run_id, active_provider=active)
 
+            if next_cp["status"] == "stashed" and next_cp.get("stash_ref"):
+                restore_error = self.git_guard.restore_stash(project_dir, next_cp["stash_ref"])
+                if restore_error:
+                    error = f"Falha ao restaurar o checkpoint #{next_cp['seq']}: {restore_error}"
+                    self.store.update_checkpoint(next_cp["id"], status="paused_flaw", last_error=error)
+                    self.store.update_run(run_id, status="paused", last_error=error)
+                    self._emit("run.paused", run_id=run_id, payload={"reason": error})
+                    return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+
             # Determine model tier & effort (auto-escalate if checkpoint marked escalated)
             is_escalated = next_cp["model_tier"] == "escalation" or next_cp["status"] == "escalated"
             tier = "escalation" if is_escalated else base_tier
@@ -882,6 +1164,14 @@ class OrchestratorEngine:
 
             # Read minimal state from Handoff MCP toolbox before executing
             handoff_state = self.handoff.read_state(run_id)
+            linked_thread = (
+                self.store.get_chat_thread(run["chat_thread_id"])
+                if run.get("chat_thread_id")
+                else None
+            )
+            exec_perm = str((linked_thread or {}).get("permission_mode") or "")
+            exec_web = bool((linked_thread or {}).get("web_search_enabled", False))
+            exec_browser = bool((linked_thread or {}).get("browser_enabled", False))
 
             if dry_run:
                 res = self.mock_adapter.simulate_checkpoint(
@@ -897,6 +1187,14 @@ class OrchestratorEngine:
                 )
             else:
                 prompt = self._build_checkpoint_prompt(run, next_cp, handoff_state)
+                on_line = self._make_progress_callback(
+                    run_id=run_id,
+                    provider=active,
+                    adapter=adapter,
+                    stage="execute",
+                    checkpoint_id=next_cp["id"],
+                    thread_id=str(run.get("chat_thread_id") or ""),
+                )
                 res = adapter.invoke(
                     stage="execute",
                     prompt=prompt,
@@ -905,9 +1203,21 @@ class OrchestratorEngine:
                     run_id=run_id,
                     checkpoint_id=next_cp["id"],
                     db_path=self.store.db_path,
+                    timeout=900,
+                    inactivity_timeout=300,
+                    cancel_event=pause_ev,
+                    on_stdout_line=on_line,
                     model_override=model,
                     effort_override=exec_effort,
+                    permission_mode=exec_perm,
+                    allow_web_search=exec_web,
+                    allow_browser=exec_browser,
                 )
+
+            if res.cancelled or pause_ev.is_set():
+                self.store.update_checkpoint(next_cp["id"], status="pending")
+                self.store.update_run(run_id, status="paused")
+                return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
             # Case A: Premise flaw flagged -> interrupt and pause for human decision
             if res.premise_flaw:
@@ -934,6 +1244,13 @@ class OrchestratorEngine:
                     project_dir, run_id, next_cp["id"], active
                 )
                 cd_info = self.cooldown.trigger_cooldown(active, res.rate_limit_reason)
+                self.quota.invalidate(active)
+                if not stash_info["stashed"] and stash_info["reason"] not in {"clean_tree", "not_a_git_repo"}:
+                    error = f"Falha ao preservar o checkpoint #{next_cp['seq']}: {stash_info['reason']}"
+                    self.store.update_checkpoint(next_cp["id"], status="paused_flaw", last_error=error)
+                    self.store.update_run(run_id, status="paused", last_error=error)
+                    self._emit("run.paused", run_id=run_id, payload={"reason": error})
+                    return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 self.store.update_checkpoint(
                     next_cp["id"],
                     status="stashed",
@@ -965,6 +1282,19 @@ class OrchestratorEngine:
                 self.store.update_run(run_id, status="executing", active_provider=next_provider)
                 continue
 
+            # Preserve conclusions saved by the CLI through Handoff and reject empty success envelopes.
+            refreshed_run = self.store.get_run(run_id)
+            if refreshed_run and refreshed_run["status"] == "paused_flaw":
+                return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+            saved_checkpoint = self.store.get_checkpoint(next_cp["id"])
+            recorded = saved_checkpoint if saved_checkpoint and saved_checkpoint["status"] == "completed" else None
+            report = res.output_text.strip() or (recorded or {}).get("summary", "")
+            if res.ok and len(report) < 8:
+                res.ok = False
+                res.error_summary = "O CLI terminou sem registrar o trabalho e a validação do checkpoint."
+                if res.denied_actions:
+                    res.error_summary += " Ações bloqueadas: " + ", ".join(res.denied_actions) + "."
+
             # Case C: Execution failure -> record_failure + auto-escalation after 2 identical errors
             if not res.ok:
                 fail_info = self.handoff.record_failure(next_cp["id"], res.error_summary)
@@ -987,25 +1317,15 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 continue
 
-            # Case D: Success -> refresh quota cache, log decisions, clean checkpoint git commit, save_checkpoint
+            # Case D: Persist the checkpoint with its local edits intact.
             if not dry_run:
                 self.quota.invalidate(active)
             for dec in res.decisions:
                 self.handoff.log_decision(run_id, active, dec["topic"], dec["rationale"])
 
-            commit_info = self.git_guard.create_checkpoint_commit(
-                project_dir, int(next_cp["seq"]), next_cp["title"]
-            )
-            changed = res.files_changed or commit_info.get("files") or []
-            if commit_info.get("commit_sha"):
-                self.store.update_checkpoint(next_cp["id"], commit_sha=commit_info["commit_sha"])
+            changed = list(dict.fromkeys([*(recorded or {}).get("files_changed", []), *res.files_changed]))
 
-            # Check if an external real CLI already paused via MCP flag_premise_flaw
-            refreshed_run = self.store.get_run(run_id)
-            if refreshed_run and refreshed_run["status"] == "paused_flaw":
-                return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
-
-            summary_text = compress_stdout(res.output_text, 600) or f"Checkpoint #{next_cp['seq']} concluído por {active}/{model}."
+            summary_text = (recorded or {}).get("summary") or compress_stdout(report, 2600)
             self.handoff.save_checkpoint(next_cp["id"], summary_text, changed)
             self._emit(
                 "checkpoint.completed",
@@ -1017,7 +1337,6 @@ class OrchestratorEngine:
                     "title": next_cp["title"],
                     "model_tier": tier,
                     "model": model,
-                    "commit_sha": commit_info.get("commit_sha", ""),
                     "files_changed": changed,
                     "log": compress_stdout(res.raw_stdout or summary_text, 800),
                 },
@@ -1033,6 +1352,5 @@ class OrchestratorEngine:
             return False
         if dry_run:
             return True
-        statuses = {p["provider"]: p for p in self.list_providers_status(refresh=False, include_quota=False)}
-        info = statuses.get(provider)
-        return bool(info and info["status"] in {"ready", "active"})
+        info = self._provider_preflight(provider)
+        return bool(info["installed"] and info["authenticated"])
