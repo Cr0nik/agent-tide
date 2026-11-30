@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
@@ -45,9 +45,20 @@ from backend.orchestrator.models import (
     SendChatMessageRequest,
     SwitchBranchRequest,
     UpdateChatRequest,
+    VoiceCallTurnRequest,
     VoiceTTSRequest,
+    VoiceWarmupRequest,
 )
-from backend.orchestrator.voice import VOICE_PRESETS, synthesize_speech_mp3
+from backend.orchestrator.voice import (
+    VOICE_PRESETS,
+    build_jarvis_greeting,
+    build_jarvis_voice_prompt,
+    detect_voice_capabilities,
+    stream_agy_voice_turn,
+    synthesize_speech_mp3,
+    transcribe_audio_bytes,
+    warmup_voice_engine,
+)
 from backend.paths import get_repo_root
 
 
@@ -56,6 +67,7 @@ def create_app(
     store: StateStore | None = None,
     engine: OrchestratorEngine | None = None,
     dry_run_step_delay_s: float = 0.45,
+    warmup_voice: bool = False,
 ) -> FastAPI:
     app = FastAPI(
         title="Agent Tide API",
@@ -395,10 +407,25 @@ def create_app(
             raise HTTPException(status_code=404, detail="Skill não encontrada ou fora das pastas autorizadas.")
         return detail
 
-    # ---- Jarvis Neural Voice TTS (Zero API Key) ----
+    # ---- J.A.R.V.I.S Voice: Local STT (CPU/GPU), Neural TTS & Real-Time Streaming Call Turn ----
     @app.get("/api/voice/presets")
     def list_voice_presets() -> dict[str, Any]:
         return {"presets": list(VOICE_PRESETS.values())}
+
+    @app.get("/api/voice/capabilities")
+    def voice_capabilities() -> dict[str, Any]:
+        return detect_voice_capabilities()
+
+    @app.post("/api/voice/warmup")
+    async def voice_warmup(body: VoiceWarmupRequest) -> dict[str, Any]:
+        result = await asyncio.to_thread(warmup_voice_engine, body.compute_mode)
+        # Pre-cache opening greeting MP3 in background so Call Mode speaks immediately
+        greeting = build_jarvis_greeting(body.project_name)
+        try:
+            await synthesize_speech_mp3(greeting, preset_id=body.preset_id)
+        except Exception:
+            pass
+        return {**result, "greeting": greeting}
 
     @app.post("/api/voice/tts")
     async def voice_tts(body: VoiceTTSRequest) -> Response:
@@ -411,6 +438,156 @@ def create_app(
             raise
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Falha ao sintetizar voz neural: {exc}")
+
+    @app.post("/api/voice/transcribe")
+    async def voice_transcribe(
+        audio: UploadFile = File(...),
+        language: str = Form(default="pt"),
+        compute_mode: str = Form(default="cpu"),
+    ) -> dict[str, Any]:
+        raw = await audio.read()
+        if not raw:
+            return {
+                "text": "",
+                "elapsed_ms": 0.0,
+                "actual_device": "cpu",
+                "model_name": "base",
+                "fallback_reason": None,
+            }
+        try:
+            return await asyncio.to_thread(
+                transcribe_audio_bytes,
+                raw,
+                filename=audio.filename or "audio.webm",
+                language=language,
+                compute_mode=compute_mode,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Falha na transcrição local: {exc}")
+
+    @app.post("/api/voice/call/turn")
+    async def voice_call_turn(body: VoiceCallTurnRequest) -> StreamingResponse:
+        """Real-time streaming voice call turn locked to `gemini-4-neon-high` (effort `high`, OAuth real)."""
+        thread = state_store.get_chat_thread(body.thread_id)
+        if not thread:
+            raise HTTPException(status_code=404, detail="Conversa não encontrada.")
+
+        gemini_adapter = orch.adapters["gemini"]
+        agy_bin = getattr(gemini_adapter, "resolve_agy_binary", lambda: None)()
+        if not agy_bin:
+            raise HTTPException(
+                status_code=503,
+                detail="Antigravity CLI (agy.exe) não encontrado para o Modo Ligação em tempo real.",
+            )
+
+        existing = state_store.list_chat_messages(body.thread_id)
+        if not existing and thread["title"] in {"Nova Conversa", ""}:
+            state_store.update_chat_thread(
+                body.thread_id, title=body.content.strip().splitlines()[0][:56]
+            )
+
+        state_store.add_chat_message(
+            thread_id=body.thread_id,
+            role="user",
+            content=body.content,
+            provider="gemini",
+            model="gemini-4-neon-high",
+            effort="high",
+            metadata={"voice_call": True},
+        )
+
+        prev_sid = (thread.get("cli_session_id") or "") if thread["provider"] == "gemini" else ""
+        is_first = not bool(prev_sid)
+        proj_dir_str = thread.get("worktree_path") or thread.get("project_dir") or ""
+        proj_name = Path(proj_dir_str).name if proj_dir_str else ""
+        cwd = (
+            Path(proj_dir_str)
+            if proj_dir_str and Path(proj_dir_str).exists()
+            else chats._get_lightweight_chat_cwd()
+        )
+        prompt = build_jarvis_voice_prompt(
+            body.content,
+            is_first_turn=is_first,
+            project_name=proj_name,
+            branch_name=thread.get("branch_name") or "",
+        )
+
+        async def sse_gen() -> AsyncIterator[str]:
+            q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+            def _worker() -> None:
+                try:
+                    for item in stream_agy_voice_turn(
+                        agy_executable=agy_bin,
+                        prompt=prompt,
+                        cwd=cwd,
+                        run_id=body.thread_id,
+                        db_path=state_store.db_path,
+                        session_id=prev_sid,
+                        model="gemini-4-neon-high",
+                        effort="high",
+                    ):
+                        q.put(item)
+                except Exception as exc:
+                    q.put({"type": "error", "error": str(exc)})
+                finally:
+                    q.put(None)
+
+            import threading as _th
+
+            _th.Thread(target=_worker, daemon=True).start()
+
+            while True:
+                item = await asyncio.to_thread(q.get)
+                if item is None:
+                    break
+                if item["type"] == "done":
+                    if item.get("session_id"):
+                        state_store.update_chat_thread(
+                            body.thread_id,
+                            cli_session_id=item["session_id"],
+                            provider="gemini",
+                            model="gemini-4-neon-high",
+                            effort="high",
+                            dry_run=False,
+                        )
+                    u = item.get("usage") or {}
+                    state_store.record_usage(
+                        provider="gemini",
+                        model="gemini-4-neon-high",
+                        effort="high",
+                        kind="chat",
+                        input_tokens=u.get("input_tokens", 0),
+                        output_tokens=u.get("output_tokens", 0),
+                        cache_read_tokens=u.get("cache_read_tokens", 0),
+                        total_tokens=u.get("total_tokens", 0),
+                        dry_run=False,
+                    )
+                    state_store.add_chat_message(
+                        thread_id=body.thread_id,
+                        role="assistant",
+                        content=item["text"],
+                        provider="gemini",
+                        model="gemini-4-neon-high",
+                        effort="high",
+                        metadata={"voice_call": True, "usage": u},
+                    )
+                    orch._emit(
+                        "chat.message_created",
+                        provider="gemini",
+                        payload={"thread_id": body.thread_id, "voice_call": True},
+                    )
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            sse_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # ---- Real-Time SSE Stream ----
     @app.get("/api/events/stream")
@@ -444,10 +621,26 @@ def create_app(
             },
         )
 
+    if warmup_voice:
+        import threading as _bg_th
+
+        def _prewarm_voice_bg() -> None:
+            try:
+                warmup_voice_engine("auto")
+                asyncio.run(
+                    synthesize_speech_mp3(
+                        build_jarvis_greeting(), preset_id="jarvis_pt"
+                    )
+                )
+            except Exception:
+                pass
+
+        _bg_th.Thread(target=_prewarm_voice_bg, daemon=True, name="voice-warmup").start()
+
     return app
 
 
-app = create_app()
+app = create_app(warmup_voice=True)
 
 if __name__ == "__main__":
     import uvicorn

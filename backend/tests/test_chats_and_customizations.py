@@ -249,11 +249,49 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     assert pl_msg.status_code == 200
     assert "Modo Plan" in pl_msg.json()["messages"][1]["content"]
 
-    # 6. Jarvis voice presets & speech text sanitizer
-    from backend.orchestrator.voice import clean_text_for_speech
+    # 6. J.A.R.V.I.S voice presets, CPU/GPU capabilities, greeting, prompt & STT edge cases
+    from backend.orchestrator.voice import (
+        build_jarvis_greeting,
+        build_jarvis_voice_prompt,
+        clean_text_for_speech,
+    )
 
     vp = client.get("/api/voice/presets")
     assert vp.status_code == 200
-    assert any(p["id"] == "jarvis_pt" for p in vp.json()["presets"])
-    cleaned = clean_text_for_speech("**Jarvis** pronto: `ok` ```print(1)```")
-    assert "**" not in cleaned and "```" not in cleaned and "Jarvis" in cleaned
+    presets = vp.json()["presets"]
+    assert len(presets) == 4
+    assert all("J.A.R.V.I.S" in p["label"] for p in presets)
+
+    vc = client.get("/api/voice/capabilities")
+    assert vc.status_code == 200
+    caps = vc.json()
+    assert caps["recommended_mode"] in {"cpu", "gpu"}
+    assert caps["modes"]["cpu"]["available"] is True
+    assert "gpu" in caps["modes"]
+
+    g_plain = build_jarvis_greeting()
+    g_proj = build_jarvis_greeting("agent-tide")
+    assert "J.A.R.V.I.S" in g_plain and "fazer agora" in g_plain
+    assert "agent-tide" in g_proj
+
+    p_first = build_jarvis_voice_prompt("Quero revisar a API", is_first_turn=True)
+    assert "NÃO consulte" in p_first
+
+    empty_stt = client.post(
+        "/api/voice/transcribe",
+        files={"audio": ("tiny.webm", b"123", "audio/webm")},
+        data={"language": "pt", "compute_mode": "cpu"},
+    )
+    assert empty_stt.status_code == 200
+    assert empty_stt.json()["text"] == ""
+
+    corrupt_stt = client.post(
+        "/api/voice/transcribe",
+        files={"audio": ("bad.webm", b"not-a-valid-webm-stream" * 30, "audio/webm")},
+        data={"language": "pt", "compute_mode": "cpu"},
+    )
+    assert corrupt_stt.status_code == 200
+    assert corrupt_stt.json()["text"] == ""
+
+    cleaned = clean_text_for_speech("**J.A.R.V.I.S** pronto: `ok` ```print(1)```")
+    assert "**" not in cleaned and "```" not in cleaned and "J.A.R.V.I.S" in cleaned

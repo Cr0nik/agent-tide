@@ -125,6 +125,17 @@ class VoiceTTSRequest(BaseModel):
     preset_id: str = Field(default="jarvis_pt")
 
 
+class VoiceCallTurnRequest(BaseModel):
+    thread_id: str = Field(..., min_length=1)
+    content: str = Field(..., min_length=1)
+
+
+class VoiceWarmupRequest(BaseModel):
+    compute_mode: str = Field(default="auto", pattern="^(auto|cpu|gpu)$")
+    preset_id: str = Field(default="jarvis_pt")
+    project_name: str = Field(default="")
+
+
 class OrchestratorSettingsRequest(BaseModel):
     mode: str | None = Field(default=None, pattern="^(eco|standard|power)$")
     cross_review: bool | None = None

@@ -310,7 +310,7 @@ export function JarvisOrbCanvas({
     <button
       type="button"
       onClick={onClick}
-      aria-label="Orbe holográfico do Jarvis"
+      aria-label="Orbe holográfico do J.A.R.V.I.S"
       className="relative flex items-center justify-center rounded-full focus:outline-none cursor-pointer transition-transform duration-300 hover:scale-[1.02] active:scale-[0.98]"
       style={{ width: size, height: size }}
     >

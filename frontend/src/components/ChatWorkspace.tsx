@@ -22,10 +22,12 @@ import type {
   ProviderInfo,
 } from "../types";
 import {
-  getSpeechRecognitionCtor,
+  fetchVoiceCapabilities,
+  getPreferredAudioMimeType,
   playJarvisSpeech,
+  transcribeAudioBlob,
   type SpeechPlaybackHandle,
-  type SpeechRecognitionLike,
+  type VoiceComputeMode,
 } from "../voice";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
@@ -47,6 +49,7 @@ interface ChatWorkspaceProps {
   diffSummary: GitDiffSummary | null;
   busy: boolean;
   onSendMessage: (content: string) => Promise<string | null>;
+  onRefreshAfterVoiceTurn: () => Promise<void>;
   onUpdateThread: (patch: {
     kind?: "normal" | "project_branch";
     project_dir?: string;
@@ -108,6 +111,7 @@ export function ChatWorkspace({
   diffSummary,
   busy,
   onSendMessage,
+  onRefreshAfterVoiceTurn,
   onUpdateThread,
   onSelectProjectOnChat,
   onSelectBranchOnChat,
@@ -126,17 +130,30 @@ export function ChatWorkspace({
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [thinkingElapsed, setThinkingElapsed] = useState(0);
 
-  // Voice & Dictation state
+  // Voice & Dictation state (local faster-whisper CPU/GPU — zero API key, works in all webviews)
   const [dictating, setDictating] = useState(false);
+  const [transcribingDictation, setTranscribingDictation] = useState(false);
   const [dictationError, setDictationError] = useState<string | null>(null);
   const [callOpen, setCallOpen] = useState(false);
   const [voicePresetId, setVoicePresetId] = useState("jarvis_pt");
+  const [voiceComputeMode, setVoiceComputeMode] = useState<VoiceComputeMode>("cpu");
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const dictationRecorderRef = useRef<MediaRecorder | null>(null);
+  const dictationStreamRef = useRef<MediaStream | null>(null);
+  const dictationChunksRef = useRef<Blob[]>([]);
   const playbackRef = useRef<SpeechPlaybackHandle | null>(null);
   const { thread, messages, linked_run } = snapshot;
+
+  // Detect host CUDA vs CPU once in background so voice defaults to fastest available local mode
+  useEffect(() => {
+    void fetchVoiceCapabilities()
+      .then((caps) => {
+        setVoiceComputeMode(caps.recommended_mode);
+      })
+      .catch(() => {});
+  }, []);
 
   const currentProvider =
     providers.find((p) => p.provider === thread.provider) ?? providers[0];
@@ -170,10 +187,13 @@ export function ChatWorkspace({
   useEffect(() => {
     return () => {
       try {
-        recognitionRef.current?.stop();
+        if (dictationRecorderRef.current?.state === "recording") {
+          dictationRecorderRef.current.stop();
+        }
       } catch {
         // ignore
       }
+      dictationStreamRef.current?.getTracks().forEach((t) => t.stop());
       playbackRef.current?.stop();
     };
   }, []);
@@ -182,7 +202,7 @@ export function ChatWorkspace({
     e?.preventDefault();
     const text = draft.trim();
     if (!text || busy) return;
-    if (dictating) stopDictation();
+    if (dictating) stopDictation(true);
     setDraft("");
     setPendingUserText(text);
     try {
@@ -192,58 +212,95 @@ export function ChatWorkspace({
     }
   };
 
-  const stopDictation = () => {
-    if (recognitionRef.current) {
+  const stopDictation = (discard = false) => {
+    const rec = dictationRecorderRef.current;
+    if (rec && rec.state === "recording") {
+      if (discard) {
+        rec.onstop = null;
+        dictationChunksRef.current = [];
+      }
       try {
-        recognitionRef.current.stop();
+        rec.stop();
       } catch {
         // ignore
       }
-      recognitionRef.current = null;
+    }
+    if (discard) {
+      dictationStreamRef.current?.getTracks().forEach((t) => t.stop());
+      dictationStreamRef.current = null;
+      dictationRecorderRef.current = null;
     }
     setDictating(false);
   };
 
-  const handleToggleDictation = () => {
+  const handleToggleDictation = async () => {
     setDictationError(null);
     if (dictating) {
-      stopDictation();
+      stopDictation(false);
       return;
     }
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
-      setDictationError("Ditado por voz não suportado neste navegador.");
+    if (transcribingDictation) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setDictationError("Microfone indisponível neste ambiente.");
       return;
     }
-    const rec = new Ctor();
-    rec.lang = voicePresetId === "jarvis_en" ? "en-GB" : "pt-BR";
-    rec.continuous = true;
-    rec.interimResults = true;
-    const baseDraft = draft ? `${draft.trimEnd()} ` : "";
-
-    rec.onresult = (ev) => {
-      let spoken = "";
-      for (let i = 0; i < ev.results.length; i++) {
-        spoken += ev.results[i][0]?.transcript ?? "";
-      }
-      setDraft((baseDraft + spoken).trimStart());
-    };
-    rec.onerror = (ev) => {
-      if (ev.error === "not-allowed") {
-        setDictationError("Permissão de microfone negada no navegador.");
-      }
-      setDictating(false);
-      recognitionRef.current = null;
-    };
-    rec.onend = () => {
-      setDictating(false);
-      recognitionRef.current = null;
-    };
-    recognitionRef.current = rec;
-    setDictating(true);
     try {
-      rec.start();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      dictationStreamRef.current = stream;
+      dictationChunksRef.current = [];
+      const mimeType = getPreferredAudioMimeType();
+      const rec = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) dictationChunksRef.current.push(ev.data);
+      };
+      rec.onstop = () => {
+        const chunks = dictationChunksRef.current;
+        dictationChunksRef.current = [];
+        stream.getTracks().forEach((t) => t.stop());
+        dictationStreamRef.current = null;
+        dictationRecorderRef.current = null;
+        setDictating(false);
+
+        const blob = new Blob(chunks, {
+          type: rec.mimeType || mimeType || "audio/webm",
+        });
+        if (blob.size < 500) return;
+
+        setTranscribingDictation(true);
+        const lang = voicePresetId.startsWith("jarvis_en") ? "en" : "pt";
+        void transcribeAudioBlob(blob, {
+          computeMode: voiceComputeMode,
+          language: lang,
+        })
+          .then((res) => {
+            if (res.text.trim()) {
+              setDraft((prev) =>
+                prev.trim() ? `${prev.trimEnd()} ${res.text.trim()}` : res.text.trim()
+              );
+            }
+          })
+          .catch((err) => {
+            setDictationError(
+              err instanceof Error ? err.message : "Falha na transcrição do áudio."
+            );
+          })
+          .finally(() => setTranscribingDictation(false));
+      };
+
+      dictationRecorderRef.current = rec;
+      setDictating(true);
+      rec.start(150);
     } catch {
+      setDictationError("Permissão de microfone negada ou indisponível.");
       setDictating(false);
     }
   };
@@ -291,10 +348,10 @@ export function ChatWorkspace({
   };
 
   const thinkingLabel = thread.orchestrator_enabled
-    ? "Jarvis está planejando e validando premissas..."
+    ? "J.A.R.V.I.S está planejando e validando premissas..."
     : thread.plan_mode
-    ? "Jarvis está analisando em modo Plan..."
-    : "Jarvis está pensando...";
+    ? "J.A.R.V.I.S está analisando em modo Plan..."
+    : "J.A.R.V.I.S está pensando...";
 
   const showEmptyHero = messages.length === 0 && !linked_run && !pendingUserText;
 
@@ -373,12 +430,12 @@ export function ChatWorkspace({
               <div className="space-y-2">
                 <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
                   {thread.orchestrator_enabled
-                    ? "Jarvis · Modo Orquestrador"
+                    ? "J.A.R.V.I.S · Modo Orquestrador"
                     : thread.plan_mode
-                    ? "Jarvis · Modo Plan"
+                    ? "J.A.R.V.I.S · Modo Plan"
                     : thread.project_dir
-                    ? `Jarvis pronto em ${thread.project_dir.split(/[\\/]/).pop()}`
-                    : "Jarvis online. Como posso ajudar?"}
+                    ? `J.A.R.V.I.S pronto em ${thread.project_dir.split(/[\\/]/).pop()}`
+                    : "J.A.R.V.I.S online. Como posso ajudar?"}
                 </h2>
                 <p className="text-sm text-slate-400">
                   {thread.orchestrator_enabled
@@ -433,11 +490,11 @@ export function ChatWorkspace({
                           : "tide-panel text-slate-200"
                       }`}
                     >
-                      {/* Top: Jarvis Name */}
+                      {/* Top: J.A.R.V.I.S Name */}
                       {!isUser && (
                         <div className="mb-1.5 flex items-center justify-between gap-3">
-                          <span className="text-xs font-semibold tracking-wide text-tide-glacial">
-                            Jarvis
+                          <span className="text-xs font-semibold tracking-wider text-tide-glacial">
+                            J.A.R.V.I.S
                           </span>
                         </div>
                       )}
@@ -461,7 +518,7 @@ export function ChatWorkspace({
                                 ? "bg-tide-ready/15 text-tide-ready"
                                 : "text-slate-500 hover:bg-elevated hover:text-tide-light"
                             }`}
-                            title={isSpeakingThis ? "Parar leitura" : "Ouvir na voz do Jarvis"}
+                            title={isSpeakingThis ? "Parar leitura" : "Ouvir na voz do J.A.R.V.I.S"}
                           >
                             {isSpeakingThis ? (
                               <>
@@ -522,8 +579,8 @@ export function ChatWorkspace({
                     </div>
                     <div className="tide-panel min-w-[260px] max-w-md rounded-2xl px-4 py-3 space-y-2.5 border-tide-action/25 shadow-tideGlow">
                       <div className="flex items-center justify-between gap-4">
-                        <span className="text-xs font-semibold tracking-wide text-tide-glacial">
-                          Jarvis
+                        <span className="text-xs font-semibold tracking-wider text-tide-glacial">
+                          J.A.R.V.I.S
                         </span>
                         <span className="font-mono text-[10px] text-tide-light">
                           {thinkingElapsed.toFixed(1)}s
@@ -609,12 +666,14 @@ export function ChatWorkspace({
               }}
               placeholder={
                 dictating
-                  ? "Ouvindo seu microfone... fale naturalmente e pressione Enter para enviar."
+                  ? "Gravando seu microfone... clique no microfone novamente para transcrever."
+                  : transcribingDictation
+                  ? "Transcrevendo áudio localmente..."
                   : thread.orchestrator_enabled
-                  ? "Descreva a tarefa — o Jarvis vai planejar com Crítica & Premissas e Checkpoints..."
+                  ? "Descreva a tarefa — o J.A.R.V.I.S vai planejar com Crítica & Premissas e Checkpoints..."
                   : thread.plan_mode
-                  ? "Descreva o que o Jarvis deve planejar em modo somente leitura (/plan)..."
-                  : "Fale ou escreva para o Jarvis (Enter envia, Shift+Enter quebra linha)..."
+                  ? "Descreva o que o J.A.R.V.I.S deve planejar em modo somente leitura (/plan)..."
+                  : "Fale ou escreva para o J.A.R.V.I.S (Enter envia, Shift+Enter quebra linha)..."
               }
               className="max-h-40 min-h-[44px] w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
@@ -753,28 +812,45 @@ export function ChatWorkspace({
                 </button>
               </Tooltip>
 
-              {/* Microphone Dictation Button */}
-              <Tooltip text={dictating ? "Parar ditado por voz" : "Falar o prompt pelo microfone"}>
+              {/* Microphone Dictation Button (local faster-whisper CPU/GPU) */}
+              <Tooltip
+                text={
+                  dictating
+                    ? "Parar gravação e transcrever para o campo"
+                    : transcribingDictation
+                    ? "Transcrevendo sua fala..."
+                    : "Falar o prompt pelo microfone (transcrição local)"
+                }
+              >
                 <button
                   type="button"
-                  onClick={handleToggleDictation}
+                  onClick={() => void handleToggleDictation()}
+                  disabled={transcribingDictation}
                   aria-label={dictating ? "Parar ditado por voz" : "Ditar prompt pelo microfone"}
                   className={`inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-all ${
                     dictating
                       ? "border-tide-ready bg-tide-ready/20 text-tide-ready animate-pulse"
+                      : transcribingDictation
+                      ? "border-tide-action/50 bg-tide-action/15 text-tide-light"
                       : "border-tide-light/15 bg-elevated/70 text-slate-300 hover:border-tide-light/35 hover:text-tide-light"
                   }`}
                 >
-                  {dictating ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                  {transcribingDictation ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : dictating ? (
+                    <MicOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
                 </button>
               </Tooltip>
 
-              {/* Real-Time Jarvis Voice Call Mode Button */}
-              <Tooltip text="Modo Ligação: conversa em tempo real por voz com o Jarvis">
+              {/* Real-Time J.A.R.V.I.S Voice Call Mode Button */}
+              <Tooltip text="Modo Ligação: conversa em tempo real por voz com o J.A.R.V.I.S (Gemini 4 Neon High)">
                 <button
                   type="button"
                   onClick={() => setCallOpen(true)}
-                  aria-label="Abrir modo ligação em tempo real com Jarvis"
+                  aria-label="Abrir modo ligação em tempo real com J.A.R.V.I.S"
                   className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20 hover:border-tide-ready/50 transition-all shadow-[0_0_14px_rgba(94,234,212,0.18)]"
                 >
                   <AudioLines className="h-3.5 w-3.5" />
@@ -815,14 +891,16 @@ export function ChatWorkspace({
         />
       </div>
 
-      {/* Full-Screen Fluid Holographic Jarvis Call Mode */}
+      {/* Full-Screen Fluid Holographic J.A.R.V.I.S Call Mode (locked Gemini 4 Neon High · OAuth Real) */}
       <JarvisCallOverlay
         open={callOpen}
-        providerLabel={currentProvider?.display_name ?? thread.provider}
-        modelLabel={thread.model}
+        threadId={thread.id}
+        projectName={thread.project_dir ? thread.project_dir.split(/[\\/]/).pop() ?? "" : ""}
         voicePresetId={voicePresetId}
+        computeMode={voiceComputeMode}
         onVoicePresetChange={setVoicePresetId}
-        onSendVoiceMessage={onSendMessage}
+        onComputeModeChange={setVoiceComputeMode}
+        onTurnCompleted={onRefreshAfterVoiceTurn}
         onClose={() => setCallOpen(false)}
       />
     </div>

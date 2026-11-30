@@ -410,6 +410,15 @@ export default function App() {
     }
   };
 
+  const handleRefreshAfterVoiceTurn = async () => {
+    if (!activeChat) return;
+    await Promise.all([
+      refreshActiveChat(activeChat.thread.id),
+      refreshChats(),
+      refreshProviders(),
+    ]);
+  };
+
   // ---- Inline Orchestrated Run Actions ----
   const activeRunId = activeChat?.linked_run?.run.id;
 
@@ -523,6 +532,7 @@ export default function App() {
             diffSummary={diffSummary}
             busy={busy}
             onSendMessage={handleSendChatMessage}
+            onRefreshAfterVoiceTurn={handleRefreshAfterVoiceTurn}
             onUpdateThread={handleUpdateChat}
             onSelectProjectOnChat={handleSelectProjectOnChat}
             onSelectBranchOnChat={handleSelectBranchOnChat}

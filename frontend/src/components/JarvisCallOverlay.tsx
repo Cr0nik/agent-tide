@@ -1,70 +1,108 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Captions,
+  Cpu,
   Mic,
   MicOff,
   PhoneOff,
   Send,
   Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   DEFAULT_VOICE_PRESETS,
-  getSpeechRecognitionCtor,
-  playJarvisSpeech,
-  type SpeechPlaybackHandle,
-  type SpeechRecognitionLike,
+  JarvisSpeechQueue,
+  extractReadySentences,
+  fetchVoiceCapabilities,
+  getPreferredAudioMimeType,
+  streamVoiceCallTurn,
+  transcribeAudioBlob,
+  warmupVoice,
+  type VoiceCapabilities,
+  type VoiceComputeMode,
 } from "../voice";
 import { JarvisOrbCanvas, type JarvisOrbState } from "./JarvisOrbCanvas";
 import { SelectMenu } from "./ui/SelectMenu";
+import { Tooltip } from "./ui/Tooltip";
 
 interface JarvisCallOverlayProps {
   open: boolean;
-  providerLabel: string;
-  modelLabel: string;
+  threadId: string;
+  projectName?: string;
   voicePresetId: string;
+  computeMode: VoiceComputeMode;
   onVoicePresetChange: (presetId: string) => void;
-  onSendVoiceMessage: (spokenText: string) => Promise<string | null>;
+  onComputeModeChange: (mode: VoiceComputeMode) => void;
+  onTurnCompleted: () => Promise<void>;
   onClose: () => void;
 }
 
+const SPEECH_START_RMS = 0.026;
+const SPEECH_SILENCE_RMS = 0.016;
+const MIN_SPEECH_MS = 320;
+const SILENCE_END_MS = 820;
+const IDLE_RECYCLE_MS = 12000;
+
 export function JarvisCallOverlay({
   open,
-  providerLabel,
-  modelLabel,
+  threadId,
+  projectName = "",
   voicePresetId,
+  computeMode,
   onVoicePresetChange,
-  onSendVoiceMessage,
+  onComputeModeChange,
+  onTurnCompleted,
   onClose,
 }: JarvisCallOverlayProps) {
   const [orbState, setOrbState] = useState<JarvisOrbState>("idle");
+  const [subStatus, setSubStatus] = useState<string>("");
   const [audioLevel, setAudioLevel] = useState(0);
   const [muted, setMuted] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [liveTranscript, setLiveTranscript] = useState("");
-  const [jarvisCaption, setJarvisCaption] = useState(
-    "Jarvis online. Pode falar comigo quando quiser."
-  );
+  const [jarvisCaption, setJarvisCaption] = useState("");
   const [micWarning, setMicWarning] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
+  const [lastSttStats, setLastSttStats] = useState<string>("");
+  const [capabilities, setCapabilities] = useState<VoiceCapabilities | null>(null);
+  const [warmingUp, setWarmingUp] = useState(false);
+  const [speechDetected, setSpeechDetected] = useState(false);
   const [fallbackInput, setFallbackInput] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
 
   const openRef = useRef(open);
   const mutedRef = useRef(muted);
-  const voicePresetRef = useRef(voicePresetId);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const playbackRef = useRef<SpeechPlaybackHandle | null>(null);
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const micAudioCtxRef = useRef<AudioContext | null>(null);
-  const micRafRef = useRef<number>(0);
+  const threadIdRef = useRef(threadId);
+  const presetRef = useRef(voicePresetId);
+  const computeModeRef = useRef<VoiceComputeMode>(computeMode);
+
+  const speechQueueRef = useRef<JarvisSpeechQueue | null>(null);
+  const turnAbortRef = useRef<AbortController | null>(null);
   const processingRef = useRef(false);
+  const listeningActiveRef = useRef(false);
+
+  // Microphone + VAD + MediaRecorder refs
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micCtxRef = useRef<AudioContext | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
+  const micRafRef = useRef<number>(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const speechStartedAtRef = useRef<number>(0);
+  const silenceStartedAtRef = useRef<number>(0);
+  const recorderStartedAtRef = useRef<number>(0);
+  const discardOnStopRef = useRef<boolean>(false);
 
   openRef.current = open;
   mutedRef.current = muted;
-  voicePresetRef.current = voicePresetId;
+  threadIdRef.current = threadId;
+  presetRef.current = voicePresetId;
+  computeModeRef.current = computeMode;
 
-  // Elapsed timer while Jarvis is thinking
+  // Elapsed timer while J.A.R.V.I.S is thinking
   useEffect(() => {
     if (orbState !== "thinking") {
       setElapsedSec(0);
@@ -77,7 +115,28 @@ export function JarvisCallOverlay({
     return () => clearInterval(id);
   }, [orbState]);
 
-  const stopMicAnalyser = useCallback(() => {
+  const stopRecorder = useCallback((discard: boolean) => {
+    discardOnStopRef.current = discard;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (discard) {
+      recorderRef.current = null;
+      chunksRef.current = [];
+      speechStartedAtRef.current = 0;
+      silenceStartedAtRef.current = 0;
+      setSpeechDetected(false);
+    }
+  }, []);
+
+  const stopMicPipeline = useCallback(() => {
+    listeningActiveRef.current = false;
+    stopRecorder(true);
     if (micRafRef.current) {
       cancelAnimationFrame(micRafRef.current);
       micRafRef.current = 0;
@@ -86,235 +145,517 @@ export function JarvisCallOverlay({
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
     }
-    if (micAudioCtxRef.current) {
-      micAudioCtxRef.current.close().catch(() => {});
-      micAudioCtxRef.current = null;
+    if (micCtxRef.current) {
+      micCtxRef.current.close().catch(() => {});
+      micCtxRef.current = null;
+    }
+    micAnalyserRef.current = null;
+  }, [stopRecorder]);
+
+  const stopSpeechAndStream = useCallback(() => {
+    if (turnAbortRef.current) {
+      turnAbortRef.current.abort();
+      turnAbortRef.current = null;
+    }
+    if (speechQueueRef.current) {
+      speechQueueRef.current.stop();
+      speechQueueRef.current = null;
     }
   }, []);
 
-  const stopRecognition = useCallback(() => {
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.onend = null;
-        recognitionRef.current.stop();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
-    }
-  }, []);
+  // Forward ref for mutual recursion between listening & user turn
+  const beginListeningRef = useRef<() => void>(() => {});
+  const handleUserTurnRef = useRef<(spokenText: string) => Promise<void>>(async () => {});
 
-  const stopPlayback = useCallback(() => {
-    if (playbackRef.current) {
-      playbackRef.current.stop();
-      playbackRef.current = null;
+  const startFreshSegmentRecorder = useCallback(() => {
+    const stream = micStreamRef.current;
+    if (!stream || !openRef.current || mutedRef.current || processingRef.current) return;
+    if (typeof MediaRecorder === "undefined") {
+      setMicWarning(
+        "Gravação de áudio não disponível neste navegador — use o campo abaixo para falar com J.A.R.V.I.S."
+      );
+      return;
     }
-  }, []);
 
-  const startMicAnalyser = useCallback(async () => {
-    if (!navigator.mediaDevices?.getUserMedia) return;
+    const mimeType = getPreferredAudioMimeType();
+    chunksRef.current = [];
+    discardOnStopRef.current = false;
+    speechStartedAtRef.current = 0;
+    silenceStartedAtRef.current = 0;
+    recorderStartedAtRef.current = performance.now();
+    setSpeechDetected(false);
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          chunksRef.current.push(ev.data);
+        }
+      };
+
+      rec.onstop = () => {
+        const shouldDiscard = discardOnStopRef.current;
+        const recorded = chunksRef.current;
+        chunksRef.current = [];
+        if (recorderRef.current === rec) {
+          recorderRef.current = null;
+        }
+        setSpeechDetected(false);
+
+        if (shouldDiscard || !openRef.current || processingRef.current) {
+          return;
+        }
+
+        const blob = new Blob(recorded, { type: rec.mimeType || mimeType || "audio/webm" });
+        if (blob.size < 600) {
+          if (openRef.current && !mutedRef.current && !processingRef.current) {
+            beginListeningRef.current();
+          }
+          return;
+        }
+
+        // Send captured utterance to local fast STT (CPU INT8 or CUDA FP16)
+        void (async () => {
+          processingRef.current = true;
+          listeningActiveRef.current = false;
+          setOrbState("thinking");
+          setSubStatus(
+            computeModeRef.current === "gpu"
+              ? "Transcrevendo (GPU CUDA)..."
+              : "Transcrevendo (CPU INT8)..."
+          );
+          try {
+            const lang = presetRef.current.startsWith("jarvis_en") ? "en" : "pt";
+            const stt = await transcribeAudioBlob(blob, {
+              computeMode: computeModeRef.current,
+              language: lang,
+            });
+            if (!openRef.current) return;
+
+            const deviceTag =
+              stt.actual_device === "gpu" ? "CUDA FP16" : "CPU INT8";
+            setLastSttStats(`${deviceTag} · ${Math.round(stt.elapsed_ms)}ms`);
+            if (stt.fallback_reason) {
+              setFallbackNotice(stt.fallback_reason);
+            } else {
+              setFallbackNotice(null);
+            }
+
+            const cleaned = (stt.text || "").trim();
+            if (!cleaned) {
+              processingRef.current = false;
+              setSubStatus("");
+              if (openRef.current && !mutedRef.current) {
+                beginListeningRef.current();
+              } else {
+                setOrbState("idle");
+              }
+              return;
+            }
+
+            // Release processing lock briefly so handleUserTurn takes ownership cleanly
+            processingRef.current = false;
+            await handleUserTurnRef.current(cleaned);
+          } catch (err) {
+            processingRef.current = false;
+            setSubStatus("");
+            setMicWarning(
+              err instanceof Error ? err.message : "Falha na transcrição local."
+            );
+            if (openRef.current && !mutedRef.current) {
+              setTimeout(() => beginListeningRef.current(), 600);
+            } else {
+              setOrbState("idle");
+            }
+          }
+        })();
+      };
+
+      recorderRef.current = rec;
+      rec.start(120);
+    } catch {
+      setMicWarning("Não foi possível iniciar a gravação do microfone.");
+    }
+  }, []);
+
+  const ensureMicReady = useCallback(async (): Promise<boolean> => {
+    if (micStreamRef.current && micAnalyserRef.current) return true;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicWarning("Microfone indisponível neste ambiente — digite abaixo para falar com J.A.R.V.I.S.");
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       if (!openRef.current) {
         stream.getTracks().forEach((t) => t.stop());
-        return;
+        return false;
       }
       micStreamRef.current = stream;
       const Ctx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new Ctx();
-      micAudioCtxRef.current = ctx;
-      const src = ctx.createMediaStreamSource(stream);
+      micCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      const buf = new Uint8Array(analyser.frequencyBinCount);
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.55;
+      source.connect(analyser);
+      micAnalyserRef.current = analyser;
 
+      const timeData = new Uint8Array(analyser.fftSize);
       const tick = () => {
         if (!openRef.current) return;
-        if (!mutedRef.current && !processingRef.current) {
-          analyser.getByteFrequencyData(buf);
-          let sum = 0;
-          for (let i = 0; i < buf.length; i++) sum += buf[i];
-          const norm = Math.min(1, (sum / buf.length / 255) * 3.0);
-          setAudioLevel(norm);
+        if (listeningActiveRef.current && !mutedRef.current && !processingRef.current) {
+          analyser.getByteTimeDomainData(timeData);
+          let sumSq = 0;
+          for (let i = 0; i < timeData.length; i++) {
+            const v = (timeData[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / timeData.length);
+          const visualLvl = Math.min(1, rms * 6.5);
+          setAudioLevel(visualLvl);
+
+          const now = performance.now();
+          const rec = recorderRef.current;
+
+          if (rec && rec.state === "recording") {
+            if (rms >= SPEECH_START_RMS) {
+              if (!speechStartedAtRef.current) {
+                speechStartedAtRef.current = now;
+                setSpeechDetected(true);
+              }
+              silenceStartedAtRef.current = 0;
+            } else if (speechStartedAtRef.current) {
+              if (rms < SPEECH_SILENCE_RMS) {
+                if (!silenceStartedAtRef.current) {
+                  silenceStartedAtRef.current = now;
+                } else if (
+                  now - speechStartedAtRef.current >= MIN_SPEECH_MS &&
+                  now - silenceStartedAtRef.current >= SILENCE_END_MS
+                ) {
+                  // End of user speech detected -> trigger immediate local STT!
+                  listeningActiveRef.current = false;
+                  stopRecorder(false);
+                }
+              }
+            } else if (now - recorderStartedAtRef.current >= IDLE_RECYCLE_MS) {
+              // No speech for 12s -> silently recycle buffer to stay tiny & crisp
+              stopRecorder(true);
+              startFreshSegmentRecorder();
+            }
+          }
         }
         micRafRef.current = requestAnimationFrame(tick);
       };
       micRafRef.current = requestAnimationFrame(tick);
+      setMicWarning(null);
+      return true;
     } catch {
       setMicWarning(
-        "Microfone indisponível ou sem permissão — você pode digitar abaixo para ouvir a resposta do Jarvis."
+        "Permissão de microfone bloqueada ou indisponível — libere o microfone ou digite abaixo."
       );
+      return false;
     }
-  }, []);
+  }, [startFreshSegmentRecorder, stopRecorder]);
 
-  const startListening = useCallback(() => {
+  const beginListening = useCallback(() => {
     if (!openRef.current || mutedRef.current || processingRef.current) return;
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
-      setMicWarning(
-        "Reconhecimento de voz não suportado neste navegador — digite abaixo para conversar com áudio."
-      );
-      setOrbState("idle");
-      return;
-    }
-
-    stopRecognition();
-    const rec = new Ctor();
-    rec.lang = voicePresetRef.current === "jarvis_en" ? "en-GB" : "pt-BR";
-    rec.continuous = false;
-    rec.interimResults = true;
-    recognitionRef.current = rec;
-    setOrbState("listening");
-    setLiveTranscript("");
-
-    let finalSpoken = "";
-    rec.onresult = (ev) => {
-      let interim = "";
-      for (let i = 0; i < ev.results.length; i++) {
-        const res = ev.results[i];
-        const piece = res[0]?.transcript ?? "";
-        if (res.isFinal) finalSpoken += piece + " ";
-        else interim += piece;
+    void (async () => {
+      const ok = await ensureMicReady();
+      if (!ok || !openRef.current || mutedRef.current || processingRef.current) {
+        if (!ok) setOrbState("idle");
+        return;
       }
-      setLiveTranscript((finalSpoken + interim).trim());
-    };
+      listeningActiveRef.current = true;
+      setOrbState("listening");
+      setSubStatus("");
+      startFreshSegmentRecorder();
+    })();
+  }, [ensureMicReady, startFreshSegmentRecorder]);
 
-    rec.onerror = (ev) => {
-      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        setMicWarning("Permissão de microfone negada. Libere o microfone ou digite abaixo.");
-        setOrbState("idle");
-      }
-    };
-
-    rec.onend = () => {
-      recognitionRef.current = null;
-      const text = finalSpoken.trim();
-      if (text && openRef.current) {
-        void handleUserTurn(text);
-      } else if (openRef.current && !mutedRef.current && !processingRef.current) {
-        setTimeout(() => {
-          if (openRef.current && !mutedRef.current && !processingRef.current) {
-            startListening();
-          }
-        }, 300);
-      }
-    };
-
-    try {
-      rec.start();
-    } catch {
-      // already started
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stopRecognition]);
+  beginListeningRef.current = beginListening;
 
   const handleUserTurn = useCallback(
     async (spokenText: string) => {
-      if (!spokenText.trim() || processingRef.current) return;
+      const cleanUser = spokenText.trim();
+      if (!cleanUser || processingRef.current) return;
+
       processingRef.current = true;
-      stopRecognition();
-      stopPlayback();
-      setLiveTranscript(spokenText);
+      listeningActiveRef.current = false;
+      stopRecorder(true);
+      stopSpeechAndStream();
+
+      setLiveTranscript(cleanUser);
+      setJarvisCaption("");
       setOrbState("thinking");
+      setSubStatus("Gemini 4 Neon (High) respondendo...");
+
+      const abortCtrl = new AbortController();
+      turnAbortRef.current = abortCtrl;
+
+      let sentenceBuffer = "";
+      let emittedAnySentence = false;
+      let latestFullText = "";
+
+      const queue = new JarvisSpeechQueue({
+        presetId: presetRef.current,
+        onStart: () => {
+          if (openRef.current) {
+            setOrbState("speaking");
+            setSubStatus("");
+          }
+        },
+        onLevel: (lvl) => {
+          if (openRef.current) setAudioLevel(lvl);
+        },
+        onIdle: () => {
+          speechQueueRef.current = null;
+          processingRef.current = false;
+          setAudioLevel(0);
+          setSubStatus("");
+          void onTurnCompleted();
+          if (openRef.current && !mutedRef.current) {
+            beginListeningRef.current();
+          } else if (openRef.current) {
+            setOrbState("idle");
+          }
+        },
+      });
+      speechQueueRef.current = queue;
 
       try {
-        const reply = await onSendVoiceMessage(spokenText);
-        if (!openRef.current) return;
+        await streamVoiceCallTurn(
+          threadIdRef.current,
+          cleanUser,
+          {
+            onDelta: (delta, fullText) => {
+              if (!openRef.current || abortCtrl.signal.aborted) return;
+              latestFullText = fullText;
+              setJarvisCaption(fullText);
 
-        const cleanReply = reply?.trim() || "Pronto, senhor.";
-        setJarvisCaption(cleanReply);
-        setOrbState("speaking");
+              sentenceBuffer += delta;
+              const { ready, rest } = extractReadySentences(
+                sentenceBuffer,
+                emittedAnySentence
+              );
+              if (ready.length > 0) {
+                sentenceBuffer = rest;
+                emittedAnySentence = true;
+                for (const s of ready) {
+                  queue.enqueue(s);
+                }
+              }
+            },
+            onDone: ({ text }) => {
+              if (!openRef.current || abortCtrl.signal.aborted) return;
+              const finalText = text.trim() || latestFullText.trim() || "Compreendido, senhor.";
+              setJarvisCaption(finalText);
 
-        playbackRef.current = await playJarvisSpeech(cleanReply, {
-          presetId: voicePresetRef.current,
-          onLevel: (lvl) => setAudioLevel(lvl),
-          onEnd: () => {
-            playbackRef.current = null;
-            processingRef.current = false;
-            setAudioLevel(0);
-            if (openRef.current && !mutedRef.current) {
-              startListening();
-            } else {
-              setOrbState("idle");
-            }
+              // Flush remaining sentence tail (or full text if single short sentence)
+              const tail = sentenceBuffer.trim();
+              if (tail) {
+                queue.enqueue(tail);
+                sentenceBuffer = "";
+              } else if (!emittedAnySentence) {
+                queue.enqueue(finalText);
+              }
+              queue.finish();
+            },
+            onError: (msg) => {
+              if (!openRef.current) return;
+              setJarvisCaption(msg);
+              queue.enqueue("Desculpe, senhor. Ocorreu uma instabilidade momentânea.");
+              queue.finish();
+            },
           },
-        });
-      } catch {
+          abortCtrl.signal
+        );
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") {
+          return;
+        }
         processingRef.current = false;
-        setJarvisCaption("Desculpe, houve uma falha momentânea ao processar.");
+        setSubStatus("");
+        setJarvisCaption("Houve uma falha de conexão momentânea com o J.A.R.V.I.S.");
         setOrbState("idle");
       }
     },
-    [onSendVoiceMessage, startListening, stopPlayback, stopRecognition]
+    [onTurnCompleted, stopRecorder, stopSpeechAndStream]
   );
 
-  // Lifecycle when call opens/closes
+  handleUserTurnRef.current = handleUserTurn;
+
+  // Call Mode lifecycle: instant opening greeting (zero LLM wait, zero workspace scan!) + warmup
   useEffect(() => {
     if (!open) {
       processingRef.current = false;
-      stopRecognition();
-      stopPlayback();
-      stopMicAnalyser();
+      stopSpeechAndStream();
+      stopMicPipeline();
       setOrbState("idle");
+      setSubStatus("");
       setAudioLevel(0);
       setLiveTranscript("");
+      setSpeechDetected(false);
       return;
     }
 
+    let cancelled = false;
     setMicWarning(null);
+    setFallbackNotice(null);
     setMuted(false);
-    void startMicAnalyser();
-    startListening();
+    mutedRef.current = false;
+    setLiveTranscript("");
+
+    const greetingText = projectName
+      ? `Olá, senhor. J.A.R.V.I.S online no projeto ${projectName}. O que gostaria de fazer agora?`
+      : "Olá, senhor. J.A.R.V.I.S online. O que gostaria de fazer agora?";
+
+    setJarvisCaption(greetingText);
+    setOrbState("speaking");
+    setSubStatus("Iniciando ligação...");
+    processingRef.current = true;
+
+    // 1. Fetch real hardware capabilities + pre-warm STT engine in background (non-blocking)
+    setWarmingUp(true);
+    void fetchVoiceCapabilities()
+      .then((caps) => {
+        if (cancelled) return;
+        setCapabilities(caps);
+        const modeToWarm = computeModeRef.current;
+        return warmupVoice(modeToWarm, presetRef.current, projectName);
+      })
+      .then((warm) => {
+        if (cancelled || !warm) return;
+        if (warm.fallback_reason) setFallbackNotice(warm.fallback_reason);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setWarmingUp(false);
+      });
+
+    // 2. Request mic permission early while J.A.R.V.I.S speaks greeting
+    void ensureMicReady();
+
+    // 3. Immediately speak opening greeting aloud, then switch to listening!
+    const greetingQueue = new JarvisSpeechQueue({
+      presetId: presetRef.current,
+      onStart: () => {
+        if (!cancelled) {
+          setOrbState("speaking");
+          setSubStatus("");
+        }
+      },
+      onLevel: (lvl) => {
+        if (!cancelled) setAudioLevel(lvl);
+      },
+      onIdle: () => {
+        if (cancelled) return;
+        speechQueueRef.current = null;
+        processingRef.current = false;
+        setAudioLevel(0);
+        setSubStatus("");
+        if (openRef.current && !mutedRef.current) {
+          beginListeningRef.current();
+        } else {
+          setOrbState("idle");
+        }
+      },
+    });
+    speechQueueRef.current = greetingQueue;
+    greetingQueue.enqueue(greetingText);
+    greetingQueue.finish();
 
     return () => {
+      cancelled = true;
       processingRef.current = false;
-      stopRecognition();
-      stopPlayback();
-      stopMicAnalyser();
+      stopSpeechAndStream();
+      stopMicPipeline();
     };
-  }, [open, startListening, startMicAnalyser, stopMicAnalyser, stopPlayback, stopRecognition]);
+  }, [open, projectName, ensureMicReady, stopMicPipeline, stopSpeechAndStream]);
+
+  const handleSwitchComputeMode = (nextMode: VoiceComputeMode) => {
+    onComputeModeChange(nextMode);
+    computeModeRef.current = nextMode;
+    setFallbackNotice(null);
+    setWarmingUp(true);
+    void warmupVoice(nextMode, presetRef.current, projectName)
+      .then((res) => {
+        if (res.fallback_reason) {
+          setFallbackNotice(res.fallback_reason);
+        } else {
+          setLastSttStats(
+            `${res.actual_device === "gpu" ? "CUDA FP16" : "CPU INT8"} pronto`
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => setWarmingUp(false));
+  };
 
   const handleToggleMute = () => {
     const next = !muted;
     setMuted(next);
     mutedRef.current = next;
     if (next) {
-      stopRecognition();
+      listeningActiveRef.current = false;
+      stopRecorder(true);
       setAudioLevel(0);
       if (!processingRef.current) setOrbState("idle");
     } else if (!processingRef.current) {
-      startListening();
+      beginListening();
+    }
+  };
+
+  const handleForceSendSpeech = () => {
+    if (orbState === "listening" && recorderRef.current?.state === "recording") {
+      listeningActiveRef.current = false;
+      stopRecorder(false);
     }
   };
 
   const handleOrbTap = () => {
     if (orbState === "speaking") {
-      // Barge-in interrupt!
-      stopPlayback();
+      // Instant barge-in interrupt
+      stopSpeechAndStream();
       processingRef.current = false;
       setAudioLevel(0);
-      if (!muted) startListening();
+      setSubStatus("");
+      if (!muted) beginListening();
       else setOrbState("idle");
+    } else if (orbState === "listening" && speechDetected) {
+      handleForceSendSpeech();
     } else if (orbState === "idle" && !muted) {
-      startListening();
+      beginListening();
     }
   };
 
   const statusText =
     orbState === "listening"
-      ? "Ouvindo você..."
+      ? speechDetected
+        ? "Captando sua voz · pare ou toque na esfera para enviar"
+        : "Ouvindo você... pode falar agora"
       : orbState === "thinking"
-      ? `Jarvis está pensando · ${elapsedSec.toFixed(1)}s`
+      ? `${subStatus || "J.A.R.V.I.S está pensando"} · ${elapsedSec.toFixed(1)}s`
       : orbState === "speaking"
-      ? "Jarvis está falando · toque na esfera para interromper"
+      ? "J.A.R.V.I.S falando · toque na esfera para interromper"
       : muted
       ? "Microfone silenciado"
-      : "Jarvis pronto";
+      : "J.A.R.V.I.S pronto";
 
-  return (
+  const cudaAvailable = capabilities?.cuda_available ?? false;
+
+  const overlay = (
     <AnimatePresence>
       {open && (
         <motion.div
@@ -322,28 +663,86 @@ export function JarvisCallOverlay({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.22 }}
-          className="fixed inset-0 z-50 flex flex-col justify-between bg-[#03070E]/95 backdrop-blur-2xl"
+          className="fixed inset-0 z-[100] flex flex-col justify-between bg-[#03070E]/96 backdrop-blur-2xl"
         >
-          {/* Subtle top header */}
+          {/* Top header: J.A.R.V.I.S identity + Locked Gemini 4 Neon High + CPU/GPU toggle + Voice selector */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-6 py-5">
             <div className="flex items-center gap-3">
               <span className="h-2.5 w-2.5 rounded-full bg-tide-ready shadow-[0_0_12px_#5EEAD4]" />
               <div>
-                <div className="text-sm font-semibold tracking-tight text-slate-100">
-                  Jarvis · Modo Ligação
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold tracking-wider text-slate-100">
+                    J.A.R.V.I.S · Modo Ligação
+                  </span>
+                  <span className="rounded-full border border-tide-ready/30 bg-tide-ready/10 px-2 py-0.5 font-mono text-[9.5px] text-tide-ready">
+                    OAuth Real
+                  </span>
                 </div>
                 <div className="font-mono text-[10px] text-slate-400">
-                  {providerLabel} · {modelLabel}
+                  Gemini 4 Neon (High) · Tempo Real
+                  {lastSttStats ? ` · STT ${lastSttStats}` : ""}
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Dual Mode Toggle: Sem GPU (CPU INT8) vs GPU Local (CUDA FP16) */}
+              <div
+                className="inline-flex items-center rounded-xl border border-tide-light/15 bg-surface/90 p-0.5"
+                role="group"
+                aria-label="Modo de processamento de voz local"
+              >
+                <Tooltip
+                  placement="bottom"
+                  text="Sem placa de vídeo: Whisper base INT8 pré-aquecido na CPU (rápido e leve em qualquer notebook)."
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchComputeMode("cpu")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                      computeMode === "cpu"
+                        ? "bg-tide-action/20 text-tide-glacial border border-tide-action/40 shadow-[0_0_12px_rgba(56,189,248,0.2)]"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    <span>Sem GPU</span>
+                  </button>
+                </Tooltip>
+
+                <Tooltip
+                  placement="bottom"
+                  text={
+                    cudaAvailable
+                      ? `GPU NVIDIA detectada (${capabilities?.gpu_name ?? "CUDA"}): Whisper small FP16 ultra-rápido na VRAM.`
+                      : "Modo para PCs com placa NVIDIA CUDA (FP16). Nesta máquina sem CUDA, faz fallback automático para CPU INT8."
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchComputeMode("gpu")}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                      computeMode === "gpu"
+                        ? "bg-tide-ready/20 text-tide-ready border border-tide-ready/40 shadow-[0_0_12px_rgba(94,234,212,0.2)]"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    <span>GPU Local</span>
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        cudaAvailable ? "bg-tide-ready" : "bg-slate-600"
+                      }`}
+                    />
+                  </button>
+                </Tooltip>
+              </div>
+
               <SelectMenu
-                ariaLabel="Selecionar voz do Jarvis"
+                ariaLabel="Selecionar voz do J.A.R.V.I.S"
                 compact
                 align="right"
-                menuWidthClass="min-w-[240px]"
+                menuWidthClass="min-w-[265px]"
                 value={voicePresetId}
                 prefixIcon={<Volume2 className="h-3.5 w-3.5 text-tide-light" />}
                 options={DEFAULT_VOICE_PRESETS.map((v) => ({
@@ -364,7 +763,7 @@ export function JarvisCallOverlay({
             </div>
           </header>
 
-          {/* Center Holographic Jarvis Fluid Orb */}
+          {/* Center Holographic J.A.R.V.I.S Fluid Orb */}
           <main className="flex flex-1 flex-col items-center justify-center px-6 text-center">
             <motion.div
               initial={{ scale: 0.88, opacity: 0 }}
@@ -374,42 +773,70 @@ export function JarvisCallOverlay({
               <JarvisOrbCanvas
                 state={orbState}
                 audioLevel={audioLevel}
-                size={340}
+                size={330}
                 onClick={handleOrbTap}
               />
             </motion.div>
 
-            <div className="mt-4 inline-flex items-center gap-2 rounded-full border border-tide-light/18 bg-surface/80 px-4 py-1.5 text-xs font-medium text-tide-glacial">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  orbState === "speaking"
-                    ? "bg-tide-ready animate-pulse"
-                    : orbState === "thinking"
-                    ? "bg-tide-action animate-ping"
-                    : orbState === "listening"
-                    ? "bg-tide-light animate-pulse"
-                    : "bg-slate-500"
-                }`}
-              />
-              {statusText}
+            {/* Status pill + instant Send Speech button when voice detected */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <div className="inline-flex items-center gap-2 rounded-full border border-tide-light/18 bg-surface/85 px-4 py-1.5 text-xs font-medium text-tide-glacial">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    orbState === "speaking"
+                      ? "bg-tide-ready animate-pulse"
+                      : orbState === "thinking"
+                      ? "bg-tide-action animate-ping"
+                      : orbState === "listening"
+                      ? speechDetected
+                        ? "bg-tide-ready animate-ping"
+                        : "bg-tide-light animate-pulse"
+                      : "bg-slate-500"
+                  }`}
+                />
+                {statusText}
+              </div>
+
+              {orbState === "listening" && speechDetected && (
+                <button
+                  type="button"
+                  onClick={handleForceSendSpeech}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-tide-ready/40 bg-tide-ready/15 px-3 py-1.5 text-[11px] font-medium text-tide-ready hover:bg-tide-ready/25 transition-colors"
+                >
+                  <Send className="h-3 w-3" />
+                  Enviar fala agora
+                </button>
+              )}
             </div>
 
+            {/* Live captions */}
             {showCaptions && (
-              <div className="mt-5 max-w-xl min-h-[68px] space-y-2 px-4">
+              <div className="mt-5 max-w-xl min-h-[72px] space-y-2 px-4">
                 {liveTranscript && (
                   <p className="text-xs text-slate-400 italic">“{liveTranscript}”</p>
                 )}
-                <p className="text-sm text-slate-200 leading-relaxed line-clamp-3">
+                <p className="text-sm text-slate-100 leading-relaxed line-clamp-4">
                   {jarvisCaption}
                 </p>
               </div>
             )}
 
+            {/* Honest hardware / warmup / mic notices */}
+            {warmingUp && (
+              <p className="mt-1 text-[11px] text-tide-light/80">
+                Pré-aquecendo motor de transcrição local ({computeMode === "gpu" ? "CUDA" : "CPU INT8"})...
+              </p>
+            )}
+            {fallbackNotice && (
+              <p className="mt-1.5 max-w-lg text-[11px] text-tide-amber/90">
+                {fallbackNotice}
+              </p>
+            )}
             {micWarning && (
-              <p className="mt-2 max-w-md text-[11px] text-tide-amber">{micWarning}</p>
+              <p className="mt-1.5 max-w-md text-[11px] text-tide-amber">{micWarning}</p>
             )}
 
-            {/* Quick spoken-turn text fallback inside call */}
+            {/* Quick text input inside Call Mode */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -418,20 +845,20 @@ export function JarvisCallOverlay({
                 setFallbackInput("");
                 void handleUserTurn(txt);
               }}
-              className="mt-4 flex w-full max-w-md items-center gap-2 rounded-2xl border border-tide-light/12 bg-surface/70 px-3 py-1.5"
+              className="mt-4 flex w-full max-w-md items-center gap-2 rounded-2xl border border-tide-light/12 bg-surface/75 px-3.5 py-2"
             >
               <input
                 type="text"
                 value={fallbackInput}
                 onChange={(e) => setFallbackInput(e.target.value)}
-                placeholder="Ou digite aqui para o Jarvis responder por voz..."
+                placeholder="Ou digite aqui para o J.A.R.V.I.S responder por voz..."
                 className="flex-1 bg-transparent text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={!fallbackInput.trim() || orbState === "thinking"}
                 className="rounded-xl bg-tide-action/20 border border-tide-action/40 p-1.5 text-tide-glacial hover:bg-tide-action/30 disabled:opacity-40"
-                title="Enviar por voz"
+                title="Enviar para o J.A.R.V.I.S"
               >
                 <Send className="h-3.5 w-3.5" />
               </button>
@@ -482,4 +909,7 @@ export function JarvisCallOverlay({
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === "undefined") return null;
+  return createPortal(overlay, document.body);
 }
