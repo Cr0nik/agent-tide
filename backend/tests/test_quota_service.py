@@ -545,3 +545,95 @@ def test_api_usage_refresh_and_providers_expose_real_quota(tmp_path: Path) -> No
     summary = client.get("/api/usage/summary")
     assert summary.status_code == 200
     assert len(summary.json()["providers"]) == 3
+
+
+def test_agy_noisy_stdout_and_transient_failure_short_ttl(tmp_path: Path, monkeypatch: Any) -> None:
+    home = tmp_path / "home"
+    (home / ".gemini" / "antigravity" / "bin").mkdir(parents=True)
+    agy_stub = home / ".gemini" / "antigravity" / "bin" / ("agy.exe" if Path.home().drive else "agy")
+    agy_stub.write_text("stub", encoding="utf-8")
+
+    now = datetime.now(timezone.utc)
+    json_payload = json.dumps(
+        {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.74,
+                                    "reset_time": _iso(now + timedelta(hours=4)),
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+    )
+
+    attempts = {"count": 0}
+    fake_clock = {"t": 1000.0}
+    monkeypatch.setattr("backend.orchestrator.quota_service.time.monotonic", lambda: fake_clock["t"])
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="temporary daemon start")
+        noisy_stdout = f"[agy] checking for updates...\n{json_payload}\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=noisy_stdout, stderr="")
+
+    qs = QuotaService(
+        home_dir=home,
+        cache_path=tmp_path / "quota_cache.json",
+        fresh_ttl_seconds=60.0,
+        subprocess_run=fake_run,
+        env={},
+    )
+
+    first = qs.get_quota("gemini", force_refresh=False)
+    assert first["status"] == "unavailable"
+    assert attempts["count"] == 1
+
+    # Within 10s transient backoff, still cached
+    fake_clock["t"] = 1005.0
+    second = qs.get_quota("gemini", force_refresh=False)
+    assert second["status"] == "unavailable"
+    assert attempts["count"] == 1
+
+    # After 11s (< 60s full TTL), retries automatically and parses noisy stdout
+    fake_clock["t"] = 1011.0
+    recovered = qs.get_quota("gemini", force_refresh=False)
+    assert recovered["status"] == "fresh"
+    assert recovered["primary_percent_remaining"] == 74.0
+    assert attempts["count"] == 2
+
+
+def test_health_and_dynamic_localhost_cors(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "cors.db")
+    engine = OrchestratorEngine(
+        store=store,
+        home_dir=tmp_path / "home",
+        mock_adapter=MockCLIAdapter(),
+        dry_run_step_delay_s=0.0,
+    )
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    res = client.get("/api/health", headers={"Origin": "http://127.0.0.1:5999"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["service"] == "agent-tide"
+    assert body["quota_api"] is True
+    assert isinstance(body["pid"], int)
+    assert res.headers.get("access-control-allow-origin") == "http://127.0.0.1:5999"
+
+    blocked = client.get("/api/health", headers={"Origin": "https://evil.example.com"})
+    assert blocked.headers.get("access-control-allow-origin") is None

@@ -289,7 +289,7 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-tide-light" />
               <div>
                 <span className="font-medium text-tide-glacial">Sobre o Voice Mode nativo do Antigravity:</span>{" "}
-                o modo <code className="text-tide-light">/voice live</code> (<code className="text-tide-light">F6</code>) roda exclusivamente dentro do app/TUI oficial do Antigravity e não expõe API pública no <code className="text-tide-light">agy.exe</code>. Para ter <strong>0% de CPU local</strong> aqui no Agent Tide, selecione <strong>Zero CPU (Navegador)</strong> e abra <code className="text-tide-light">http://127.0.0.1:5173</code> no Chrome ou Edge.
+                o modo <code className="text-tide-light">/voice live</code> (<code className="text-tide-light">F6</code>) roda exclusivamente dentro do app/TUI oficial do Antigravity e não expõe API pública no <code className="text-tide-light">agy.exe</code>. Para ter <strong>0% de CPU local</strong> aqui no Agent Tide, selecione <strong>Zero CPU (Navegador)</strong> e abra <code className="text-tide-light">{typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1"}</code> no Chrome ou Edge.
               </div>
             </div>
 

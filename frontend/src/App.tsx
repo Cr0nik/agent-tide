@@ -70,6 +70,8 @@ export default function App() {
 
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChat?.thread.id ?? null;
+  const lastQuotaPollRef = useRef<number>(0);
+  const sseLostRef = useRef<boolean>(false);
 
   const refreshBranches = useCallback(async (dir: string) => {
     if (!dir) {
@@ -126,6 +128,7 @@ export default function App() {
 
   const refreshProviders = useCallback(async () => {
     try {
+      lastQuotaPollRef.current = Date.now();
       const prov = await api.getProviders(false);
       setProviders(prov.providers);
     } catch {
@@ -135,10 +138,16 @@ export default function App() {
 
   const handleRefreshUsage = useCallback(async (provider?: string) => {
     try {
+      lastQuotaPollRef.current = Date.now();
       const prov = await api.refreshUsage(provider);
       setProviders(prov.providers);
     } catch {
-      // ignore
+      try {
+        const prov = await api.getProviders(true);
+        setProviders(prov.providers);
+      } catch {
+        // ignore
+      }
     }
   }, []);
 
@@ -181,7 +190,7 @@ export default function App() {
       void refreshCustomizations(dir);
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : "Falha ao conectar ao backend na porta 8420."
+        err instanceof Error ? err.message : "Falha ao conectar ao backend do Agent Tide."
       );
     }
   }, [refreshBranches, refreshCustomizations]);
@@ -190,14 +199,23 @@ export default function App() {
     void loadInitial();
   }, [loadInitial]);
 
-  // Keep real subscription quotas gently fresh while the tab is visible
+  // Keep real subscription quotas gently fresh while visible & on tab focus
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void refreshProviders();
       }
     }, 90_000);
-    return () => window.clearInterval(id);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastQuotaPollRef.current > 15_000) {
+        void refreshProviders();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [refreshProviders]);
 
   useEffect(() => {
@@ -242,7 +260,16 @@ export default function App() {
           void refreshActiveChat(activeChatIdRef.current);
         }
       },
-      (connected) => setSseConnected(connected)
+      (connected) => {
+        setSseConnected(connected);
+        if (!connected) {
+          sseLostRef.current = true;
+        } else if (sseLostRef.current) {
+          sseLostRef.current = false;
+          setErrorBanner(null);
+          void refreshProviders();
+        }
+      }
     );
     return unsub;
   }, [refreshActiveChat, refreshChats, refreshProviders]);
