@@ -59,12 +59,76 @@ def resolve_executable(name: str, extra_candidates: list[Path] | None = None) ->
     return None
 
 
+def resolve_agy_executable(
+    home_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve Antigravity CLI (`agy`) across PATH and standard Windows/macOS/Linux install paths."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    source_env = os.environ if env is None else env
+    is_win = platform.system().lower() == "windows"
+    candidates: list[Path] = []
+    if is_win:
+        local_appdata = source_env.get("LOCALAPPDATA") or os.environ.get("LOCALAPPDATA")
+        candidates.extend(
+            [
+                home / ".gemini" / "bin" / "agy.exe",
+                home / ".gemini" / "antigravity" / "bin" / "agy.exe",
+                home / ".gemini" / "antigravity-cli" / "agy.exe",
+                home / ".local" / "bin" / "agy.exe",
+            ]
+        )
+        if local_appdata:
+            ag_root = Path(local_appdata) / "Programs" / "Antigravity"
+            candidates.extend(
+                [
+                    ag_root / "bin" / "agy.exe",
+                    ag_root / "resources" / "bin" / "agy.exe",
+                    ag_root / "resources" / "app" / "bin" / "agy.exe",
+                ]
+            )
+    else:
+        candidates.extend(
+            [
+                home / ".gemini" / "bin" / "agy",
+                home / ".gemini" / "antigravity" / "bin" / "agy",
+                home / ".gemini" / "antigravity-cli" / "agy",
+                home / ".local" / "bin" / "agy",
+                Path("/opt/homebrew/bin/agy"),
+                Path("/usr/local/bin/agy"),
+                Path("/usr/bin/agy"),
+                Path("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                Path("/Applications/Antigravity.app/Contents/Resources/bin/agy"),
+            ]
+        )
+    # Prefer home-local installation first, then PATH, then system-wide fallbacks.
+    for cand in candidates[:4]:
+        if cand.exists():
+            return str(cand)
+    return resolve_executable("agy", extra_candidates=candidates)
+
+
 def resolve_codex_executable(home_dir: Path | None = None) -> str | None:
     home = Path(home_dir) if home_dir else get_user_home()
-    return resolve_executable(
-        "codex",
-        extra_candidates=[home / ".codex" / ".sandbox-bin" / "codex.exe"],
-    )
+    is_win = platform.system().lower() == "windows"
+    candidates: list[Path] = []
+    if is_win:
+        appdata = os.environ.get("APPDATA")
+        candidates.append(home / ".codex" / ".sandbox-bin" / "codex.exe")
+        if appdata:
+            candidates.append(Path(appdata) / "npm" / "codex.cmd")
+        candidates.append(home / "AppData" / "Roaming" / "npm" / "codex.cmd")
+    else:
+        candidates.extend(
+            [
+                home / ".codex" / ".sandbox-bin" / "codex",
+                home / ".local" / "bin" / "codex",
+                home / ".npm-global" / "bin" / "codex",
+                Path("/opt/homebrew/bin/codex"),
+                Path("/usr/local/bin/codex"),
+            ]
+        )
+    return resolve_executable("codex", extra_candidates=candidates)
 
 
 def resolve_rtk_executable(

@@ -88,6 +88,7 @@ def create_app(
             "http://localhost:4173",
             "http://127.0.0.1:4173",
         ],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -108,6 +109,9 @@ def create_app(
         branch_info = inspect_git_branches(default_dir)
         return {
             "ok": True,
+            "service": "agent-tide",
+            "pid": os.getpid(),
+            "quota_api": True,
             "wal_mode": state_store.get_journal_mode(),
             "default_project_dir": default_dir,
             "default_branch": branch_info.get("current_branch", ""),
@@ -734,4 +738,12 @@ app = create_app(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("backend.app:app", host="127.0.0.1", port=8420, reload=False)
+    host = os.environ.get("AGENT_TIDE_HOST", "127.0.0.1")
+    port = int(
+        os.environ.get("AGENT_TIDE_BACKEND_PORT")
+        or os.environ.get("BACKEND_PORT")
+        or os.environ.get("PORT")
+        or "8420"
+    )
+    reload_enabled = os.environ.get("AGENT_TIDE_RELOAD", "0") == "1"
+    uvicorn.run("backend.app:app", host=host, port=port, reload=reload_enabled)

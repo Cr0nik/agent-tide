@@ -10,23 +10,25 @@ import json
 from pathlib import Path
 
 from backend.orchestrator.adapters.base import BaseCLIAdapter
-from backend.scripts.register_stack import resolve_executable
+from backend.scripts.register_stack import (
+    resolve_agy_executable,
+    resolve_executable,
+    resolve_npm_tool_executable,
+)
 
 
 class GeminiCLIAdapter(BaseCLIAdapter):
     provider_name = "gemini"
 
     def resolve_agy_binary(self) -> str | None:
-        return resolve_executable(
-            "agy",
-            extra_candidates=[
-                self.home_dir / ".gemini" / "bin" / "agy.exe",
-                self.home_dir / ".gemini" / "bin" / "agy",
-            ],
-        )
+        return resolve_agy_executable(self.home_dir)
 
     def resolve_binary(self) -> str | None:
-        return self.resolve_agy_binary() or resolve_executable("gemini")
+        return (
+            self.resolve_agy_binary()
+            or resolve_executable("gemini")
+            or resolve_npm_tool_executable("gemini", home_dir=self.home_dir)
+        )
 
     @staticmethod
     def _is_agy_binary(executable: str) -> bool:

@@ -34,11 +34,16 @@ import httpx
 
 from backend.orchestrator.adapters.base import build_sanitized_env
 from backend.paths import get_quota_cache_path, get_user_home
-from backend.scripts.register_stack import resolve_codex_executable, resolve_executable
+from backend.scripts.register_stack import (
+    resolve_agy_executable,
+    resolve_codex_executable,
+    resolve_executable,
+)
 
 FIVE_HOURS_SECONDS = 5 * 3600
 SEVEN_DAYS_SECONDS = 7 * 24 * 3600
 DEFAULT_FRESH_TTL_SECONDS = 60.0
+TRANSIENT_FAILURE_TTL_SECONDS = 10.0
 
 PACE_ON_PACE_DEADBAND_PP = 1.0
 PACE_EARLY_ELAPSED_PCT = 10.0
@@ -1476,11 +1481,18 @@ class QuotaService:
             now_mono = time.monotonic()
             if not force_refresh and self.fresh_ttl_seconds > 0:
                 mem = self._mem_cache.get(provider)
-                if mem and (now_mono - mem[0]) < self.fresh_ttl_seconds:
-                    snap = json.loads(json.dumps(mem[1]))
-                    if snap.get("status") == "fresh":
-                        snap["reused"] = True
-                    return apply_quota_semantics(provider, snap)
+                if mem:
+                    cached_status = mem[1].get("status")
+                    effective_ttl = (
+                        min(TRANSIENT_FAILURE_TTL_SECONDS, self.fresh_ttl_seconds)
+                        if cached_status in {"unavailable", "error"}
+                        else self.fresh_ttl_seconds
+                    )
+                    if (now_mono - mem[0]) < effective_ttl:
+                        snap = json.loads(json.dumps(mem[1]))
+                        if snap.get("status") == "fresh":
+                            snap["reused"] = True
+                        return apply_quota_semantics(provider, snap)
 
             if provider == "gemini":
                 raw_snap = self._fetch_gemini_quota()
@@ -1616,13 +1628,42 @@ class QuotaService:
         local_candidates = [
             self.home_dir / ".gemini" / "bin" / "agy.exe",
             self.home_dir / ".gemini" / "bin" / "agy",
+            self.home_dir / ".gemini" / "antigravity" / "bin" / "agy.exe",
+            self.home_dir / ".gemini" / "antigravity" / "bin" / "agy",
+            self.home_dir / ".gemini" / "antigravity-cli" / "agy.exe",
+            self.home_dir / ".gemini" / "antigravity-cli" / "agy",
+            self.home_dir / ".local" / "bin" / "agy.exe",
+            self.home_dir / ".local" / "bin" / "agy",
         ]
         for c in local_candidates:
             if c.exists():
                 return str(c)
         if self._is_isolated_home():
             return None
-        return resolve_executable("agy", extra_candidates=local_candidates)
+        return resolve_agy_executable(self.home_dir, env=self._env())
+
+    @staticmethod
+    def _extract_json_object(raw_text: str) -> Any | None:
+        try:
+            return json.loads(raw_text)
+        except Exception:
+            pass
+        # Fallback if CLI emitted update/status notices before or after the JSON payload
+        for line in reversed(raw_text.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    return json.loads(s)
+                except Exception:
+                    continue
+        first = raw_text.find("{")
+        last = raw_text.rfind("}")
+        if first != -1 and last > first:
+            try:
+                return json.loads(raw_text[first : last + 1])
+            except Exception:
+                return None
+        return None
 
     def _run_agy_quota_cli(self, agy_bin: str) -> tuple[dict[str, Any] | None, str | None]:
         """Run `agy -p /quota --output-format json` with browser-opener guard (strictly read-only)."""
@@ -1649,7 +1690,7 @@ class QuotaService:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=15,
+                timeout=20,
                 env=env,
                 shell=False,
             )
@@ -1669,9 +1710,8 @@ class QuotaService:
                 return None, "Antigravity requer login Google OAuth"
             return None, err[:160] or f"agy /quota retornou código {proc.returncode}"
 
-        try:
-            parsed = json.loads(raw_text)
-        except Exception:
+        parsed = self._extract_json_object(raw_text)
+        if parsed is None:
             return None, "agy /quota retornou JSON inválido"
 
         summary = normalize_agy_print_usage(parsed)
