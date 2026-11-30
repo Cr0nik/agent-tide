@@ -1,6 +1,10 @@
 # Agent Tide
 
-Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude Code**, **ChatGPT / Codex**) operando **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, economia de tokens unificada nos 3 agentes, Critique Gate anti-alucinação, Handoff MCP via SQLite WAL, failover com `git stash` + cooldown de 5h, **Conversas Normais**, **Projetos por Branch** e **Central de Customizações (Skills · MCPs · Regras & Hooks)**.
+Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude Code**, **ChatGPT / Codex**) operando **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, **leitura de cota real (5h/7d, ritmo e runway) nos 3 planos**, economia de tokens unificada (`5/5`), Critique Gate anti-alucinação, Handoff MCP via SQLite WAL, failover com `git stash` + cooldown de 5h, **Conversas Normais**, **Projetos por Branch/Worktree**, **Voz J.A.R.V.I.S** e **Central de Customizações**.
+
+> **Novo por aqui?** Leia o **[Manual Completo com Prints (`docs/MANUAL.md`)](docs/MANUAL.md)** explicando cada aba, como ler a cota real dos 3 planos e as melhores práticas de uso.
+
+![Interface Principal do Agent Tide com Cota Real das 3 Assinaturas](docs/screenshots/01-chat-workspace.png)
 
 ---
 
@@ -19,9 +23,21 @@ cd agent-tide
 
 ---
 
+## Cota Real das 3 Assinaturas (Sem Estimativa Local)
+
+Acompanha em tempo real o saldo oficial (read-only, sem tocar em `refreshToken` e sem usar API keys) com disponibilidade efetiva (`% livre`), janela gargalo, marcador de relógio do ciclo e projeção de esgotamento (`runway`):
+
+- **Gemini / Antigravity:** consulta `agy -p "/quota" --output-format json` (janelas `5h` e `Semanal` separadas do pool `Claude/GPT`).
+- **Claude Code:** consulta `https://api.anthropic.com/api/oauth/usage` via sessão OAuth local (`~/.claude/.credentials.json` ou `CLAUDE_CODE_OAUTH_TOKEN`), suportando `limits[]` por modelo e `extra_usage`.
+- **ChatGPT / Codex:** consulta os endpoints OAuth do ChatGPT (`~/.codex/auth.json`) com fallback JSON-RPC via `codex app-server`, suportando limites por modelo, créditos e detecção de `bound_conflict`.
+
+Veja detalhes e prints no [Manual Completo — Cota Real das Assinaturas](docs/MANUAL.md#3-cota-real-das-assinaturas-os-3-planos).
+
+---
+
 ## Perfis de Modelos & Esforço (Verificados localmente)
 
-Todos os perfis abaixo podem ser alternados na interface (`Eco | Padrão | Máximo`) ou sobrescritos em `config/providers.local.yaml` (ignorado pelo Git):
+Todos os perfis abaixo podem ser alternados na aba **Orquestrador** (`Eco | Padrão | Máximo`) ou sobrescritos em `config/providers.local.yaml` (ignorado pelo Git):
 
 | Provedor | CLI | Modo **Máximo (Power)** | Modo **Padrão** | Modo **Eco** |
 |---|---|---|---|---|
@@ -43,11 +59,12 @@ O Agent Tide **nunca** solicita ou usa API keys pagas e remove qualquer `*_API_K
 
 ---
 
-## Funcionalidades do Workspace
+## Guia das Abas (Resumo)
 
-- **Orquestrador Multi-Agentes:** Esteira arrastável com failover 429 + `git stash` + cooldown 5h, Critique Gate (`## Crítica & Premissas`), Revisão Cruzada Adversarial, Escalonamento automático após 2 falhas idênticas e pausa humana via `flag_premise_flaw`.
-- **Conversas Normais & Projetos por Branch:** Sidebar estilo Gemini/Antigravity com conversas livres, chats vinculados a repositório + branch Git (com seletor e criador de branch seguro), seletor inline de provedor/modelo/esforço e promoção 1-clique para Run Orquestrada.
-- **Central de Customizações:** Descoberta dinâmica de **Skills** (`SKILL.md` de Antigravity, `~/.agents/skills`, Claude, Codex e workspace), **Servidores MCP** unificados e **Regras & Hooks** (`MASTER_RULES.md`, `RTK`, `CodeGraph`, `Context Mode`).
+- **[Chat & Barra Lateral](docs/MANUAL.md#2-aba-chat--barra-lateral):** conversas livres e por projeto/branch/worktree, fixar/colorir/renomear/reordenar conversas, troca inline de provedor/modelo/esforço, switch `Plan` / `Orquestrador`, voz J.A.R.V.I.S e rodapé de **Cota Real**.
+- **[Orquestrador](docs/MANUAL.md#4-aba-orquestrador):** ordem de failover arrastável com `% livre` real, perfis `Máximo | Padrão | Eco`, Revisão Cruzada Adversarial e Dry-Run.
+- **[Customizações](docs/MANUAL.md#5-aba-customizações-skills--mcps--regras--hooks):** descoberta unificada de **Skills** (`SKILL.md`), **Servidores MCP** e **Regras & Hooks** com propagação 1-clique.
+- **[Configurações](docs/MANUAL.md#6-aba-configurações-perfil--voz-jarvis--layout):** perfil pessoal (somente SQLite local), motor de voz em 3 modos (`Zero CPU`, `CPU INT8`, `GPU CUDA`) e layout do editor.
 
 ---
 
