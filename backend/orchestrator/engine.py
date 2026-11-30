@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import queue
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ from backend.orchestrator.adapters.mock_cli import MockCLIAdapter
 from backend.orchestrator.cooldown import CooldownManager
 from backend.orchestrator.critique_gate import CritiqueGateResult, validate_and_parse_plan
 from backend.orchestrator.git_guard import GitGuard
-from backend.orchestrator.models import load_providers_config
+from backend.orchestrator.models import _deep_merge, load_providers_config
 from backend.orchestrator.quota_service import QuotaService
 from backend.paths import get_data_dir, get_master_rules_path, get_user_home
 from backend.scripts.bootstrap_economy import bootstrap_economy
@@ -97,11 +98,12 @@ class OrchestratorEngine:
 
         self._order_file = self.store.db_path.parent / "rail_order.json"
         self._settings_file = self.store.db_path.parent / "orchestrator_settings.json"
+        self._settings_lock = threading.Lock()
         self._pause_flags: dict[str, threading.Event] = {}
         self._worker_lock = threading.Lock()
         self._active_workers: dict[str, threading.Thread] = {}
         self._preflight_cache: dict[str, dict[str, Any]] = {}
-        self._codex_preflight_expires_at = 0.0
+        self._preflight_expires_at: dict[str, float] = {}
 
     # ---- Provider Order & Preflight ----
     def get_provider_order(self) -> list[str]:
@@ -137,6 +139,7 @@ class OrchestratorEngine:
             "cross_review": True,
             "dry_run": True,
             "default_project_dir": str(get_repo_root()),
+            "model_profiles": {},
         }
         if self._settings_file.exists():
             try:
@@ -149,15 +152,28 @@ class OrchestratorEngine:
         return defaults
 
     def update_orchestrator_settings(self, **fields: Any) -> dict[str, Any]:
-        current = self.get_orchestrator_settings()
-        for k in ("mode", "cross_review", "dry_run", "default_project_dir"):
-            if k in fields and fields[k] is not None:
-                current[k] = fields[k]
-        save_payload = {k: current[k] for k in ("mode", "cross_review", "dry_run", "default_project_dir")}
-        self._settings_file.parent.mkdir(parents=True, exist_ok=True)
-        self._settings_file.write_text(json.dumps(save_payload, indent=2), encoding="utf-8")
-        self._emit("settings.updated", payload=save_payload)
-        return self.get_orchestrator_settings()
+        with self._settings_lock:
+            current = self.get_orchestrator_settings()
+            order = current.pop("provider_order")
+            updates = {key: fields[key] for key in current if fields.get(key) is not None}
+            saved = _deep_merge(current, updates)
+            self._settings_file.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self._settings_file.parent, delete=False) as temp:
+                path = Path(temp.name)
+            try:
+                path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+                path.replace(self._settings_file)
+            finally:
+                path.unlink(missing_ok=True)
+        self._emit("settings.updated", payload=saved)
+        return {**saved, "provider_order": order}
+
+    def resolve_run_profile(self, provider: str, mode: str, role: str) -> tuple[str, str]:
+        adapter = self.adapters[provider]
+        profiles = self.get_orchestrator_settings()["model_profiles"]
+        choice = profiles.get(provider, {}).get(mode, {}).get(role)
+        model, effort = (choice["model"], choice["effort"]) if choice else adapter.resolve_profile(mode, role)
+        return adapter.resolve_model_choice(model, effort)
 
     def list_providers_status(
         self,
@@ -183,16 +199,10 @@ class OrchestratorEngine:
         items: list[dict[str, Any]] = []
         for pname in order:
             adapter = self.adapters[pname]
-            codex_catalog_expired = (
-                pname == "codex"
-                and include_quota
-                and time.monotonic() >= self._codex_preflight_expires_at
-            )
-            if refresh or pname not in self._preflight_cache or codex_catalog_expired:
+            if refresh or time.monotonic() >= self._preflight_expires_at.get(pname, 0):
                 pf = adapter.preflight().to_dict()
                 self._preflight_cache[pname] = pf
-                if pname == "codex":
-                    self._codex_preflight_expires_at = time.monotonic() + 60
+                self._preflight_expires_at[pname] = time.monotonic() + 60
             else:
                 pf = dict(self._preflight_cache[pname])
 
@@ -423,7 +433,7 @@ class OrchestratorEngine:
         self._sleep_if_paced()
 
         adapter = self.adapters[planner]
-        model, planner_effort = adapter.resolve_profile(run["mode"], "planner")
+        model, planner_effort = self.resolve_run_profile(planner, run["mode"], "planner")
         gate_error = ""
         gate_result: CritiqueGateResult | None = None
         plan_output = ""
@@ -466,7 +476,7 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 planner = fallback
                 adapter = self.adapters[planner]
-                model, planner_effort = adapter.resolve_profile(run["mode"], "planner")
+                model, planner_effort = self.resolve_run_profile(planner, run["mode"], "planner")
                 self.store.update_run(run_id, active_provider=planner)
                 continue
 
@@ -568,7 +578,7 @@ class OrchestratorEngine:
                 )
                 self._sleep_if_paced()
                 rev_adapter = self.adapters[reviewer]
-                rev_model, rev_effort = rev_adapter.resolve_profile(run["mode"], "planner")
+                rev_model, rev_effort = self.resolve_run_profile(reviewer, run["mode"], "planner")
                 if dry_run:
                     rev_res = self.mock_adapter.simulate_cross_review(
                         run_id=run_id,
@@ -817,8 +827,8 @@ class OrchestratorEngine:
             is_escalated = next_cp["model_tier"] == "escalation" or next_cp["status"] == "escalated"
             tier = "escalation" if is_escalated else base_tier
             adapter = self.adapters[active]
-            model, exec_effort = adapter.resolve_profile(
-                run["mode"], "escalation" if is_escalated else "executor"
+            model, exec_effort = self.resolve_run_profile(
+                active, run["mode"], "escalation" if is_escalated else "executor"
             )
             display_model = f"{model} · {exec_effort}" if exec_effort else model
 

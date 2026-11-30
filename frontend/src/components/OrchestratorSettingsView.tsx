@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Reorder, motion } from "framer-motion";
 import {
   Check,
@@ -10,8 +11,12 @@ import {
 import type {
   ExecutionMode,
   OrchestratorSettings,
+  ProfileChoice,
+  ProfileRole,
   ProviderInfo,
 } from "../types";
+import { findModel, modelChoice, profileForMode, reasoningOptions, selectedEffort } from "../modelOptions";
+import { ReasoningSlider } from "./ui/ReasoningSlider";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
 
 const CALM_SPRING = { type: "spring" as const, stiffness: 130, damping: 24, mass: 0.9 };
@@ -28,38 +33,28 @@ const MODE_CARDS: Array<{
   id: ExecutionMode;
   title: string;
   tagline: string;
-  summary: string[];
 }> = [
   {
     id: "power",
     title: "Máximo",
     tagline: "Máxima qualidade para tarefas críticas",
-    summary: [
-      "Gemini: Neon (xhigh) → Hydrogen (high)",
-      "Claude: Fable (xhigh) → Opus (high)",
-      "ChatGPT: GPT-5.6 Terra (xhigh) → Reserve (high)",
-    ],
   },
   {
     id: "standard",
     title: "Padrão",
     tagline: "Equilíbrio entre inteligência e cota semanal",
-    summary: [
-      "Gemini: Neon (xhigh) → Hydrogen (high)",
-      "Claude: Opus (high) → Sonnet (high)",
-      "ChatGPT: Terra (xhigh) → Reserve (medium)",
-    ],
   },
   {
     id: "eco",
     title: "Eco",
-    tagline: "Máxima economia · escala só após 2 falhas",
-    summary: [
-      "Gemini: Neon (high) → 3.8 Flash (medium)",
-      "Claude: Sonnet (high) → Haiku (low)",
-      "ChatGPT: Reserve (high) → GPT-6 Luna (low)",
-    ],
+    tagline: "Máxima economia de cota",
   },
+];
+
+const PROFILE_ROLES: { id: ProfileRole; label: string }[] = [
+  { id: "planner", label: "Planejador" },
+  { id: "executor", label: "Executor" },
+  { id: "escalation", label: "Escalação" },
 ];
 
 export function OrchestratorSettingsView({
@@ -69,6 +64,15 @@ export function OrchestratorSettingsView({
   onReorder,
   onInspectSubscription,
 }: OrchestratorSettingsViewProps) {
+  const [providerId, setProviderId] = useState("");
+  const profileProvider = providers.find((provider) => provider.provider === providerId) ?? providers[0];
+  const profile = profileProvider && profileForMode(profileProvider, settings.mode, settings.model_profiles);
+  const models = profileProvider?.available_models ?? [];
+
+  const saveChoice = (role: ProfileRole, choice: ProfileChoice) => onUpdateSettings({
+    model_profiles: { [profileProvider.provider]: { [settings.mode]: { [role]: choice } } },
+  });
+
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col overflow-y-auto">
       <div className="mx-auto w-full max-w-4xl px-6 py-8 space-y-8">
@@ -188,10 +192,10 @@ export function OrchestratorSettingsView({
         <section className="tide-panel rounded-2xl p-6 space-y-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">
-              2. Perfil de Modelos (Planejador → Executor)
+              2. Perfil de Modelos
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Escolha o equilíbrio padrão entre raciocínio máximo e preservação da sua cota semanal.
+              Escolha um modo e configure os modelos de cada assinatura.
             </p>
           </div>
 
@@ -202,6 +206,7 @@ export function OrchestratorSettingsView({
                 <button
                   key={card.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => void onUpdateSettings({ mode: card.id })}
                   className={`rounded-2xl border p-4 text-left transition-all ${
                     active
@@ -222,16 +227,76 @@ export function OrchestratorSettingsView({
                   </div>
                   <p className="mt-1 text-[11px] text-slate-400">{card.tagline}</p>
                   <ul className="mt-3 space-y-1 font-mono text-[10px] text-slate-300">
-                    {card.summary.map((line) => (
-                      <li key={line} className="truncate">
-                        {line}
-                      </li>
-                    ))}
+                    {providers.map((provider) => {
+                      const { planner, executor } = profileForMode(provider, card.id, settings.model_profiles);
+                      const catalog = provider.available_models ?? [];
+                      if (!planner || !executor) return null;
+                      const from = findModel(catalog, planner.model)?.label ?? planner.model;
+                      const to = findModel(catalog, executor.model)?.label ?? executor.model;
+                      return <li key={provider.provider} className="truncate">{provider.display_name} · {from} → {to}</li>;
+                    })}
                   </ul>
                 </button>
               );
             })}
           </div>
+
+          {profileProvider && profile && (
+            <div className="space-y-4 border-t border-tide-light/10 pt-4">
+              <div role="group" aria-label="Assinatura do perfil" className="flex flex-wrap gap-2">
+                {providers.map((provider) => (
+                  <button
+                    key={provider.provider}
+                    type="button"
+                    aria-pressed={profileProvider.provider === provider.provider}
+                    onClick={() => setProviderId(provider.provider)}
+                    className={profileProvider.provider === provider.provider
+                      ? "rounded-lg bg-tide-action/20 px-3 py-1.5 text-xs font-semibold text-tide-glacial"
+                      : "rounded-lg bg-abyss/70 px-3 py-1.5 text-xs text-slate-400 hover:text-slate-100"}
+                  >
+                    {provider.display_name}
+                  </button>
+                ))}
+              </div>
+              <div className="grid gap-3 lg:grid-cols-3">
+                {PROFILE_ROLES.map((role) => {
+                  const choice = profile[role.id];
+                  const model = findModel(models, choice?.model ?? "");
+                  const levels = model ? reasoningOptions(profileProvider, model) : [];
+                  const effort = selectedEffort(levels, model, choice?.effort, choice?.model);
+                  return (
+                    <div key={role.id} className="min-w-0 space-y-3 rounded-xl border border-tide-light/10 bg-abyss/40 p-3">
+                      <label className="block text-xs font-semibold text-slate-300" htmlFor={`profile-${role.id}`}>
+                        {role.label}
+                      </label>
+                      <select
+                        id={`profile-${role.id}`}
+                        className="w-full rounded-lg border border-tide-light/20 bg-abyss px-2 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-tide-light"
+                        value={model?.id ?? choice?.model ?? ""}
+                        onChange={(event) => {
+                          const nextModel = findModel(models, event.currentTarget.value);
+                          if (!nextModel) return;
+                          const nextEffort = selectedEffort(reasoningOptions(profileProvider, nextModel), nextModel);
+                          void saveChoice(role.id, modelChoice(nextModel, nextEffort));
+                        }}
+                      >
+                        {!model && <option value={choice?.model ?? ""}>{choice?.model || "Selecione um modelo"}</option>}
+                        {models.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
+                      </select>
+                      {model && levels.length > 0 && (
+                        <ReasoningSlider
+                          key={`${profileProvider.provider}:${settings.mode}:${model.id}:${levels.join(",")}`}
+                          options={levels}
+                          effort={effort}
+                          onCommit={(level) => saveChoice(role.id, modelChoice(model, level))}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Card 3: Comportamento & Projeto Padrão */}

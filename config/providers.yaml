@@ -125,7 +125,7 @@ providers:
         default_effort: "high"
       - id: "haiku"
         label: "Claude Haiku"
-        default_effort: "low"
+        supported_efforts: []
     models:
       planner: "fable"
       executor_power: "opus"

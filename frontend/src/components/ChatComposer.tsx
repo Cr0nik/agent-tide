@@ -36,7 +36,9 @@ import type {
   ProjectItem,
   ProviderInfo,
 } from "../types";
+import { effortLabel, findModel, modelChoice, profileForMode, reasoningOptions, selectedEffort } from "../modelOptions";
 import { BranchPickerPopover } from "./BranchPickerPopover";
+import { ReasoningSlider } from "./ui/ReasoningSlider";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
 import { Tooltip } from "./ui/Tooltip";
 
@@ -101,17 +103,6 @@ const POPOVER_MOTION = {
 const POPOVER_SURFACE =
   "rounded-2xl border border-tide-light/20 bg-[#0C1625] shadow-[inset_0_1px_0_rgba(186,230,253,0.08),0_22px_56px_-10px_rgba(0,0,0,0.92)]";
 
-const EFFORT_LABELS: Record<string, string> = {
-  none: "Nenhum",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra High",
-  max: "Max",
-  ultra: "Ultra",
-};
-const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const DEFAULT_SPEED = { id: "default", label: "Padrão", description: "" };
 
 interface PermissionOptionSpec {
@@ -212,69 +203,6 @@ function cleanModelDisplayName(label: string): string {
   return label.replace(/\s*\((Low|Medium|High|Extra High|XHigh|Max)\)\s*$/i, "").trim();
 }
 
-function ReasoningSlider({ options, effort, onCommit }: {
-  options: string[];
-  effort: string;
-  onCommit: (effort: string) => Promise<void>;
-}) {
-  const id = useId();
-  const inputRef = useRef<HTMLInputElement>(null);
-  const saveVersion = useRef(0);
-  const [preview, setPreview] = useState<number | null>(null);
-  const index = preview ?? Math.max(0, options.indexOf(effort));
-  const max = Math.max(1, options.length - 1);
-  const value = options[index] ?? effort;
-  const label = EFFORT_LABELS[value] ?? value;
-
-  useEffect(() => {
-    const input = inputRef.current;
-    if (!input) return;
-
-    // Native change commits the drag on release. React onChange previews each step.
-    const save = () => {
-      const nextEffort = options[input.valueAsNumber];
-      if (nextEffort === undefined) return;
-      const version = ++saveVersion.current;
-      const clearPreview = () => {
-        if (saveVersion.current === version) setPreview(null);
-      };
-      void onCommit(nextEffort).then(clearPreview, clearPreview);
-    };
-    input.addEventListener("change", save);
-    return () => input.removeEventListener("change", save);
-  }, [onCommit, options]);
-
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between px-1 text-xs">
-        <label htmlFor={id} className="text-slate-400">Esforço de raciocínio</label>
-        <span className="font-semibold text-violet-200">{label}</span>
-      </div>
-      <div className="relative grid h-8 items-center">
-        <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full border border-slate-200/10 bg-abyss">
-          <div
-            className="reasoning-slider-fill h-full rounded-full"
-            style={{ width: `${options.length === 1 ? 100 : (index / max) * 100}%` }}
-          />
-        </div>
-        <input
-          ref={inputRef}
-          id={id}
-          type="range"
-          className="reasoning-slider relative z-10 h-8 w-full rounded-full bg-transparent"
-          min={0}
-          max={max}
-          value={index}
-          aria-valuetext={label}
-          disabled={options.length === 1}
-          onChange={(event) => setPreview(event.currentTarget.valueAsNumber)}
-          onPointerCancel={() => setPreview(null)}
-        />
-      </div>
-    </div>
-  );
-}
-
 export const ChatComposer = memo(function ChatComposer({
   thread,
   providers,
@@ -345,11 +273,11 @@ export const ChatComposer = memo(function ChatComposer({
     [currentProvider]
   );
   const activeModelObj = useMemo(
-    () => modelOptions.find((m) => m.id === thread.model),
+    () => findModel(modelOptions, thread.model),
     [modelOptions, thread.model]
   );
-  const effortOptions = activeModelObj?.supported_efforts ?? currentProvider?.supported_efforts ?? DEFAULT_EFFORTS;
-  const activeProfile = currentProvider?.profiles?.[orchestratorSettings.mode];
+  const effortOptions = activeModelObj ? reasoningOptions(currentProvider, activeModelObj) : [];
+  const activeProfile = currentProvider && profileForMode(currentProvider, orchestratorSettings.mode, orchestratorSettings.model_profiles);
 
   const workflowMode: ChatWorkflowMode = thread.orchestrator_enabled
     ? "orchestrator"
@@ -367,10 +295,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   const webSearchEnabled = thread.web_search_enabled ?? true;
   const browserEnabled = thread.browser_enabled ?? true;
-  const activeEffort = effortOptions.includes(thread.effort)
-    ? thread.effort
-    : activeModelObj?.default_effort ?? effortOptions[0];
-  const activeEffortLabel = activeEffort ? EFFORT_LABELS[activeEffort] ?? activeEffort : "";
+  const activeEffort = selectedEffort(effortOptions, activeModelObj, thread.effort, thread.model);
+  const activeEffortLabel = effortLabel(activeEffort);
   const modelSpeeds = activeModelObj?.service_tiers ?? [];
   const speedOptions = modelSpeeds.some((tier) => tier.id === DEFAULT_SPEED.id)
     ? modelSpeeds
@@ -386,7 +312,7 @@ export const ChatComposer = memo(function ChatComposer({
     await onUpdateThread({
       provider: nextProvId,
       model: firstModel?.id ?? prov?.models.planner ?? "",
-      effort: firstModel?.default_effort ?? "xhigh",
+      effort: firstModel ? selectedEffort(reasoningOptions(prov, firstModel), firstModel) : "xhigh",
       service_tier: "",
     });
   };
@@ -836,7 +762,7 @@ export const ChatComposer = memo(function ChatComposer({
                           : orchestratorSettings.mode === "eco"
                           ? "Eco"
                           : "Padrão"}
-                        {activeProfile
+                        {activeProfile?.planner && activeProfile.executor
                           ? ` · ${shortModel(activeProfile.planner.model)} → ${shortModel(
                               activeProfile.executor.model
                             )}`
@@ -925,7 +851,8 @@ export const ChatComposer = memo(function ChatComposer({
                           {/* Model List */}
                           <div className="max-h-[min(13rem,34dvh)] space-y-0.5 overflow-y-auto pr-0.5">
                             {modelOptions.map((m) => {
-                              const isSelected = m.id === thread.model;
+                              const isSelected = m.id === activeModelObj?.id;
+                              const effort = isSelected ? activeEffort : selectedEffort(reasoningOptions(currentProvider, m), m);
                               return (
                                 <button
                                   key={m.id}
@@ -934,8 +861,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   onClick={() => {
                                     if (isSelected) return;
                                     void onUpdateThread({
-                                      model: m.id,
-                                      effort: m.default_effort ?? thread.effort,
+                                      ...modelChoice(m, effort),
                                       service_tier: "",
                                     });
                                   }}
@@ -949,9 +875,9 @@ export const ChatComposer = memo(function ChatComposer({
                                     {cleanModelDisplayName(m.label)}
                                   </span>
                                   <span className="flex items-center gap-1.5 shrink-0">
-                                    {(!m.supported_efforts || m.supported_efforts.length > 0) && m.default_effort && (
+                                    {effort && (
                                       <span className="rounded-md bg-abyss/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                                        {m.default_effort}
+                                        {effort}
                                       </span>
                                     )}
                                     {isSelected && (
@@ -967,10 +893,10 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="mt-2 space-y-2 border-t border-tide-light/10 px-1 pt-2">
                               {effortOptions.length > 0 && (
                                 <ReasoningSlider
-                                  key={`${thread.id}:${thread.provider}:${thread.model}:${effortOptions.join(",")}`}
+                                  key={`${thread.id}:${thread.provider}:${activeModelObj?.id ?? thread.model}:${effortOptions.join(",")}`}
                                   options={effortOptions}
-                                  effort={activeEffort ?? effortOptions[0]}
-                                  onCommit={(effort) => onUpdateThread({ effort })}
+                                  effort={activeEffort}
+                                  onCommit={(effort) => onUpdateThread(activeModelObj ? modelChoice(activeModelObj, effort) : { effort })}
                                 />
                               )}
                               {speedOptions.length > 1 && (

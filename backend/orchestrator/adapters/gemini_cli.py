@@ -7,14 +7,44 @@ and cleanly falls back to `@google/gemini-cli` (`gemini.cmd`) when `agy` is abse
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 from pathlib import Path
+from typing import Any
 
-from backend.orchestrator.adapters.base import BaseCLIAdapter
+from backend.orchestrator.adapters.base import BaseCLIAdapter, build_sanitized_env
 from backend.scripts.register_stack import (
     resolve_agy_executable,
     resolve_executable,
     resolve_npm_tool_executable,
 )
+
+AGY_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _group_models(entries: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+    families: dict[str, dict[str, Any]] = {}
+    for model, label in entries:
+        family, _, effort = model.rpartition("-")
+        is_variant = effort in AGY_EFFORTS
+        name = re.sub(r"\s*\((?:Low|Medium|High|XHigh|Max)\)$", "", label, flags=re.I) if is_variant else label
+        option = families.setdefault(
+            family if is_variant else model,
+            {"id": model, "label": name, "effort_models": {}},
+        )
+        if is_variant:
+            option["effort_models"][effort] = model
+
+    catalog = {}
+    for option in families.values():
+        variants = option["effort_models"]
+        levels = [effort for effort in AGY_EFFORTS if effort in variants]
+        option["supported_efforts"] = levels
+        if levels:
+            default = "medium" if "medium" in variants else levels[0]
+            option.update(id=variants[default], default_effort=default)
+        catalog[option["id"]] = option
+    return catalog
 
 
 class GeminiCLIAdapter(BaseCLIAdapter):
@@ -33,6 +63,30 @@ class GeminiCLIAdapter(BaseCLIAdapter):
     @staticmethod
     def _is_agy_binary(executable: str) -> bool:
         return Path(executable).stem.lower() == "agy"
+
+    def _discover_models(self, executable: str) -> dict[str, dict[str, Any]]:
+        if not self._is_agy_binary(executable):
+            return {}
+        try:
+            proc = subprocess.run(
+                [executable, "models"], capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=8, env=build_sanitized_env(), check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        entries = []
+        for line in proc.stdout.splitlines():
+            model, _, label = line.partition("\t")
+            if model.strip() and label.strip():
+                entries.append((model.strip(), label.strip()))
+        return _group_models(entries)
+
+    def _configured_models(self, executable: str | None) -> dict[str, dict[str, Any]]:
+        entries = super()._configured_models(executable)
+        if executable and not self._is_agy_binary(executable):
+            fallback = set(self.config.get("fallback_models", {}).values())
+            entries = {model: option for model, option in entries.items() if model in fallback}
+        return _group_models([(model, option["label"]) for model, option in entries.items()])
 
     def uses_stdin_prompt(self, executable: str) -> bool:
         # `agy.exe` is a native Go binary where `--print=<prompt>` carries the prompt directly
@@ -157,7 +211,7 @@ class GeminiCLIAdapter(BaseCLIAdapter):
                 cmd.extend(["--add-dir", d])
             if mapped_model:
                 cmd.extend(["--model", mapped_model])
-            if effort in {"low", "medium", "high", "xhigh", "max"}:
+            if effort in AGY_EFFORTS:
                 cmd.extend(["--effort", effort])
             safe_prompt = prompt if len(prompt) <= 24000 else prompt[:24000]
             cmd.append(f"--print={safe_prompt}")

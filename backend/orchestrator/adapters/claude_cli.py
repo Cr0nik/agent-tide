@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from backend.orchestrator.adapters.base import BaseCLIAdapter, build_sanitized_env
 from backend.scripts.register_stack import resolve_executable
@@ -41,6 +42,54 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
             return False, (proc.stderr or raw or "Não autenticado.").strip()
         except Exception as exc:
             return False, f"Falha ao verificar auth do Claude: {exc}"
+
+    def _discover_models(self, executable: str) -> dict[str, dict[str, Any]]:
+        request = {
+            "type": "control_request", "request_id": "agent-tide-models",
+            "request": {"subtype": "initialize"},
+        }
+        try:
+            proc = subprocess.run(
+                [executable, "-p", "--verbose", "--input-format", "stream-json", "--output-format",
+                 "stream-json", "--no-session-persistence", "--permission-mode", "plan", "--tools", "",
+                 "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                 "--settings", '{"disableAllHooks":true}'],
+                input=json.dumps(request) + "\n", capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=8, env=build_sanitized_env(), check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        for line in proc.stdout.splitlines():
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            response = message.get("response") if isinstance(message, dict) else None
+            if not isinstance(response, dict) or response.get("request_id") != request["request_id"]:
+                continue
+            result = response.get("response")
+            if response.get("subtype") == "success" and isinstance(result, dict):
+                models = result.get("models")
+                return self._model_options(models) if isinstance(models, list) else {}
+        return {}
+
+    def _model_options(self, models: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        configured = self._configured_models(None)
+        catalog = {}
+        for model in models:
+            if not isinstance(model, dict) or not isinstance(model.get("value"), str):
+                continue
+            model_id = model["value"]
+            option = {"id": model_id, "label": model.get("displayName") or model_id}
+            known = configured.get(model_id, {})
+            levels = model.get("supportedEffortLevels", known.get("supported_efforts"))
+            if levels is not None or model.get("supportsEffort") is False:
+                option["supported_efforts"] = levels or []
+            if levels:
+                default = known.get("default_effort", "medium")
+                option["default_effort"] = default if default in levels else levels[0]
+            catalog[model_id] = option
+        return catalog
 
     def build_command(
         self,

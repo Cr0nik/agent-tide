@@ -159,6 +159,17 @@ body,
   to { background-position: 100% 50%; }
 }
 
+.reasoning-slider-track-top {
+  border-color: #fbbf2480;
+  box-shadow: 0 0 15px #f59e0b55;
+}
+
+.reasoning-slider-fill-top {
+  background-image: linear-gradient(110deg, #7c3aed 10%, #d946ef 37%, #fcd34d 49%, #fb923c 58%, #8b5cf6 83%);
+  background-size: 230% 100%;
+  animation-duration: 1.8s;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-wave-slow,
   .animate-wave-med,

@@ -398,6 +398,7 @@ class ChatService:
         default_model, default_effort = adapter.resolve_profile(settings["mode"], "planner")
         use_model = model or thread["model"] or default_model
         use_effort = effort or thread["effort"] or default_effort
+        use_model, use_effort = adapter.resolve_model_choice(use_model, use_effort)
         service_tier = ""
         if isinstance(adapter, CodexCLIAdapter) and not use_orch:
             same_model = use_model == thread["model"] and use_provider == thread["provider"]

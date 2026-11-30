@@ -162,6 +162,25 @@ class BaseCLIAdapter(ABC):
     def __init__(self, config: dict[str, Any], home_dir: Path | None = None) -> None:
         self.config = config
         self.home_dir = Path(home_dir) if home_dir else get_user_home()
+        self._model_catalog: dict[str, dict[str, Any]] = {}
+
+    def _discover_models(self, executable: str) -> dict[str, dict[str, Any]]:
+        return {}
+
+    def _configured_models(self, executable: str | None) -> dict[str, dict[str, Any]]:
+        return {option["id"]: option for option in self.config.get("available_models", [])}
+
+    def resolve_model_choice(self, model: str, effort: str) -> tuple[str, str]:
+        option = self._model_catalog.get(model)
+        if option is None or "supported_efforts" not in option:
+            return model, effort
+        levels = option["supported_efforts"]
+        variants = option.get("effort_models", {})
+        if effort not in levels:
+            default = option.get("default_effort")
+            fallback = default if default in levels else next(iter(levels), "")
+            effort = next((level for level, variant in variants.items() if variant == model), fallback)
+        return variants.get(effort, model), effort
 
     def get_model(self, tier: str) -> str:
         models = self.config.get("models") or {}
@@ -282,6 +301,14 @@ class BaseCLIAdapter(ABC):
     def preflight(self) -> PreflightResult:
         exe = self.resolve_binary()
         economy = self.economy_checklist()
+        authed, reason = self.check_auth(exe) if exe else (False, "CLI não instalado no PATH.")
+        catalog = self._discover_models(exe) if exe and authed else {}
+        catalog = catalog or self._configured_models(exe)
+        self._model_catalog = {
+            model: option
+            for option in catalog.values()
+            for model in (option["id"], *option.get("effort_models", {}).values())
+        }
         base_kwargs = dict(
             provider=self.provider_name,
             display_name=self.config.get("display_name", self.provider_name),
@@ -294,7 +321,7 @@ class BaseCLIAdapter(ABC):
             models=self.config.get("models", {}),
             efforts=self.config.get("efforts", {}),
             profiles=self.config.get("profiles", {}),
-            available_models=self.config.get("available_models", []),
+            available_models=list(catalog.values()),
             supported_efforts=self.config.get("supported_efforts", ["low", "medium", "high", "xhigh"]),
         )
         if not exe:
@@ -302,11 +329,10 @@ class BaseCLIAdapter(ABC):
                 installed=False,
                 authenticated=False,
                 status="not_installed",
-                reason="CLI não instalado no PATH.",
+                reason=reason,
                 **base_kwargs,
             )
 
-        authed, reason = self.check_auth(exe)
         return PreflightResult(
             installed=True,
             authenticated=authed,
@@ -327,7 +353,7 @@ class BaseCLIAdapter(ABC):
         db_path: Path | None = None,
         timeout: int = 300,
         model_override: str = "",
-        effort_override: str = "",
+        effort_override: str | None = None,
         session_id: str = "",
         lightweight_chat: bool = False,
         allow_web_search: bool = False,
@@ -339,7 +365,8 @@ class BaseCLIAdapter(ABC):
     ) -> AdapterResult:
         exe = self.resolve_binary()
         model = model_override or self.get_model(model_tier)
-        effort = effort_override or self.get_effort(model_tier)
+        effort = self.get_effort(model_tier) if effort_override is None else effort_override
+        model, effort = self.resolve_model_choice(model, effort)
         if not exe:
             return AdapterResult(
                 ok=False,

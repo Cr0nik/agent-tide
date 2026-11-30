@@ -24,15 +24,19 @@ export interface ModelOption {
   label: string;
   default_effort?: string;
   supported_efforts?: string[];
+  effort_models?: Record<string, string>;
   service_tiers?: { id: string; label: string; description?: string }[];
   default_service_tier?: string | null;
 }
 
-export interface ProfileSpec {
-  planner: { model: string; effort: string };
-  executor: { model: string; effort: string };
-  escalation: { model: string; effort: string };
+export interface ProfileChoice {
+  model: string;
+  effort: string;
 }
+
+export type ProfileRole = "planner" | "executor" | "escalation";
+export type ProfileSpec = Record<ProfileRole, ProfileChoice>;
+export type ModelProfiles = Record<string, Partial<Record<ExecutionMode, Partial<ProfileSpec>>>>;
 
 export type QuotaStatus =
   | "fresh"
@@ -150,6 +154,7 @@ export interface OrchestratorSettings {
   dry_run: boolean;
   default_project_dir: string;
   provider_order: string[];
+  model_profiles: ModelProfiles;
 }
 
 export interface ProviderInfo {

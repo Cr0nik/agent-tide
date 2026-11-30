@@ -12,7 +12,6 @@ from typing import Any
 from backend.orchestrator.adapters.base import (
     AdapterResult,
     BaseCLIAdapter,
-    PreflightResult,
     build_sanitized_env,
     compress_stdout,
 )
@@ -26,10 +25,6 @@ from backend.scripts.register_stack import (
 
 class CodexCLIAdapter(BaseCLIAdapter):
     provider_name = "codex"
-
-    def __init__(self, config: dict[str, Any], home_dir: Path | None = None) -> None:
-        super().__init__(config, home_dir)
-        self._model_catalog: dict[str, dict[str, Any]] = {}
 
     def resolve_binary(self) -> str | None:
         return resolve_codex_executable(self.home_dir)
@@ -58,16 +53,6 @@ class CodexCLIAdapter(BaseCLIAdapter):
             return False, "Aguardando login OAuth: execute `codex login` (ou `codex login --device-auth`)."
         except Exception as exc:
             return False, f"Falha ao verificar auth do Codex: {exc}"
-
-    def preflight(self) -> PreflightResult:
-        result = super().preflight()
-        catalog = {}
-        if result.executable and result.authenticated:
-            catalog = self._discover_models(result.executable)
-        self._model_catalog = catalog
-        if catalog:
-            result.available_models = list(catalog.values())
-        return result
 
     def _discover_models(self, executable: str) -> dict[str, dict[str, Any]]:
         models: dict[str, dict[str, Any]] = {}
@@ -100,9 +85,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
         option = self._model_catalog.get(model)
         if option is None:
             return effort, ""
-        if effort not in option["supported_efforts"]:
-            effort = option["default_effort"]
-        tiers = {tier["id"] for tier in option["service_tiers"]}
+        _, effort = self.resolve_model_choice(model, effort)
+        tiers = {tier["id"] for tier in option.get("service_tiers", [])}
         if not tiers:
             return effort, ""
         if service_tier not in tiers and service_tier != "default":
@@ -219,7 +203,7 @@ class CodexCLIAdapter(BaseCLIAdapter):
         db_path: Path | None = None,
         timeout: int = 300,
         model_override: str = "",
-        effort_override: str = "",
+        effort_override: str | None = None,
         session_id: str = "",
         lightweight_chat: bool = False,
         allow_web_search: bool = False,

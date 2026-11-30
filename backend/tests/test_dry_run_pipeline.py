@@ -5,7 +5,11 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
 from backend.db.store import StateStore
 from backend.orchestrator.adapters.mock_cli import MockCLIAdapter
 from backend.orchestrator.engine import OrchestratorEngine
@@ -33,6 +37,24 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
         mock_adapter=MockCLIAdapter(),
         dry_run_step_delay_s=0.0,
     )
+    client = TestClient(create_app(store=store, engine=engine))
+    settings_path = "/api/settings/orchestrator"
+    gemini_eco = {
+        "planner": {"model": "gemini-4-carbon-high", "effort": "high"},
+        "executor": {"model": "gemini-3.8-flash-low", "effort": "low"},
+        "escalation": {"model": "gemini-4-hydrogen-xhigh", "effort": "xhigh"},
+    }
+    claude_eco = {
+        "planner": {"model": "fable", "effort": "max"},
+        "executor": {"model": "opus[1m]", "effort": "high"},
+    }
+    assert client.put(settings_path, json={"model_profiles": {"gemini": {"eco": gemini_eco}}}).is_success
+    assert client.put(settings_path, json={"model_profiles": {"claude": {"eco": claude_eco}}}).is_success
+    saved = OrchestratorEngine(store=store).get_orchestrator_settings()["model_profiles"]
+    assert saved == {"gemini": {"eco": gemini_eco}, "claude": {"eco": claude_eco}}
+    assert engine.resolve_run_profile("gemini", "standard", "planner") == ("gemini-4-neon-xhigh", "xhigh")
+    engine.mock_adapter.simulate_plan = Mock(wraps=engine.mock_adapter.simulate_plan)
+    engine.mock_adapter.simulate_cross_review = Mock(wraps=engine.mock_adapter.simulate_cross_review)
 
     # 1. Create run & Plan (with Critique Gate + Adversarial Cross-Review)
     run = store.create_run(
@@ -46,6 +68,8 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
     planned = engine.run_plan(run["id"])
     assert planned["run"]["status"] == "awaiting_approval"
     assert len(planned["checkpoints"]) == 3
+    assert engine.mock_adapter.simulate_plan.call_args.kwargs["model"] == "gemini-4-carbon-high (high)"
+    assert engine.mock_adapter.simulate_cross_review.call_args.kwargs["model"] == "fable"
 
     # Verify [NÃO VERIFICADO] items and Cross-Review objection persisted
     kinds = {c["kind"] for c in planned["critiques"]}
@@ -62,9 +86,11 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
     cp1, cp2, cp3 = mid["checkpoints"]
     assert cp1["status"] == "completed"
     assert cp1["model_tier"] == "escalation"
+    assert cp1["model_name"] == "gemini-4-hydrogen-xhigh · xhigh"
     assert cp1["attempts"] == 2  # 2 recorded failures before attempt 3 succeeded
     assert cp1["commit_sha"] != ""
     assert cp2["status"] == "paused_flaw"
+    assert cp2["model_name"] == "gemini-3.8-flash-low · low"
     assert any(c["kind"] == "premise_flaw" and c["status"] == "open" for c in mid["critiques"])
 
     # 3. Human resolves premise flaw -> Checkpoint #2 completes -> Checkpoint #3 hits 429 on gemini
@@ -80,6 +106,7 @@ def test_full_dry_run_pipeline_with_escalation_flaw_and_429_failover(tmp_path: P
     # Verify 429 failover rotated active provider from gemini -> claude
     assert final["run"]["active_provider"] == "claude"
     assert final["checkpoints"][2]["provider"] == "claude"
+    assert final["checkpoints"][2]["model_name"] == "opus[1m] · high"
     assert final["checkpoints"][2]["stash_ref"] != ""
 
     # Verify 5h cooldown is active on gemini

@@ -4,6 +4,7 @@ import { ChatWorkspace } from "./components/ChatWorkspace";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
+import { profileForMode } from "./modelOptions";
 
 const CustomizationsView = lazy(() =>
   import("./components/CustomizationsView").then((m) => ({ default: m.CustomizationsView }))
@@ -36,6 +37,7 @@ const DEFAULT_SETTINGS: OrchestratorSettings = {
   dry_run: true,
   default_project_dir: "",
   provider_order: ["gemini", "claude", "codex"],
+  model_profiles: {},
 };
 
 const DEFAULT_APP_SETTINGS: AppUserSettings = {
@@ -81,6 +83,7 @@ export default function App() {
 
   const activeChatRef = useRef<ChatSnapshot | null>(null);
   const pendingChatUpdate = useRef<Promise<ChatSnapshot> | null>(null);
+  const pendingSettingsUpdate = useRef<Promise<unknown>>(Promise.resolve());
   activeChatRef.current = activeChat;
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChat?.thread.id ?? null;
@@ -370,8 +373,15 @@ export default function App() {
 
   // ---- Global Orchestrator Settings & Providers ----
   const handleUpdateSettings = useCallback(async (patch: Partial<OrchestratorSettings>) => {
-    const updated = await api.updateOrchestratorSettings(patch);
-    setSettings(updated);
+    const request = pendingSettingsUpdate.current
+      .catch(() => undefined)
+      .then(() => api.updateOrchestratorSettings(patch));
+    pendingSettingsUpdate.current = request;
+    try {
+      setSettings(await request);
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : "Erro ao salvar o perfil do orquestrador.");
+    }
   }, []);
 
   const handleReorder = useCallback(async (nextOrder: string[]) => {
@@ -918,6 +928,7 @@ export default function App() {
       <SubscriptionDrawer
         provider={inspectedProvider}
         activeMode={settings.mode}
+        activeProfile={inspectedProvider ? profileForMode(inspectedProvider, settings.mode, settings.model_profiles) : undefined}
         onClose={handleCloseDrawer}
         onRevalidate={handleRevalidate}
         onRefreshUsage={handleRefreshUsage}

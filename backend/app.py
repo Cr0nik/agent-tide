@@ -165,6 +165,7 @@ def create_app(
             cross_review=body.cross_review,
             dry_run=body.dry_run,
             default_project_dir=body.default_project_dir,
+            model_profiles=body.model_dump(exclude_none=True).get("model_profiles"),
         )
 
     @app.get("/api/usage/summary")

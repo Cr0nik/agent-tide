@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -169,11 +169,20 @@ class AppSettingsUpdateRequest(BaseModel):
     default_dry_run: bool | None = None
 
 
+class ModelProfileChoice(BaseModel):
+    model: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-\[\]]*$")
+    effort: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]*$")
+
+
 class OrchestratorSettingsRequest(BaseModel):
     mode: str | None = Field(default=None, pattern="^(eco|standard|power)$")
     cross_review: bool | None = None
     dry_run: bool | None = None
     default_project_dir: str | None = None
+    model_profiles: dict[
+        Literal["gemini", "claude", "codex"],
+        dict[Literal["eco", "standard", "power"], dict[Literal["planner", "executor", "escalation"], ModelProfileChoice]],
+    ] | None = None
 
 
 class PromoteChatRequest(BaseModel):

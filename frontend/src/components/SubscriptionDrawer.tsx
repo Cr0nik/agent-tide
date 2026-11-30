@@ -16,6 +16,7 @@ import {
 import type {
   EconomyItemStatus,
   ExecutionMode,
+  ProfileSpec,
   ProviderInfo,
   QuotaWindow,
 } from "../types";
@@ -25,6 +26,7 @@ const CALM_SPRING = { type: "spring" as const, stiffness: 140, damping: 26, mass
 interface SubscriptionDrawerProps {
   provider: ProviderInfo | null;
   activeMode: ExecutionMode;
+  activeProfile?: Partial<ProfileSpec>;
   onClose: () => void;
   onRevalidate: (provider?: string, fixGeminiOAuth?: boolean) => Promise<void>;
   onRefreshUsage: (provider?: string) => Promise<void>;
@@ -248,6 +250,7 @@ function QuotaWindowCard({
 export const SubscriptionDrawer = memo(function SubscriptionDrawer({
   provider,
   activeMode,
+  activeProfile,
   onClose,
   onRevalidate,
   onRefreshUsage,
@@ -570,7 +573,7 @@ export const SubscriptionDrawer = memo(function SubscriptionDrawer({
             </div>
 
             {/* Active Profile summary */}
-            {provider.profiles?.[activeMode] && (
+            {activeProfile?.planner && activeProfile.executor && (
               <div className="mt-5 rounded-xl border border-tide-light/10 bg-abyss/70 p-3.5 text-xs">
                 <div className="text-[10px] uppercase tracking-wider text-slate-500">
                   Perfil ativo ({activeMode})
@@ -578,16 +581,16 @@ export const SubscriptionDrawer = memo(function SubscriptionDrawer({
                 <div className="mt-1.5 font-mono text-[11px] text-slate-300">
                   Planejador:{" "}
                   <span className="text-tide-glacial">
-                    {provider.profiles[activeMode].planner.model}
+                    {activeProfile.planner.model}
                   </span>{" "}
-                  ({provider.profiles[activeMode].planner.effort})
+                  ({activeProfile.planner.effort})
                 </div>
                 <div className="mt-1 font-mono text-[11px] text-slate-300">
                   Executor:{" "}
                   <span className="text-tide-ready">
-                    {provider.profiles[activeMode].executor.model}
+                    {activeProfile.executor.model}
                   </span>{" "}
-                  ({provider.profiles[activeMode].executor.effort})
+                  ({activeProfile.executor.effort})
                 </div>
               </div>
             )}
