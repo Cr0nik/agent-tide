@@ -475,6 +475,11 @@ class ChatService:
             )
             self.store.update_chat_thread(thread_id, linked_run_id=run["id"])
             run_snap = self.engine.run_plan(run["id"])
+            planner_event = next(
+                (event for event in reversed(run_snap["events"]) if event["event_type"] == "run.planning_started"),
+                None,
+            )
+            planner_details = planner_event["payload"] if planner_event else {}
 
             cp_count = len(run_snap["checkpoints"])
             unverified_count = len(
@@ -494,10 +499,10 @@ class ChatService:
                 thread_id=thread_id,
                 role="assistant",
                 content=reply_text,
-                provider=run_snap["run"].get("active_provider") or use_provider,
-                model=use_model,
-                effort=use_effort,
-                metadata={"orchestrated_run_id": run["id"]},
+                provider=planner_event["provider"] if planner_event else use_provider,
+                model=planner_details.get("model", ""),
+                effort=planner_details.get("effort", ""),
+                metadata={"orchestrated_run_id": run["id"], "planner_attempt": planner_details.get("attempt")},
             )
             self.engine._emit(
                 "chat.message_created",

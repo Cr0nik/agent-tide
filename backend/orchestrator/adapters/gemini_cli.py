@@ -253,20 +253,32 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             cmd.extend(["-m", mapped_model])
         return cmd
 
-    def parse_output(self, stdout: str, stderr: str) -> str:
+    @staticmethod
+    def _print_result(stdout: str) -> dict[str, Any] | None:
         raw = stdout.strip()
-        if not raw:
-            return stderr.strip()
-        # `agy.exe --output-format json` emits JSON with `response` field
-        for candidate in (raw, raw.splitlines()[-1].strip() if raw.splitlines() else ""):
+        for candidate in (raw, raw.rsplit("\n", 1)[-1].strip()):
             if not candidate.startswith("{"):
                 continue
             try:
                 data = json.loads(candidate)
-                if isinstance(data, dict):
-                    resp = data.get("response") or data.get("text") or data.get("result")
-                    if resp:
-                        return str(resp)
-            except Exception:
+            except ValueError:
                 continue
-        return raw
+            if isinstance(data, dict) and any(key in data for key in ("response", "text", "result")):
+                return data
+        return None
+
+    def parse_output(self, stdout: str, stderr: str) -> str:
+        result = self._print_result(stdout)
+        if result is None:
+            return stdout.strip() or stderr.strip()
+        return str(result.get("response") or result.get("text") or result.get("result") or "")
+
+    def extract_denied_actions(self, stdout: str) -> list[str]:
+        result = self._print_result(stdout)
+        actions = result.get("denied_actions") if result is not None else None
+        if not isinstance(actions, list):
+            return []
+        return list(dict.fromkeys(
+            item["action"] for item in actions
+            if isinstance(item, dict) and isinstance(item.get("action"), str) and item["action"]
+        ))

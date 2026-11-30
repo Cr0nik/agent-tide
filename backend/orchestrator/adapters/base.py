@@ -154,6 +154,7 @@ class AdapterResult:
     dirty_partial_file: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
     session_id: str = ""
+    denied_actions: list[str] = field(default_factory=list)
 
 
 class BaseCLIAdapter(ABC):
@@ -244,6 +245,9 @@ class BaseCLIAdapter(ABC):
 
     def parse_output(self, stdout: str, stderr: str) -> str:
         return stdout.strip() or stderr.strip()
+
+    def extract_denied_actions(self, stdout: str) -> list[str]:
+        return []
 
     def extract_session_id(self, stdout: str) -> str:
         import json as _json
@@ -462,4 +466,5 @@ class BaseCLIAdapter(ABC):
             error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {proc.returncode}"),
             usage=self.extract_usage(raw_out),
             session_id=self.extract_session_id(raw_out),
+            denied_actions=self.extract_denied_actions(raw_out) if not parsed.strip() else [],
         )

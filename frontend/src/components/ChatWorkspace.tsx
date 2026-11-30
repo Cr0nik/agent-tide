@@ -243,8 +243,12 @@ const ChatMessageItem = memo(function ChatMessageItem({
           <div className="mt-2.5 flex items-center justify-between gap-4 border-t border-tide-light/10 pt-2">
             <span className="font-mono text-[10px] text-slate-500">
               {m.provider}
-              {m.model ? ` · ${m.model}` : ""}
-              {m.effort ? ` · ${m.effort}` : ""}
+              {(!m.metadata?.orchestrated_run_id || Boolean(m.metadata.planner_attempt)) && (
+                <>
+                  {m.model ? ` · ${m.model}` : ""}
+                  {m.effort ? ` · ${m.effort}` : ""}
+                </>
+              )}
             </span>
             <button
               type="button"

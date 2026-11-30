@@ -371,6 +371,8 @@ class OrchestratorEngine:
             f"mode: {run['mode']}\n\n"
             f"## Tarefa\n{run['goal']}\n"
             f"{extra}\n"
+            "Se uma ferramenta ou leitura for bloqueada, prossiga com o contexto disponível, sem repetir a operação negada. "
+            "Marque o que depender dessa operação como [NÃO VERIFICADO] e entregue o plano em texto.\n"
             "Responda em Markdown estruturado contendo obrigatoriamente:\n"
             "1. `## Resumo`\n"
             "2. `## Crítica & Premissas` (com `### Riscos`, `### Trade-offs` e `### Itens [NÃO VERIFICADO]`)\n"
@@ -424,14 +426,6 @@ class OrchestratorEngine:
             return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
         self.store.update_run(run_id, status="planning", active_provider=planner, last_error="")
-        self._emit(
-            "run.planning_started",
-            run_id=run_id,
-            provider=planner,
-            payload={"dry_run": dry_run, "feedback": feedback},
-        )
-        self._sleep_if_paced()
-
         adapter = self.adapters[planner]
         model, planner_effort = self.resolve_run_profile(planner, run["mode"], "planner")
         gate_error = ""
@@ -441,6 +435,16 @@ class OrchestratorEngine:
 
         # Allow 1 automatic revision if Critique Gate rejects missing `## Crítica & Premissas`
         for attempt in range(1, 3):
+            self._emit(
+                "run.planning_started",
+                run_id=run_id,
+                provider=planner,
+                payload={
+                    "dry_run": dry_run, "feedback": feedback, "attempt": attempt,
+                    "model": model, "effort": planner_effort,
+                },
+            )
+            self._sleep_if_paced()
             if dry_run:
                 res = self.mock_adapter.simulate_plan(
                     run_id=run_id,
@@ -498,6 +502,9 @@ class OrchestratorEngine:
             # Deterministic Critique Gate
             self.store.update_run(run_id, status="critique_gate")
             gate_result = validate_and_parse_plan(plan_output)
+            if not plan_output.strip() and res.denied_actions:
+                blocked = ", ".join(res.denied_actions)
+                gate_result.reasons.append(f"Ações bloqueadas pelo CLI: {blocked}.")
             if gate_result.passed:
                 self._emit(
                     "critique_gate.passed",

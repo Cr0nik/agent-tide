@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
 from backend.db.store import StateStore
 from backend.orchestrator.adapters.base import AdapterResult
 from backend.orchestrator.adapters.mock_cli import MockCLIAdapter
@@ -71,3 +78,51 @@ def test_engine_recovers_after_critique_gate_rejection_revision(tmp_path: Path) 
     event_types = [e["event_type"] for e in snap["events"]]
     assert "critique_gate.rejected" in event_types
     assert "critique_gate.passed" in event_types
+
+
+@pytest.mark.parametrize("retry_succeeds", [False, True])
+def test_empty_gemini_plan_reports_denial_and_invoked_profile(tmp_path: Path, monkeypatch, retry_succeeds: bool) -> None:
+    store = StateStore(db_path=tmp_path / "gemini_plan.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path)
+    engine.update_orchestrator_settings(mode="standard", cross_review=False)
+    monkeypatch.setattr(engine, "_select_provider", lambda *args, **kwargs: "gemini")
+    monkeypatch.setattr(engine.adapters["gemini"], "resolve_binary", lambda: "agy.exe")
+
+    empty = {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "read_file"}]}
+    mock_plan = engine.mock_adapter.simulate_plan(run_id="fixture", provider="gemini", model="fixture", goal="Teste")
+    revised = {"status": "SUCCESS", "response": mock_plan.output_text} if retry_succeeds else empty
+    execute = Mock(side_effect=[
+        subprocess.CompletedProcess([], 0, json.dumps(result), "") for result in (empty, revised)
+    ])
+    monkeypatch.setattr(subprocess, "run", execute)
+
+    client = TestClient(create_app(store=store, engine=engine))
+    thread = client.post("/api/chats", json={
+        "provider": "gemini", "model": "gemini-4-neon-medium", "effort": "medium",
+        "dry_run": False, "orchestrator_enabled": True, "project_dir": str(tmp_path),
+    }).json()["thread"]
+    response = client.post(f"/api/chats/{thread['id']}/messages", json={"content": "Planejar alteração"})
+    assert response.is_success
+    snapshot = response.json()
+    run = snapshot["linked_run"]
+    for invocation in execute.call_args_list:
+        command = invocation.args[0]
+        assert command[command.index("--model") + 1] == "gemini-4-neon-xhigh"
+        assert command[command.index("--effort") + 1] == "xhigh"
+        assert command[command.index("--mode") + 1] == "plan"
+    assert execute.call_count == 2
+    assert "Ações bloqueadas pelo CLI: read_file." in execute.call_args.args[0][-1]
+
+    message = snapshot["messages"][-1]
+    assert (message["model"], message["effort"]) == ("gemini-4-neon-xhigh", "xhigh")
+    assert message["metadata"]["planner_attempt"] == 2
+    assert snapshot["thread"]["effort"] == "medium"
+    if retry_succeeds:
+        assert run["run"]["status"] == "awaiting_approval"
+        assert run["checkpoints"]
+    else:
+        assert run["run"]["status"] == "failed"
+        assert run["run"]["plan_markdown"] == ""
+        assert "Saída do Planejador está vazia." in message["content"]
+        assert "read_file" in message["content"]
+        assert not run["checkpoints"]
