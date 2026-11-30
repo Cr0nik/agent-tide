@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-  Activity,
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
@@ -30,12 +29,6 @@ interface SubscriptionDrawerProps {
   onRevalidate: (provider?: string, fixGeminiOAuth?: boolean) => Promise<void>;
   onRefreshUsage: (provider?: string) => Promise<void>;
   onUnlock: (provider: string) => Promise<void>;
-}
-
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
 }
 
 function formatDuration(seconds: number): string {
@@ -519,53 +512,6 @@ export function SubscriptionDrawer({
                   A marca branca na barra indica o tempo restante do ciclo: barra à direita da marca significa folga; à esquerda, consumo acima do ritmo linear.
                 </p>
               )}
-            </div>
-
-            {/* Local Agent Tide Telemetry (5h / 7d) */}
-            <div className="mt-4 rounded-2xl border border-tide-light/10 bg-elevated/45 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-300">
-                  <Activity className="h-3.5 w-3.5 text-tide-light" />
-                  Telemetria Local (Agent Tide)
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="rounded-xl bg-abyss/70 border border-tide-light/10 p-3">
-                  <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                    Janela 5 horas
-                  </div>
-                  <div className="mt-1 text-base font-semibold text-slate-100">
-                    {provider.usage?.window_5h_calls ?? 0}{" "}
-                    <span className="text-xs font-normal text-slate-400">chamadas</span>
-                  </div>
-                  <div className="font-mono text-[10px] text-tide-light mt-0.5">
-                    {formatTokens(provider.usage?.window_5h_tokens ?? 0)} tokens
-                    {(provider.usage?.window_5h_cache_tokens ?? 0) > 0 && (
-                      <span className="text-tide-ready">
-                        {" "}· {formatTokens(provider.usage?.window_5h_cache_tokens ?? 0)} cache
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-abyss/70 border border-tide-light/10 p-3">
-                  <div className="text-[10px] uppercase tracking-wider text-slate-500">
-                    Últimos 7 dias
-                  </div>
-                  <div className="mt-1 text-base font-semibold text-slate-100">
-                    {provider.usage?.window_7d_calls ?? 0}{" "}
-                    <span className="text-xs font-normal text-slate-400">chamadas</span>
-                  </div>
-                  <div className="font-mono text-[10px] text-slate-400 mt-0.5">
-                    {formatTokens(provider.usage?.window_7d_tokens ?? 0)} tokens
-                    {(provider.usage?.window_7d_cache_tokens ?? 0) > 0 && (
-                      <span className="text-tide-ready">
-                        {" "}· {formatTokens(provider.usage?.window_7d_cache_tokens ?? 0)} cache
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
             </div>
 
             {/* OAuth Activation Guide (zero API keys!) */}

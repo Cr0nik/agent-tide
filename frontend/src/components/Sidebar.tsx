@@ -89,12 +89,6 @@ function quotaToneClass(remainingPct: number): { text: string; bar: string } {
   return { text: "text-tide-ready", bar: "bg-tide-ready" };
 }
 
-function formatCompactTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
-}
-
 function formatRelativeTime(iso: string): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
   if (diffSec < 60) return "agora";
@@ -727,9 +721,7 @@ export function Sidebar({
               Uso das Assinaturas
             </span>
             <div className="flex items-center gap-1.5">
-              <span className="text-[10px] text-slate-500">
-                {providers.some((p) => p.usage?.official_quota_verified) ? "real" : "5h / 7d"}
-              </span>
+              <span className="text-[10px] text-slate-500">cota real</span>
               <button
                 type="button"
                 disabled={refreshingUsage}
@@ -753,9 +745,6 @@ export function Sidebar({
           <div className="space-y-1.5">
             {providers.map((p) => {
               const liveSec = getLiveSeconds(p);
-              const calls5h = p.usage?.window_5h_calls ?? 0;
-              const tokens5h = p.usage?.window_5h_tokens ?? 0;
-              const sim5h = p.usage?.window_5h_sim_calls ?? 0;
               const isCooldown = p.status === "cooldown" && liveSec > 0;
               const isReady = p.status === "ready" || p.status === "active";
 
@@ -827,11 +816,11 @@ export function Sidebar({
                       <span className="text-[10px] text-tide-amber shrink-0">Renovar OAuth</span>
                     ) : !p.authenticated || quota?.status === "auth_required" ? (
                       <span className="text-[10px] text-tide-amber shrink-0">Fazer login</span>
+                    ) : quota?.status === "rate_limited" ? (
+                      <span className="text-[10px] text-tide-amber shrink-0">Rate limit</span>
                     ) : (
-                      <span className="font-mono text-[10px] text-slate-400 shrink-0">
-                        {calls5h} {calls5h === 1 ? "uso" : "usos"}
-                        {tokens5h > 0 ? ` · ${formatCompactTokens(tokens5h)}` : ""}
-                        {calls5h === 0 && sim5h > 0 ? ` (${sim5h} sim)` : ""}
+                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                        Indisponível
                       </span>
                     )}
                   </div>

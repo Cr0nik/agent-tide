@@ -1860,7 +1860,7 @@ class QuotaService:
         return self._failure_snapshot(
             "gemini",
             status="unavailable",
-            error="Antigravity CLI (agy) não instalado — usando telemetria local",
+            error="Antigravity CLI (agy) não instalado",
             sources_tried=sources_tried,
         )
 

@@ -521,8 +521,27 @@ export function ChatWorkspace({
                 }`}
               />
               <span>{currentProvider.display_name}</span>
-              <span className="font-mono text-[10px] text-slate-500">
-                {currentProvider.usage?.window_5h_calls ?? 0} usos/5h
+              <span
+                className={`font-mono text-[10px] ${
+                  currentProvider.usage?.quota?.primary_percent_remaining != null
+                    ? currentProvider.usage.quota.primary_percent_remaining <= 15
+                      ? "text-rose-400"
+                      : currentProvider.usage.quota.primary_percent_remaining <= 35
+                      ? "text-tide-amber"
+                      : "text-tide-ready"
+                    : "text-slate-500"
+                }`}
+              >
+                {currentProvider.usage?.quota?.primary_percent_remaining != null
+                  ? `${Math.round(currentProvider.usage.quota.primary_percent_remaining)}% livre${
+                      currentProvider.usage.quota.stale ? " (cache)" : ""
+                    }`
+                  : currentProvider.usage?.quota?.auth_status === "expired_refreshable"
+                  ? "Renovar OAuth"
+                  : !currentProvider.authenticated ||
+                    currentProvider.usage?.quota?.status === "auth_required"
+                  ? "Fazer login"
+                  : "Cota indisponível"}
               </span>
             </button>
           )}

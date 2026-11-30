@@ -616,17 +616,7 @@ def create_app(
                             dry_run=False,
                         )
                     u = item.get("usage") or {}
-                    state_store.record_usage(
-                        provider="gemini",
-                        model="gemini-4-neon-high",
-                        effort="high",
-                        kind="chat",
-                        input_tokens=u.get("input_tokens", 0),
-                        output_tokens=u.get("output_tokens", 0),
-                        cache_read_tokens=u.get("cache_read_tokens", 0),
-                        total_tokens=u.get("total_tokens", 0),
-                        dry_run=False,
-                    )
+                    orch.quota.invalidate("gemini")
                     state_store.add_chat_message(
                         thread_id=body.thread_id,
                         role="assistant",

@@ -522,6 +522,8 @@ def test_api_usage_refresh_and_providers_expose_real_quota(tmp_path: Path) -> No
     assert gem_usage["official_quota_verified"] is True
     assert gem_usage["quota"]["primary_percent_remaining"] == 62.0
     assert gem_usage["quota"]["status"] == "fresh"
+    assert "window_5h_calls" not in gem_usage
+    assert "window_7d_calls" not in gem_usage
 
     # Claude & Codex truthfully report auth_required in empty test home
     assert by_name["claude"]["usage"]["official_quota_verified"] is False

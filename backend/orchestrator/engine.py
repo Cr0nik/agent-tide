@@ -205,14 +205,16 @@ class OrchestratorEngine:
             pf["cooldown_until"] = cd["cooldown_until"]
             pf["remaining_seconds"] = cd["remaining_seconds"]
             pf["cooldown_reason"] = cd["reason"]
-            usage = self.store.get_usage_summary(pname)
             if include_quota and pname in quotas:
                 qsnap = quotas[pname]
-                usage["quota"] = qsnap
-                usage["official_quota_verified"] = bool(
-                    qsnap.get("status") == "fresh" and qsnap.get("windows")
-                )
-            pf["usage"] = usage
+                pf["usage"] = {
+                    "official_quota_verified": bool(
+                        qsnap.get("status") == "fresh" and qsnap.get("windows")
+                    ),
+                    "quota": qsnap,
+                }
+            else:
+                pf["usage"] = {"official_quota_verified": False}
             items.append(pf)
         return items
 
@@ -445,17 +447,6 @@ class OrchestratorEngine:
 
             plan_output = res.output_text
             plan_decisions = res.decisions
-            self.store.record_usage(
-                provider=planner,
-                model=model,
-                effort=planner_effort,
-                kind="plan",
-                input_tokens=res.usage.get("input_tokens", 0),
-                output_tokens=res.usage.get("output_tokens", 0),
-                cache_read_tokens=res.usage.get("cache_read_tokens", 0),
-                total_tokens=res.usage.get("total_tokens", 0),
-                dry_run=dry_run,
-            )
             if not dry_run:
                 self.quota.invalidate(planner)
 
@@ -927,18 +918,7 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 continue
 
-            # Case D: Success -> record usage, log decisions, clean checkpoint git commit, save_checkpoint
-            self.store.record_usage(
-                provider=active,
-                model=model,
-                effort=exec_effort,
-                kind="checkpoint",
-                input_tokens=res.usage.get("input_tokens", 0),
-                output_tokens=res.usage.get("output_tokens", 0),
-                cache_read_tokens=res.usage.get("cache_read_tokens", 0),
-                total_tokens=res.usage.get("total_tokens", 0),
-                dry_run=dry_run,
-            )
+            # Case D: Success -> refresh quota cache, log decisions, clean checkpoint git commit, save_checkpoint
             if not dry_run:
                 self.quota.invalidate(active)
             for dec in res.decisions:

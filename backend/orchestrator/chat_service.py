@@ -303,17 +303,6 @@ class ChatService:
                 reply_text = res.output_text or "(sem saída textual)"
                 reply_meta = {"dry_run": False, "exit_code": res.exit_code, "usage": usage_tokens}
 
-        self.store.record_usage(
-            provider=use_provider,
-            model=use_model,
-            effort=use_effort,
-            kind="chat",
-            input_tokens=usage_tokens.get("input_tokens", 0),
-            output_tokens=usage_tokens.get("output_tokens", 0),
-            cache_read_tokens=usage_tokens.get("cache_read_tokens", 0),
-            total_tokens=usage_tokens.get("total_tokens", 0),
-            dry_run=bool(use_dry),
-        )
         if not use_dry:
             self.engine.quota.invalidate(use_provider)
 

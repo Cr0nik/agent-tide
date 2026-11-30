@@ -136,15 +136,6 @@ export interface ProviderQuotaSnapshot {
 }
 
 export interface ProviderUsage {
-  window_5h_calls: number;
-  window_5h_tokens: number;
-  window_5h_cache_tokens?: number;
-  window_7d_calls: number;
-  window_7d_tokens: number;
-  window_7d_cache_tokens?: number;
-  window_5h_sim_calls: number;
-  last_model: string;
-  last_used_at: string | null;
   official_quota_verified: boolean;
   quota?: ProviderQuotaSnapshot;
 }
