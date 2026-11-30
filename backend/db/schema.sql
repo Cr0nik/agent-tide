@@ -121,11 +121,13 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     cli_session_id TEXT DEFAULT '',
     linked_run_id TEXT DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
+    color TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(pinned DESC, sort_order ASC, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     id TEXT PRIMARY KEY,

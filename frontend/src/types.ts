@@ -211,6 +211,8 @@ export interface ChatThread {
   orchestrator_enabled: boolean;
   linked_run_id: string;
   pinned: boolean;
+  color?: string;
+  sort_order?: number;
   message_count?: number;
   created_at: string;
   updated_at: string;

@@ -41,6 +41,7 @@ from backend.orchestrator.models import (
     OrchestratorSettingsRequest,
     PromoteChatRequest,
     ProviderOrderRequest,
+    ReorderChatsRequest,
     ResumeFlawRequest,
     RevalidateRequest,
     SendChatMessageRequest,
@@ -288,6 +289,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
         return snap
 
+    @app.post("/api/chats/reorder")
+    def reorder_chats(body: ReorderChatsRequest) -> dict[str, Any]:
+        threads = state_store.reorder_chat_threads(body.thread_ids)
+        return {"threads": threads}
+
     @app.patch("/api/chats/{thread_id}")
     def patch_chat(thread_id: str, body: UpdateChatRequest) -> dict[str, Any]:
         updated = state_store.update_chat_thread(
@@ -304,6 +310,8 @@ def create_app(
             plan_mode=body.plan_mode,
             orchestrator_enabled=body.orchestrator_enabled,
             pinned=body.pinned,
+            color=body.color,
+            sort_order=body.sort_order,
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")

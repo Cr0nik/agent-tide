@@ -33,6 +33,7 @@ import {
   type SpeechPlaybackHandle,
   type SpeechRecognitionLike,
 } from "../voice";
+import { getChatColorSpec } from "../chatColors";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
 import { JarvisCallOverlay } from "./JarvisCallOverlay";
@@ -164,6 +165,13 @@ export function ChatWorkspace({
       setComposerHeight(appSettings.composer_height);
     }
   }, [appSettings.composer_height, resizingComposer]);
+
+  // Reset transient composer draft when opening a new or different conversation
+  useEffect(() => {
+    setDraft("");
+    setPendingUserText(null);
+    setDictationError(null);
+  }, [thread.id]);
 
   const chatWidthClass =
     appSettings.chat_width === "full"
@@ -479,6 +487,12 @@ export function ChatWorkspace({
       {/* Ultra-Clean Minimal Header */}
       <header className="flex items-center justify-between gap-4 px-6 py-3.5 border-b border-tide-light/10 bg-[#080E18]/60 backdrop-blur-md">
         <div className="flex items-center gap-2.5 min-w-0">
+          {thread.color && (
+            <span
+              className={`h-2.5 w-2.5 shrink-0 rounded-full ${getChatColorSpec(thread.color).dotClass}`}
+              title={`Cor: ${getChatColorSpec(thread.color).label}`}
+            />
+          )}
           <h1 className="text-sm font-medium text-slate-100 truncate">{thread.title}</h1>
           {thread.project_dir && (
             <span className="inline-flex items-center gap-1 rounded-full border border-tide-ready/25 bg-tide-ready/10 px-2.5 py-0.5 font-mono text-[10px] text-tide-ready shrink-0">

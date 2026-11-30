@@ -74,6 +74,14 @@ class StateStore:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''"
                 )
+            if "color" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN color TEXT NOT NULL DEFAULT ''"
+                )
+            if "sort_order" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+                )
             ucols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(usage_logs)").fetchall()
@@ -551,13 +559,17 @@ class StateStore:
         )
         clean_title = (title or default_title).strip()[:80] or "Nova Conversa"
         with self.connect() as conn:
+            min_row = conn.execute(
+                "SELECT COALESCE(MIN(sort_order), 0) AS min_ord FROM chat_threads"
+            ).fetchone()
+            next_order = int(min_row["min_ord"]) - 10 if min_row else 0
             conn.execute(
                 """
                 INSERT INTO chat_threads (
                     id, title, kind, project_dir, branch_name, worktree_path,
                     provider, model, effort, dry_run, plan_mode, orchestrator_enabled,
-                    cli_session_id, linked_run_id, pinned, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?)
+                    cli_session_id, linked_run_id, pinned, color, sort_order, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?, ?, ?)
                 """,
                 (
                     tid,
@@ -572,6 +584,7 @@ class StateStore:
                     1 if dry_run else 0,
                     1 if plan_mode else 0,
                     1 if orchestrator_enabled else 0,
+                    next_order,
                     now,
                     now,
                 ),
@@ -591,7 +604,7 @@ class StateStore:
                 """
                 SELECT t.*, (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id) AS message_count
                 FROM chat_threads t
-                ORDER BY t.pinned DESC, t.updated_at DESC
+                ORDER BY t.pinned DESC, t.sort_order ASC, t.updated_at DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -614,6 +627,8 @@ class StateStore:
             "cli_session_id",
             "linked_run_id",
             "pinned",
+            "color",
+            "sort_order",
         }
         updates: list[str] = []
         values: list[Any] = []
@@ -622,18 +637,38 @@ class StateStore:
                 continue
             if k in {"dry_run", "pinned", "orchestrator_enabled", "plan_mode"}:
                 v = 1 if v else 0
+            elif k == "title":
+                v = str(v).strip()[:80] or "Nova Conversa"
+            elif k == "color":
+                v = str(v).strip().lower()[:24]
             updates.append(f"{k} = ?")
             values.append(v)
         if not updates:
             return self.get_chat_thread(thread_id)
-        updates.append("updated_at = ?")
-        values.append(utc_now())
+        # Only bump updated_at for non-cosmetic changes so renaming/coloring/reordering doesn't scramble timestamps
+        cosmetic_only = set(k for k, v in fields.items() if k in allowed and v is not None).issubset(
+            {"title", "pinned", "color", "sort_order"}
+        )
+        if not cosmetic_only:
+            updates.append("updated_at = ?")
+            values.append(utc_now())
         values.append(thread_id)
         with self.connect() as conn:
             conn.execute(
                 f"UPDATE chat_threads SET {', '.join(updates)} WHERE id = ?", values
             )
         return self.get_chat_thread(thread_id)
+
+    def reorder_chat_threads(self, thread_ids: list[str]) -> list[dict[str, Any]]:
+        if not thread_ids:
+            return self.list_chat_threads()
+        with self.connect() as conn:
+            for idx, tid in enumerate(thread_ids):
+                conn.execute(
+                    "UPDATE chat_threads SET sort_order = ? WHERE id = ?",
+                    (idx * 10, tid),
+                )
+        return self.list_chat_threads()
 
     def delete_chat_thread(self, thread_id: str) -> bool:
         with self.connect() as conn:
@@ -705,6 +740,8 @@ class StateStore:
         d["plan_mode"] = bool(d.get("plan_mode", 0))
         d["orchestrator_enabled"] = bool(d.get("orchestrator_enabled", 0))
         d["worktree_path"] = d.get("worktree_path") or ""
+        d["color"] = d.get("color") or ""
+        d["sort_order"] = int(d.get("sort_order") or 0)
         return d
 
     # ---- Usage Tracking (Real 5h & 7d local telemetry) ----

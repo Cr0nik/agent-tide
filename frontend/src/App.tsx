@@ -115,7 +115,10 @@ export default function App() {
   const refreshActiveChat = useCallback(async (threadId: string) => {
     try {
       const snap = await api.getChat(threadId);
-      setActiveChat(snap);
+      // Guard against stale async fetch overwriting a newly opened conversation
+      if (activeChatIdRef.current === threadId) {
+        setActiveChat(snap);
+      }
     } catch {
       // ignore
     }
@@ -204,6 +207,17 @@ export default function App() {
         }
         if (evt.event_type.startsWith("chat.")) {
           void refreshChats();
+          // Only refresh currently open chat if the event belongs to IT (never revert a brand-new chat on chat.created!)
+          const evtThreadId =
+            typeof evt.payload?.thread_id === "string" ? evt.payload.thread_id : "";
+          if (
+            evt.event_type !== "chat.created" &&
+            activeChatIdRef.current &&
+            (!evtThreadId || evtThreadId === activeChatIdRef.current)
+          ) {
+            void refreshActiveChat(activeChatIdRef.current);
+          }
+          return;
         }
         if (activeChatIdRef.current) {
           void refreshActiveChat(activeChatIdRef.current);
@@ -286,8 +300,14 @@ export default function App() {
       plan_mode: false,
       orchestrator_enabled: false,
     });
+    activeChatIdRef.current = created.thread.id;
     setActiveChat(created);
     setActiveView("chat");
+    setThreads((prev) => [
+      ...prev.filter((t) => t.pinned),
+      created.thread,
+      ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
+    ]);
     await refreshChats();
   };
 
@@ -310,15 +330,69 @@ export default function App() {
       plan_mode: false,
       orchestrator_enabled: false,
     });
+    activeChatIdRef.current = created.thread.id;
     setActiveChat(created);
     setActiveView("chat");
+    setThreads((prev) => [
+      ...prev.filter((t) => t.pinned),
+      created.thread,
+      ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
+    ]);
     await refreshChats();
   };
 
   const handleSelectChat = async (threadId: string) => {
+    activeChatIdRef.current = threadId;
     const snap = await api.getChat(threadId);
-    setActiveChat(snap);
-    setActiveView("chat");
+    if (activeChatIdRef.current === threadId) {
+      setActiveChat(snap);
+      setActiveView("chat");
+    }
+  };
+
+  const handleRenameChat = async (threadId: string, title: string) => {
+    const clean = title.trim();
+    if (!clean) return;
+    setThreads((prev) =>
+      prev.map((t) => (t.id === threadId ? { ...t, title: clean } : t))
+    );
+    const updated = await api.updateChat(threadId, { title: clean });
+    if (activeChatIdRef.current === threadId) {
+      setActiveChat(updated);
+    }
+    await refreshChats();
+  };
+
+  const handleTogglePinChat = async (threadId: string, pinned: boolean) => {
+    const updated = await api.updateChat(threadId, { pinned });
+    if (activeChatIdRef.current === threadId) {
+      setActiveChat(updated);
+    }
+    await refreshChats();
+  };
+
+  const handleSetChatColor = async (threadId: string, color: string) => {
+    setThreads((prev) =>
+      prev.map((t) => (t.id === threadId ? { ...t, color } : t))
+    );
+    const updated = await api.updateChat(threadId, { color });
+    if (activeChatIdRef.current === threadId) {
+      setActiveChat(updated);
+    }
+    await refreshChats();
+  };
+
+  const handleReorderChats = async (nextIds: string[]) => {
+    setThreads((prev) => {
+      const map = new Map(prev.map((t) => [t.id, t]));
+      const ordered = nextIds
+        .map((id) => map.get(id))
+        .filter(Boolean) as ChatThread[];
+      const rest = prev.filter((t) => !nextIds.includes(t.id));
+      return [...ordered, ...rest];
+    });
+    const res = await api.reorderChats(nextIds);
+    setThreads(res.threads);
   };
 
   const handleDeleteChat = async (threadId: string) => {
@@ -534,6 +608,10 @@ export default function App() {
         onNewProjectChat={handleNewProjectChat}
         onSelectChat={handleSelectChat}
         onDeleteChat={handleDeleteChat}
+        onRenameChat={handleRenameChat}
+        onTogglePinChat={handleTogglePinChat}
+        onSetChatColor={handleSetChatColor}
+        onReorderChats={handleReorderChats}
         onAddProject={handleAddProject}
         onDeleteProject={handleDeleteProject}
         onInspectSubscription={setInspectedProviderId}

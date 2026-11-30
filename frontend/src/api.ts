@@ -164,11 +164,19 @@ export const api = {
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
       pinned?: boolean;
+      color?: string;
+      sort_order?: number;
     }
   ) =>
     req<ChatSnapshot>(`/chats/${threadId}`, {
       method: "PATCH",
       body: JSON.stringify(payload),
+    }),
+
+  reorderChats: (threadIds: string[]) =>
+    req<{ threads: ChatThread[] }>("/chats/reorder", {
+      method: "POST",
+      body: JSON.stringify({ thread_ids: threadIds }),
     }),
 
   deleteChat: (threadId: string) =>

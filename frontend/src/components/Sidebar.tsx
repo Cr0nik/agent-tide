@@ -1,13 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
+  Check,
   Clock,
   Folder,
   FolderPlus,
+  GripVertical,
   ListFilter,
+  MoreHorizontal,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
+  Pin,
+  PinOff,
   Plus,
   Settings,
   SlidersHorizontal,
@@ -16,6 +26,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import { CHAT_COLORS, getChatColorSpec } from "../chatColors";
 import type { ChatThread, ProjectItem, ProviderInfo } from "../types";
 
 export type ActiveView = "chat" | "orchestrator_settings" | "customizations" | "settings";
@@ -39,6 +50,10 @@ interface SidebarProps {
   onNewProjectChat: (projectPath: string) => Promise<void>;
   onSelectChat: (threadId: string) => Promise<void>;
   onDeleteChat: (threadId: string) => Promise<void>;
+  onRenameChat: (threadId: string, title: string) => Promise<void>;
+  onTogglePinChat: (threadId: string, pinned: boolean) => Promise<void>;
+  onSetChatColor: (threadId: string, color: string) => Promise<void>;
+  onReorderChats: (threadIds: string[]) => Promise<void>;
   onAddProject: (path: string, name?: string) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   onInspectSubscription: (providerId: string) => void;
@@ -86,6 +101,10 @@ export function Sidebar({
   onNewProjectChat,
   onSelectChat,
   onDeleteChat,
+  onRenameChat,
+  onTogglePinChat,
+  onSetChatColor,
+  onReorderChats,
   onAddProject,
   onDeleteProject,
   onInspectSubscription,
@@ -94,10 +113,120 @@ export function Sidebar({
   const [customPath, setCustomPath] = useState("");
   const [tick, setTick] = useState(0);
 
+  // Conversation management: inline rename, portal context menu, drag-and-drop reorder
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [menuState, setMenuState] = useState<{
+    threadId: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     const id = setInterval(() => setTick((t) => t + 1), 15000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (!menuState) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuState(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuState(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuState]);
+
+  const openThreadMenu = (threadId: string, anchorRect: DOMRect) => {
+    const menuWidth = 224;
+    const menuHeight = 250;
+    const left = Math.min(
+      window.innerWidth - menuWidth - 12,
+      Math.max(12, anchorRect.right + 6)
+    );
+    const top = Math.min(
+      window.innerHeight - menuHeight - 12,
+      Math.max(12, anchorRect.top)
+    );
+    setMenuState((cur) =>
+      cur?.threadId === threadId ? null : { threadId, top, left }
+    );
+  };
+
+  const startRename = (t: ChatThread) => {
+    setMenuState(null);
+    setEditingThreadId(t.id);
+    setRenameDraft(t.title);
+  };
+
+  const commitRename = async (threadId: string) => {
+    const clean = renameDraft.trim();
+    setEditingThreadId(null);
+    if (!clean) return;
+    const original = threads.find((t) => t.id === threadId);
+    if (original && original.title === clean) return;
+    await onRenameChat(threadId, clean);
+  };
+
+  const moveThreadInGroup = async (threadId: string, direction: -1 | 1) => {
+    const target = threads.find((t) => t.id === threadId);
+    if (!target) return;
+    const sameGroup = threads.filter((t) => t.pinned === target.pinned);
+    const idx = sameGroup.findIndex((t) => t.id === threadId);
+    const nextIdx = idx + direction;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= sameGroup.length) return;
+
+    const reorderedGroup = [...sameGroup];
+    const [item] = reorderedGroup.splice(idx, 1);
+    reorderedGroup.splice(nextIdx, 0, item);
+
+    const otherGroup = threads.filter((t) => t.pinned !== target.pinned);
+    const combined = target.pinned
+      ? [...reorderedGroup, ...otherGroup]
+      : [...otherGroup, ...reorderedGroup];
+    await onReorderChats(combined.map((t) => t.id));
+  };
+
+  const handleDropReorder = async (sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    const source = threads.find((t) => t.id === sourceId);
+    const target = threads.find((t) => t.id === targetId);
+    if (!source || !target) return;
+
+    // If dropped onto a different pin section, align pin state smoothly first
+    const targetPinned = target.pinned;
+    if (source.pinned !== targetPinned) {
+      await onTogglePinChat(source.id, targetPinned);
+    }
+
+    const updatedThreads = threads.map((t) =>
+      t.id === source.id ? { ...t, pinned: targetPinned } : t
+    );
+    const pinnedGroup = updatedThreads.filter((t) => t.pinned);
+    const unpinnedGroup = updatedThreads.filter((t) => !t.pinned);
+    const group = targetPinned ? pinnedGroup : unpinnedGroup;
+
+    const withoutSource = group.filter((t) => t.id !== source.id);
+    const insertAt = withoutSource.findIndex((t) => t.id === target.id);
+    if (insertAt < 0) return;
+    withoutSource.splice(insertAt, 0, { ...source, pinned: targetPinned });
+
+    const combined = targetPinned
+      ? [...withoutSource, ...unpinnedGroup]
+      : [...pinnedGroup, ...withoutSource];
+    await onReorderChats(combined.map((t) => t.id));
+  };
 
   const getLiveSeconds = (p: ProviderInfo): number => {
     void tick;
@@ -406,7 +535,7 @@ export function Sidebar({
               </button>
             </div>
 
-            <div className="space-y-0.5">
+            <div className="space-y-1">
               {visibleThreads.length === 0 ? (
                 <p className="px-2.5 py-2 text-[11px] text-slate-500">
                   Nenhuma conversa ainda. Clique em + acima.
@@ -419,28 +548,115 @@ export function Sidebar({
                         t.project_dir.split(/[\\/]/).pop()
                       : "";
                   const isActive = activeView === "chat" && activeChatId === t.id;
+                  const isEditing = editingThreadId === t.id;
+                  const isDragging = draggingId === t.id;
+                  const isDragOver = dragOverId === t.id && draggingId !== t.id;
+                  const colorSpec = getChatColorSpec(t.color);
+
                   return (
                     <div
                       key={t.id}
-                      onClick={() => void onSelectChat(t.id)}
+                      draggable={!isEditing}
+                      onDragStart={(e) => {
+                        setDraggingId(t.id);
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("text/plain", t.id);
+                      }}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (dragOverId !== t.id) setDragOverId(t.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverId === t.id) setDragOverId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const srcId =
+                          draggingId || e.dataTransfer.getData("text/plain");
+                        setDraggingId(null);
+                        setDragOverId(null);
+                        if (srcId) void handleDropReorder(srcId, t.id);
+                      }}
+                      onDragEnd={() => {
+                        setDraggingId(null);
+                        setDragOverId(null);
+                      }}
+                      onClick={() => {
+                        if (!isEditing) void onSelectChat(t.id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        openThreadMenu(t.id, e.currentTarget.getBoundingClientRect());
+                      }}
                       role="button"
                       tabIndex={0}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") void onSelectChat(t.id);
+                        if (e.key === "Enter" && !isEditing) void onSelectChat(t.id);
                       }}
-                      className={`group flex cursor-pointer items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors ${
+                      className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-xl px-2 py-2 text-xs transition-all border ${
                         isActive
-                          ? "bg-elevated text-slate-50 border border-tide-light/20"
-                          : "text-slate-300 hover:bg-elevated/55 border border-transparent"
+                          ? `${colorSpec.id ? colorSpec.activeBorderClass : "bg-elevated border-tide-light/20"} text-slate-50`
+                          : `${colorSpec.id ? colorSpec.rowTintClass : "hover:bg-elevated/55"} text-slate-300 border-transparent`
+                      } ${isDragging ? "opacity-45 scale-[0.98]" : ""} ${
+                        isDragOver ? "ring-2 ring-tide-light/70 ring-offset-1 ring-offset-[#09101B]" : ""
                       }`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          {t.orchestrator_enabled && (
-                            <Waves className="h-3 w-3 shrink-0 text-tide-action" />
-                          )}
-                          <span className="truncate font-normal">{t.title}</span>
-                        </div>
+                      {/* Subtle left color accent stripe */}
+                      {colorSpec.id && (
+                        <span
+                          aria-hidden="true"
+                          className={`absolute left-0.5 top-2 bottom-2 w-1 rounded-full ${colorSpec.barClass}`}
+                        />
+                      )}
+
+                      {/* Subtle drag handle on hover */}
+                      <span
+                        className="mt-0.5 -ml-0.5 hidden shrink-0 cursor-grab text-slate-600 group-hover:inline-flex active:cursor-grabbing"
+                        title="Arraste para reordenar"
+                      >
+                        <GripVertical className="h-3 w-3" />
+                      </span>
+
+                      <div className={`min-w-0 flex-1 ${colorSpec.id ? "pl-1" : ""}`}>
+                        {isEditing ? (
+                          <input
+                            type="text"
+                            autoFocus
+                            value={renameDraft}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onBlur={() => void commitRename(t.id)}
+                            onKeyDown={(e) => {
+                              e.stopPropagation();
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void commitRename(t.id);
+                              } else if (e.key === "Escape") {
+                                setEditingThreadId(null);
+                              }
+                            }}
+                            aria-label="Novo nome da conversa"
+                            className="w-full rounded-md border border-tide-light/45 bg-abyss px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+                          />
+                        ) : (
+                          <div
+                            className="flex items-center gap-1.5"
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              startRename(t);
+                            }}
+                            title="Clique para abrir · duplo clique para renomear"
+                          >
+                            {t.pinned && (
+                              <Pin className="h-2.5 w-2.5 shrink-0 text-tide-light" />
+                            )}
+                            {t.orchestrator_enabled && (
+                              <Waves className="h-3 w-3 shrink-0 text-tide-action" />
+                            )}
+                            <span className="truncate font-normal">{t.title}</span>
+                          </div>
+                        )}
                         {projLabel && (
                           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500">
                             <Folder className="h-3 w-3 shrink-0" />
@@ -457,12 +673,17 @@ export function Sidebar({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void onDeleteChat(t.id);
+                            openThreadMenu(t.id, e.currentTarget.getBoundingClientRect());
                           }}
-                          className="hidden group-hover:inline-flex rounded-md p-0.5 text-slate-500 hover:text-tide-amber"
-                          title="Excluir conversa"
+                          className={`rounded-md p-0.5 text-slate-400 hover:bg-abyss hover:text-tide-light transition-colors ${
+                            menuState?.threadId === t.id
+                              ? "inline-flex bg-abyss text-tide-light"
+                              : "hidden group-hover:inline-flex"
+                          }`}
+                          title="Opções da conversa (fixar, cor, renomear, reordenar)"
+                          aria-label={`Opções da conversa ${t.title}`}
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <MoreHorizontal className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>
@@ -645,6 +866,133 @@ export function Sidebar({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Portal-mounted Conversation Actions Popover (Pin, Rename, Color, Reorder, Delete) */}
+      {menuState &&
+        typeof document !== "undefined" &&
+        (() => {
+          const targetThread = threads.find((x) => x.id === menuState.threadId);
+          if (!targetThread) return null;
+          const sameGroup = threads.filter((x) => x.pinned === targetThread.pinned);
+          const groupIdx = sameGroup.findIndex((x) => x.id === targetThread.id);
+          const canMoveUp = groupIdx > 0;
+          const canMoveDown = groupIdx >= 0 && groupIdx < sameGroup.length - 1;
+
+          return createPortal(
+            <div
+              ref={menuRef}
+              style={{ top: menuState.top, left: menuState.left }}
+              className="fixed z-[120] w-56 rounded-2xl border border-tide-light/20 bg-[#0D1726]/98 p-1.5 shadow-[0_24px_60px_-14px_rgba(0,0,0,0.92)] backdrop-blur-xl text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuState(null);
+                  void onTogglePinChat(targetThread.id, !targetThread.pinned);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-elevated transition-colors"
+              >
+                {targetThread.pinned ? (
+                  <>
+                    <PinOff className="h-3.5 w-3.5 text-tide-amber" />
+                    <span>Desafixar conversa</span>
+                  </>
+                ) : (
+                  <>
+                    <Pin className="h-3.5 w-3.5 text-tide-light" />
+                    <span>Fixar no topo</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => startRename(targetThread)}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-elevated transition-colors"
+              >
+                <Pencil className="h-3.5 w-3.5 text-tide-light" />
+                <span>Renomear</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-1 px-1 py-1">
+                <button
+                  type="button"
+                  disabled={!canMoveUp}
+                  onClick={() => {
+                    setMenuState(null);
+                    void moveThreadInGroup(targetThread.id, -1);
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-tide-light/12 bg-abyss/60 px-2 py-1.5 text-[11px] text-slate-300 hover:bg-elevated hover:text-slate-100 disabled:opacity-35 transition-colors"
+                  title="Mover conversa para cima"
+                >
+                  <ArrowUp className="h-3 w-3" />
+                  Subir
+                </button>
+                <button
+                  type="button"
+                  disabled={!canMoveDown}
+                  onClick={() => {
+                    setMenuState(null);
+                    void moveThreadInGroup(targetThread.id, 1);
+                  }}
+                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-tide-light/12 bg-abyss/60 px-2 py-1.5 text-[11px] text-slate-300 hover:bg-elevated hover:text-slate-100 disabled:opacity-35 transition-colors"
+                  title="Mover conversa para baixo"
+                >
+                  <ArrowDown className="h-3 w-3" />
+                  Descer
+                </button>
+              </div>
+
+              {/* Color Swatches */}
+              <div className="my-1 border-t border-tide-light/10 px-2 pt-2 pb-1.5">
+                <div className="mb-2 flex items-center gap-1.5 text-[10px] font-medium text-slate-400">
+                  <Palette className="h-3 w-3 text-tide-light" />
+                  <span>Cor da conversa</span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  {CHAT_COLORS.map((c) => {
+                    const selected = (targetThread.color || "") === c.id;
+                    return (
+                      <button
+                        key={c.id || "default"}
+                        type="button"
+                        onClick={() => {
+                          setMenuState(null);
+                          void onSetChatColor(targetThread.id, c.id);
+                        }}
+                        title={c.label}
+                        aria-label={`Cor ${c.label}`}
+                        style={{ backgroundColor: c.swatchHex }}
+                        className={`flex h-5 w-5 items-center justify-center rounded-full transition-transform hover:scale-110 ${
+                          selected
+                            ? "ring-2 ring-white ring-offset-2 ring-offset-[#0D1726]"
+                            : "opacity-85 hover:opacity-100"
+                        }`}
+                      >
+                        {selected && <Check className="h-3 w-3 text-abyss stroke-[3]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="my-1 h-px bg-tide-light/10" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuState(null);
+                  void onDeleteChat(targetThread.id);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-rose-400 hover:bg-rose-500/15 transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Excluir conversa</span>
+              </button>
+            </div>,
+            document.body
+          );
+        })()}
     </>
   );
 }

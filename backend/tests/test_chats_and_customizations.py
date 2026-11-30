@@ -330,3 +330,33 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     assert warm_browser.status_code == 200
     assert warm_browser.json()["actual_device"] == "browser"
     assert "Alex" in warm_browser.json()["greeting"]
+
+    # 8. Chat Pin, Rename, Color & Custom Reorder persistence
+    c1 = client.post("/api/chats", json={"kind": "normal", "title": "Chat Alpha", "dry_run": True}).json()["thread"]["id"]
+    c2 = client.post("/api/chats", json={"kind": "normal", "title": "Chat Beta", "dry_run": True}).json()["thread"]["id"]
+
+    # Rename + color + pin c1
+    patched = client.patch(
+        f"/api/chats/{c1}",
+        json={"title": "Chat Alpha Renomeado", "color": "violet", "pinned": True},
+    )
+    assert patched.status_code == 200
+    t1 = patched.json()["thread"]
+    assert t1["title"] == "Chat Alpha Renomeado"
+    assert t1["color"] == "violet"
+    assert t1["pinned"] is True
+
+    # Pinned chat appears first in list
+    listed = client.get("/api/chats").json()["threads"]
+    assert listed[0]["id"] == c1
+
+    # Unpin c1 and reorder explicitly [c1, c2] vs [c2, c1]
+    client.patch(f"/api/chats/{c1}", json={"pinned": False})
+    reordered = client.post("/api/chats/reorder", json={"thread_ids": [c2, c1]})
+    assert reordered.status_code == 200
+    ids_after = [t["id"] for t in reordered.json()["threads"]]
+    assert ids_after.index(c2) < ids_after.index(c1)
+
+    reordered2 = client.post("/api/chats/reorder", json={"thread_ids": [c1, c2]})
+    ids_after2 = [t["id"] for t in reordered2.json()["threads"]]
+    assert ids_after2.index(c1) < ids_after2.index(c2)

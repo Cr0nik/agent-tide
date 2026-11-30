@@ -98,6 +98,12 @@ class UpdateChatRequest(BaseModel):
     plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
     pinned: bool | None = None
+    color: str | None = None
+    sort_order: int | None = None
+
+
+class ReorderChatsRequest(BaseModel):
+    thread_ids: list[str] = Field(..., min_length=1)
 
 
 class SendChatMessageRequest(BaseModel):
