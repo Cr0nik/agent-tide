@@ -55,16 +55,20 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         lightweight_chat: bool = False,
         allow_web_search: bool = False,
         allow_browser: bool = False,
+        permission_mode: str = "",
         extra_dirs: list[Path] | None = None,
         image_paths: list[Path] | None = None,
     ) -> list[str]:
         # Verified via `claude --help`:
-        # - ONLY use `--permission-mode plan` for Orchestrator `plan`/`cross_review`!
-        # - When `allow_browser` is enabled in chat, pass `--chrome --permission-mode bypassPermissions`
-        #   so Claude can open/control Chrome, perform web research, and run tools non-interactively.
-        # - When only `allow_web_search` is enabled, enable `WebSearch WebFetch Read` with `dontAsk`.
-        # - Only disable tools (`--tools ""`) for strict lightweight chats with no web/browser/files.
+        # - `--permission-mode` choices: acceptEdits, auto, bypassPermissions, manual, dontAsk, plan.
+        # - Map local permission modes cleanly in headless `-p` chat:
+        #   review  -> `--permission-mode plan` (read-only; propose commands for user approval)
+        #   default -> `--permission-mode acceptEdits`
+        #   auto    -> `--permission-mode auto` (+ `--chrome` if allow_browser)
+        #   turbo   -> `--permission-mode bypassPermissions` (+ `--chrome` if allow_browser)
+        # - Only disable tools (`--tools ""`) for strict lightweight chats with no web/browser/files/mode.
         dirs = [str(d) for d in (extra_dirs or []) if d]
+        perm = (permission_mode or "").strip().lower()
         cmd = [
             executable,
             "-p",
@@ -76,7 +80,19 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         elif stage == "execute":
             cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
         else:
-            if allow_browser:
+            if perm == "review":
+                cmd.extend(["--permission-mode", "plan"])
+            elif perm == "default":
+                cmd.extend(["--permission-mode", "acceptEdits"])
+            elif perm == "auto":
+                if allow_browser:
+                    cmd.append("--chrome")
+                cmd.extend(["--permission-mode", "auto"])
+            elif perm == "turbo":
+                if allow_browser:
+                    cmd.append("--chrome")
+                cmd.extend(["--permission-mode", "bypassPermissions"])
+            elif allow_browser:
                 cmd.extend(["--chrome", "--permission-mode", "bypassPermissions"])
             elif allow_web_search:
                 cmd.extend(

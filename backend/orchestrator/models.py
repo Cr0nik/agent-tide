@@ -84,6 +84,7 @@ class CreateChatRequest(BaseModel):
     dry_run: bool = True
     plan_mode: bool = False
     orchestrator_enabled: bool = False
+    permission_mode: str = Field(default="turbo", pattern="^(review|default|auto|turbo)$")
     web_search_enabled: bool = True
     browser_enabled: bool = True
 
@@ -100,6 +101,7 @@ class UpdateChatRequest(BaseModel):
     dry_run: bool | None = None
     plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
+    permission_mode: str | None = Field(default=None, pattern="^(review|default|auto|turbo)$")
     web_search_enabled: bool | None = None
     browser_enabled: bool | None = None
     pinned: bool | None = None
@@ -120,6 +122,7 @@ class SendChatMessageRequest(BaseModel):
     dry_run: bool | None = None
     plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
+    permission_mode: str | None = Field(default=None, pattern="^(review|default|auto|turbo)$")
     web_search_enabled: bool | None = None
     browser_enabled: bool | None = None
 

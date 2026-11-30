@@ -91,6 +91,10 @@ class StateStore:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN browser_enabled INTEGER NOT NULL DEFAULT 1"
                 )
+            if "permission_mode" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'turbo'"
+                )
 
     def get_journal_mode(self) -> str:
         with self.connect() as conn:
@@ -550,11 +554,15 @@ class StateStore:
         dry_run: bool = True,
         plan_mode: bool = False,
         orchestrator_enabled: bool = False,
+        permission_mode: str = "turbo",
         web_search_enabled: bool = True,
         browser_enabled: bool = True,
     ) -> dict[str, Any]:
         tid = f"chat-{uuid.uuid4().hex[:10]}"
         now = utc_now()
+        perm = (permission_mode or "turbo").strip().lower()
+        if perm not in {"review", "default", "auto", "turbo"}:
+            perm = "turbo"
         default_title = (
             f"{Path(project_dir).name} ({branch_name})"
             if kind == "project_branch" and project_dir and branch_name
@@ -571,9 +579,9 @@ class StateStore:
                 INSERT INTO chat_threads (
                     id, title, kind, project_dir, branch_name, worktree_path,
                     provider, model, effort, dry_run, plan_mode, orchestrator_enabled,
-                    web_search_enabled, browser_enabled,
+                    permission_mode, web_search_enabled, browser_enabled,
                     cli_session_id, linked_run_id, pinned, color, sort_order, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?, ?, ?)
                 """,
                 (
                     tid,
@@ -588,6 +596,7 @@ class StateStore:
                     1 if dry_run else 0,
                     1 if plan_mode else 0,
                     1 if orchestrator_enabled else 0,
+                    perm,
                     1 if web_search_enabled else 0,
                     1 if browser_enabled else 0,
                     next_order,
@@ -630,6 +639,7 @@ class StateStore:
             "dry_run",
             "plan_mode",
             "orchestrator_enabled",
+            "permission_mode",
             "web_search_enabled",
             "browser_enabled",
             "cli_session_id",
@@ -656,6 +666,10 @@ class StateStore:
                 v = str(v).strip()[:80] or "Nova Conversa"
             elif k == "color":
                 v = str(v).strip().lower()[:24]
+            elif k == "permission_mode":
+                v = str(v).strip().lower()
+                if v not in {"review", "default", "auto", "turbo"}:
+                    continue
             updates.append(f"{k} = ?")
             values.append(v)
         if not updates:
@@ -859,6 +873,8 @@ class StateStore:
         d["pinned"] = bool(d["pinned"])
         d["plan_mode"] = bool(d.get("plan_mode", 0))
         d["orchestrator_enabled"] = bool(d.get("orchestrator_enabled", 0))
+        perm = str(d.get("permission_mode") or "turbo").strip().lower()
+        d["permission_mode"] = perm if perm in {"review", "default", "auto", "turbo"} else "turbo"
         d["web_search_enabled"] = bool(d.get("web_search_enabled", 1))
         d["browser_enabled"] = bool(d.get("browser_enabled", 1))
         d["worktree_path"] = d.get("worktree_path") or ""

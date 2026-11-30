@@ -74,7 +74,7 @@ export const SelectMenu = memo(function SelectMenu({
         className={`inline-flex items-center justify-between gap-2 rounded-xl border transition-colors select-none ${
           open
             ? "border-tide-action/50 bg-elevated text-slate-50 shadow-tideGlow"
-            : "border-tide-light/12 bg-elevated/70 text-slate-200 hover:border-tide-light/25 hover:bg-elevated"
+            : "border-tide-light/15 bg-elevated/70 text-slate-200 hover:border-tide-light/25 hover:bg-elevated"
         } ${compact ? "px-2.5 py-1.5 text-xs" : "px-3 py-2 text-xs"}`}
       >
         <span className="inline-flex items-center gap-2 min-w-0">
@@ -100,7 +100,7 @@ export const SelectMenu = memo(function SelectMenu({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: placement === "top" ? 4 : -4, scale: 0.98 }}
             transition={{ duration: 0.14, ease: "easeOut" }}
-            className={`absolute z-50 ${menuWidthClass} max-h-72 overflow-y-auto rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_18px_48px_-12px_rgba(0,0,0,0.85)] ${
+            className={`absolute z-[60] ${menuWidthClass} max-h-72 overflow-y-auto rounded-2xl border border-tide-light/20 bg-[#0C1625] p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.08),0_18px_48px_-10px_rgba(0,0,0,0.92)] ${
               placement === "top" ? "bottom-full mb-2" : "top-full mt-2"
             } ${align === "right" ? "right-0" : "left-0"}`}
           >

@@ -109,21 +109,24 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         lightweight_chat: bool = False,
         allow_web_search: bool = False,
         allow_browser: bool = False,
+        permission_mode: str = "",
         extra_dirs: list[Path] | None = None,
         image_paths: list[Path] | None = None,
     ) -> list[str]:
         mapped_model = self._map_model_for_binary(executable, model)
         dirs = [str(d) for d in (extra_dirs or []) if d]
+        perm = (permission_mode or "").strip().lower()
 
         if self._is_agy_binary(executable):
             # Verified via `agy.exe --help` & live tests:
-            # - ONLY pass `--mode plan` during Orchestrator `plan` / `cross_review` stages!
+            # - ONLY pass `--mode plan` during Orchestrator `plan`/`cross_review` OR `review` permission mode!
             # - NEVER pass `--disable-slash-commands`: in `agy`, it disables skill expansion,
             #   which would deactivate bundled token-economy skills during chat sessions.
-            # - When `allow_browser` or `allow_web_search` is active in chat/execute, pass
-            #   `--mode auto --dangerously-skip-permissions` so headless `--print` mode can
-            #   run web research, browser automation (browser/Chrome DevTools), and read files
-            #   without hanging on interactive approval prompts.
+            # - Permission modes (`review` | `default` | `auto` | `turbo`) map directly to verified flags:
+            #   review  -> `--mode plan` (read-only; propose commands for approval)
+            #   default -> `--mode accept-edits --sandbox`
+            #   auto    -> `--mode auto`
+            #   turbo   -> `--mode auto --dangerously-skip-permissions`
             # - Reuse `--conversation` across turns for ~70-85% prompt cache reuse.
             cmd = [
                 executable,
@@ -134,10 +137,18 @@ class GeminiCLIAdapter(BaseCLIAdapter):
                 cmd.extend(["--mode", "plan"])
             elif stage == "execute":
                 cmd.extend(["--mode", "accept-edits"])
-                if allow_browser:
+                if allow_browser or perm == "turbo":
                     cmd.append("--dangerously-skip-permissions")
             else:
-                if allow_browser or allow_web_search:
+                if perm == "review":
+                    cmd.extend(["--mode", "plan"])
+                elif perm == "default":
+                    cmd.extend(["--mode", "accept-edits", "--sandbox"])
+                elif perm == "auto":
+                    cmd.extend(["--mode", "auto"])
+                elif perm == "turbo":
+                    cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
+                elif allow_browser or allow_web_search:
                     cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
                 if session_id:
                     cmd.extend(["--conversation", session_id])
@@ -152,15 +163,23 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             return cmd
 
         # Fallback: `@google/gemini-cli` (`gemini.cmd`) using stdin prompt
-        approval = (
-            "plan"
-            if stage in {"plan", "cross_review"}
-            else (
-                "yolo"
-                if (allow_browser or allow_web_search)
-                else ("auto_edit" if stage == "execute" else "default")
-            )
-        )
+        use_sandbox = False
+        if stage in {"plan", "cross_review"}:
+            approval = "plan"
+        elif stage == "execute":
+            approval = "yolo" if (allow_browser or perm == "turbo") else "auto_edit"
+        elif perm == "review":
+            approval = "plan"
+        elif perm == "default":
+            approval = "auto_edit"
+            use_sandbox = True
+        elif perm == "auto":
+            approval = "auto_edit"
+        elif perm == "turbo":
+            approval = "yolo"
+        else:
+            approval = "yolo" if (allow_browser or allow_web_search) else "default"
+
         cmd = [
             executable,
             "-p",
@@ -171,6 +190,8 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             approval,
             "--skip-trust",
         ]
+        if use_sandbox:
+            cmd.append("--sandbox")
         for d in dirs:
             cmd.extend(["--include-directories", d])
         if mapped_model:

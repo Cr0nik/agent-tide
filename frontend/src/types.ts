@@ -305,6 +305,8 @@ export interface ChatAttachment {
   created_at?: string;
 }
 
+export type ChatPermissionMode = "review" | "default" | "auto" | "turbo";
+
 export interface ChatThread {
   id: string;
   title: string;
@@ -318,6 +320,7 @@ export interface ChatThread {
   dry_run: boolean;
   plan_mode: boolean;
   orchestrator_enabled: boolean;
+  permission_mode?: ChatPermissionMode;
   web_search_enabled?: boolean;
   browser_enabled?: boolean;
   linked_run_id: string;

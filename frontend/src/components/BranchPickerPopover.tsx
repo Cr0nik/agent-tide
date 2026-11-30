@@ -18,6 +18,7 @@ interface BranchPickerPopoverProps {
   worktreePath: string;
   branchInfo: BranchInfo | null;
   maxWidthClass?: string;
+  variant?: "standalone" | "inline";
   onSelectProject: (projectDir: string) => Promise<void>;
   onSelectBranch: (branchName: string) => Promise<void>;
   onCreateWorktree: (branchName: string) => Promise<void>;
@@ -31,6 +32,7 @@ export const BranchPickerPopover = memo(function BranchPickerPopover({
   worktreePath,
   branchInfo,
   maxWidthClass = "max-w-6xl",
+  variant = "standalone",
   onSelectProject,
   onSelectBranch,
   onCreateWorktree,
@@ -78,7 +80,11 @@ export const BranchPickerPopover = memo(function BranchPickerPopover({
   return (
     <div
       ref={rootRef}
-      className={`mx-auto mt-2 flex ${maxWidthClass} flex-wrap items-center gap-2 px-1 text-xs`}
+      className={
+        variant === "inline"
+          ? "flex min-w-0 items-center gap-1 text-xs"
+          : `mx-auto mt-2 flex ${maxWidthClass} flex-wrap items-center gap-2 px-1 text-xs`
+      }
     >
       {/* Project Picker Pill (📁 ds-tsea-docspec-ai ▾) */}
       <div className="relative">
@@ -105,7 +111,7 @@ export const BranchPickerPopover = memo(function BranchPickerPopover({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 4, scale: 0.98 }}
               transition={{ duration: 0.14 }}
-              className="absolute bottom-full left-0 z-50 mb-2 w-64 rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_20px_50px_-12px_rgba(0,0,0,0.9)]"
+              className="absolute bottom-full left-0 z-[60] mb-2 w-64 rounded-2xl border border-tide-light/20 bg-[#0C1625] p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.08),0_20px_50px_-10px_rgba(0,0,0,0.92)]"
             >
               <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                 Projeto da conversa
@@ -206,7 +212,7 @@ export const BranchPickerPopover = memo(function BranchPickerPopover({
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 4, scale: 0.98 }}
                 transition={{ duration: 0.14 }}
-                className="absolute bottom-full left-0 z-50 mb-2 w-80 rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_22px_56px_-12px_rgba(0,0,0,0.92)] overflow-hidden"
+                className="absolute bottom-full left-0 z-[60] mb-2 w-80 rounded-2xl border border-tide-light/20 bg-[#0C1625] shadow-[inset_0_1px_0_rgba(186,230,253,0.08),0_22px_56px_-10px_rgba(0,0,0,0.94)] overflow-hidden"
               >
                 {/* Search branches input */}
                 <div className="flex items-center gap-2 border-b border-tide-light/10 px-3.5 py-2.5">

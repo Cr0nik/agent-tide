@@ -56,20 +56,35 @@ class CodexCLIAdapter(BaseCLIAdapter):
         lightweight_chat: bool = False,
         allow_web_search: bool = False,
         allow_browser: bool = False,
+        permission_mode: str = "",
         extra_dirs: list[Path] | None = None,
         image_paths: list[Path] | None = None,
     ) -> list[str]:
         # Verified via `codex --help`, `codex exec --help`, and `codex --search exec --help`:
         # - Top-level `--search` enables native Responses `web_search` (no per-call approval).
-        # - `-s danger-full-access` unlocks outbound network + browser launch/automation in chat.
+        # - `-s` (`read-only`, `workspace-write`, `danger-full-access`) enforces local permission modes:
+        #   review  -> `read-only`
+        #   default -> `workspace-write`
+        #   auto    -> `danger-full-access` if allow_browser else `workspace-write`
+        #   turbo   -> `danger-full-access`
         # - `--add-dir <DIR>` grants access to uploaded session attachments.
         # - `-i <FILE>` attaches uploaded images natively for multimodal vision.
+        perm = (permission_mode or "").strip().lower()
         if stage in {"plan", "cross_review"}:
             sandbox = "read-only"
         elif stage == "chat":
-            sandbox = "danger-full-access" if allow_browser else "read-only"
+            if perm == "review":
+                sandbox = "read-only"
+            elif perm == "default":
+                sandbox = "workspace-write"
+            elif perm == "auto":
+                sandbox = "danger-full-access" if allow_browser else "workspace-write"
+            elif perm == "turbo":
+                sandbox = "danger-full-access"
+            else:
+                sandbox = "danger-full-access" if allow_browser else "read-only"
         else:
-            sandbox = "danger-full-access" if allow_browser else "workspace-write"
+            sandbox = "danger-full-access" if (allow_browser or perm == "turbo") else "workspace-write"
 
         cmd = [executable]
         if allow_web_search:

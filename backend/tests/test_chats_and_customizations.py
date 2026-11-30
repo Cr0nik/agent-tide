@@ -546,3 +546,102 @@ def test_chat_file_attachments_and_session_capabilities_api(tmp_path: Path) -> N
     del_thread = client.delete(f"/api/chats/{tid}")
     assert del_thread.status_code == 200
     assert not att_dir.exists()
+
+
+def test_chat_permission_modes_cli_flags_and_api(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "perm_modes.db")
+    engine = OrchestratorEngine(
+        store=store,
+        home_dir=tmp_path / "home",
+        mock_adapter=MockCLIAdapter(),
+        dry_run_step_delay_s=0.0,
+    )
+
+    # 1. Antigravity (agy.exe) flag mapping for review / default / auto / turbo
+    agy_review = engine.adapters["gemini"].build_command(
+        executable="agy.exe", stage="chat", model="gemini-4-neon-xhigh", project_dir=tmp_path, permission_mode="review"
+    )
+    assert "--mode" in agy_review and agy_review[agy_review.index("--mode") + 1] == "plan"
+    assert "--dangerously-skip-permissions" not in agy_review
+
+    agy_default = engine.adapters["gemini"].build_command(
+        executable="agy.exe", stage="chat", model="gemini-4-neon-xhigh", project_dir=tmp_path, permission_mode="default"
+    )
+    assert "--mode" in agy_default and agy_default[agy_default.index("--mode") + 1] == "accept-edits"
+    assert "--sandbox" in agy_default
+
+    agy_auto = engine.adapters["gemini"].build_command(
+        executable="agy.exe", stage="chat", model="gemini-4-neon-xhigh", project_dir=tmp_path, permission_mode="auto"
+    )
+    assert "--mode" in agy_auto and agy_auto[agy_auto.index("--mode") + 1] == "auto"
+    assert "--dangerously-skip-permissions" not in agy_auto
+
+    agy_turbo = engine.adapters["gemini"].build_command(
+        executable="agy.exe", stage="chat", model="gemini-4-neon-xhigh", project_dir=tmp_path, permission_mode="turbo"
+    )
+    assert "--mode" in agy_turbo and agy_turbo[agy_turbo.index("--mode") + 1] == "auto"
+    assert "--dangerously-skip-permissions" in agy_turbo
+
+    # 2. Claude Code flag mapping
+    cl_review = engine.adapters["claude"].build_command(
+        executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="review"
+    )
+    assert "--permission-mode" in cl_review and cl_review[cl_review.index("--permission-mode") + 1] == "plan"
+
+    cl_default = engine.adapters["claude"].build_command(
+        executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="default"
+    )
+    assert "--permission-mode" in cl_default and cl_default[cl_default.index("--permission-mode") + 1] == "acceptEdits"
+
+    cl_auto = engine.adapters["claude"].build_command(
+        executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="auto", allow_browser=True
+    )
+    assert "--permission-mode" in cl_auto and cl_auto[cl_auto.index("--permission-mode") + 1] == "auto"
+    assert "--chrome" in cl_auto
+
+    cl_turbo = engine.adapters["claude"].build_command(
+        executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="turbo", allow_browser=True
+    )
+    assert "--permission-mode" in cl_turbo and cl_turbo[cl_turbo.index("--permission-mode") + 1] == "bypassPermissions"
+
+    # 3. Codex flag mapping
+    cx_review = engine.adapters["codex"].build_command(
+        executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="review"
+    )
+    assert cx_review[cx_review.index("-s") + 1] == "read-only"
+
+    cx_default = engine.adapters["codex"].build_command(
+        executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="default"
+    )
+    assert cx_default[cx_default.index("-s") + 1] == "workspace-write"
+
+    cx_turbo = engine.adapters["codex"].build_command(
+        executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="turbo"
+    )
+    assert cx_turbo[cx_turbo.index("-s") + 1] == "danger-full-access"
+
+    # 4. API persistence + validation
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    created = client.post("/api/chats", json={"kind": "normal", "dry_run": True})
+    assert created.status_code == 200
+    tid = created.json()["thread"]["id"]
+    assert created.json()["thread"]["permission_mode"] == "turbo"
+
+    patched = client.patch(f"/api/chats/{tid}", json={"permission_mode": "review"})
+    assert patched.status_code == 200
+    assert patched.json()["thread"]["permission_mode"] == "review"
+
+    bad = client.patch(f"/api/chats/{tid}", json={"permission_mode": "invalid_mode"})
+    assert bad.status_code == 422
+
+    sent = client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "teste de modo", "permission_mode": "auto"},
+    )
+    assert sent.status_code == 200
+    snap = sent.json()
+    assert snap["thread"]["permission_mode"] == "auto"
+    assert snap["messages"][1]["metadata"]["permission_mode"] == "auto"
+    assert "Auto" in snap["messages"][1]["content"]

@@ -238,7 +238,11 @@ class ChatService:
 
     @staticmethod
     def _format_capabilities_note(
-        *, allow_web_search: bool, allow_browser: bool, has_attachments: bool
+        *,
+        allow_web_search: bool,
+        allow_browser: bool,
+        has_attachments: bool,
+        permission_mode: str = "turbo",
     ) -> str:
         caps: list[str] = []
         if allow_web_search:
@@ -249,9 +253,20 @@ class ChatService:
             )
         if has_attachments:
             caps.append("leitura direta dos arquivos anexados")
-        if not caps:
-            return ""
-        return f"[Permissões ativas nesta sessão: {'; '.join(caps)}.]\n"
+
+        perm_notes = {
+            "review": "Modo Request Review (somente leitura): antes de executar qualquer comando ou alterar arquivos, apresente o plano/comandos e solicite aprovação explícita do usuário.",
+            "default": "Modo Default: peça confirmação explícita do usuário antes de operações sensíveis, destrutivas ou comandos externos.",
+            "auto": "Modo Auto: decida automaticamente quando executar comandos de forma segura.",
+            "turbo": "Modo Turbo: execute comandos e ferramentas livremente sem restrições.",
+        }
+        perm_line = perm_notes.get((permission_mode or "turbo").strip().lower(), "")
+        parts: list[str] = []
+        if perm_line:
+            parts.append(f"[Permissões locais: {perm_line}]")
+        if caps:
+            parts.append(f"[Capacidades ativas nesta sessão: {'; '.join(caps)}.]")
+        return ("\n".join(parts) + "\n") if parts else ""
 
     def get_snapshot(self, thread_id: str) -> dict[str, Any] | None:
         snap = self.store.get_chat_snapshot(thread_id)
@@ -275,6 +290,7 @@ class ChatService:
         dry_run: bool | None = None,
         plan_mode: bool = False,
         orchestrator_enabled: bool = False,
+        permission_mode: str = "turbo",
         web_search_enabled: bool = True,
         browser_enabled: bool = True,
     ) -> dict[str, Any]:
@@ -305,6 +321,7 @@ class ChatService:
             dry_run=use_dry,
             plan_mode=plan_mode,
             orchestrator_enabled=orchestrator_enabled,
+            permission_mode=permission_mode,
             web_search_enabled=web_search_enabled,
             browser_enabled=browser_enabled,
         )
@@ -332,6 +349,7 @@ class ChatService:
         dry_run: bool | None = None,
         plan_mode: bool | None = None,
         orchestrator_enabled: bool | None = None,
+        permission_mode: str | None = None,
         web_search_enabled: bool | None = None,
         browser_enabled: bool | None = None,
     ) -> dict[str, Any]:
@@ -356,6 +374,11 @@ class ChatService:
             else orchestrator_enabled
         )
         use_plan = thread["plan_mode"] if plan_mode is None else plan_mode
+        use_perm = (
+            (permission_mode or thread.get("permission_mode") or "turbo").strip().lower()
+        )
+        if use_perm not in {"review", "default", "auto", "turbo"}:
+            use_perm = "turbo"
         use_web_search = (
             thread.get("web_search_enabled", True)
             if web_search_enabled is None
@@ -384,6 +407,7 @@ class ChatService:
             "dry_run": use_dry,
             "plan_mode": use_plan,
             "orchestrator_enabled": use_orch,
+            "permission_mode": use_perm,
             "web_search_enabled": use_web_search,
             "browser_enabled": use_browser,
         }
@@ -495,13 +519,14 @@ class ChatService:
             allow_web_search=use_web_search,
             allow_browser=use_browser,
             has_attachments=bool(attachments),
+            permission_mode=use_perm,
         )
 
         if prev_session_id:
             # Continuing existing CLI session -> send ONLY the new message + any attachments (hits prompt cache!)
             prompt = (
                 f"{caps_prefix}{user_payload_with_files}"
-                if (attachments or use_web_search or use_browser)
+                if (attachments or use_web_search or use_browser or use_perm != "turbo")
                 else user_payload_with_files
             )
         elif is_normal_chat:
@@ -539,7 +564,13 @@ class ChatService:
                 if thread["kind"] == "project_branch" and thread["project_dir"]
                 else "em conversa direta"
             )
-            mode_tag = "Modo Plan · " if use_plan else ""
+            perm_labels = {
+                "review": "Request Review",
+                "default": "Default",
+                "auto": "Auto",
+                "turbo": "Turbo",
+            }
+            mode_tag = f"Modo Plan · " if use_plan else f"{perm_labels.get(use_perm, use_perm)} · "
             caps_tags: list[str] = []
             if use_web_search:
                 caps_tags.append("Pesquisa Web")
@@ -573,6 +604,7 @@ class ChatService:
             reply_meta = {
                 "dry_run": True,
                 "plan_mode": use_plan,
+                "permission_mode": use_perm,
                 "web_search_enabled": use_web_search,
                 "browser_enabled": use_browser,
             }
@@ -609,6 +641,7 @@ class ChatService:
                 lightweight_chat=is_normal_chat and not use_plan,
                 allow_web_search=use_web_search,
                 allow_browser=use_browser,
+                permission_mode=use_perm,
                 extra_dirs=extra_dirs or None,
                 image_paths=image_paths or None,
                 timeout=240 if (use_browser or use_web_search) else 180,

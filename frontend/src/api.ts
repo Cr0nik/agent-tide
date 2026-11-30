@@ -2,6 +2,7 @@ import type {
   AppUserSettings,
   BranchInfo,
   ChatAttachment,
+  ChatPermissionMode,
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
@@ -151,6 +152,7 @@ export const api = {
     dry_run?: boolean;
     plan_mode?: boolean;
     orchestrator_enabled?: boolean;
+    permission_mode?: ChatPermissionMode;
     web_search_enabled?: boolean;
     browser_enabled?: boolean;
   }) =>
@@ -175,6 +177,7 @@ export const api = {
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      permission_mode?: ChatPermissionMode;
       web_search_enabled?: boolean;
       browser_enabled?: boolean;
       pinned?: boolean;
@@ -231,6 +234,7 @@ export const api = {
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      permission_mode?: ChatPermissionMode;
       web_search_enabled?: boolean;
       browser_enabled?: boolean;
     }

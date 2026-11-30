@@ -19,6 +19,7 @@ const SettingsView = lazy(() =>
 import type {
   AppUserSettings,
   BranchInfo,
+  ChatPermissionMode,
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
@@ -565,6 +566,7 @@ export default function App() {
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      permission_mode?: ChatPermissionMode;
       web_search_enabled?: boolean;
       browser_enabled?: boolean;
     }) => {
@@ -666,6 +668,7 @@ export default function App() {
           dry_run: cur.thread.dry_run,
           plan_mode: cur.thread.plan_mode,
           orchestrator_enabled: cur.thread.orchestrator_enabled,
+          permission_mode: cur.thread.permission_mode ?? "turbo",
           web_search_enabled: cur.thread.web_search_enabled ?? true,
           browser_enabled: cur.thread.browser_enabled ?? true,
         });

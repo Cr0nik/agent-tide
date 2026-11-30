@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     dry_run INTEGER NOT NULL DEFAULT 1,
     plan_mode INTEGER NOT NULL DEFAULT 0,
     orchestrator_enabled INTEGER NOT NULL DEFAULT 0,
+    permission_mode TEXT NOT NULL DEFAULT 'turbo',
     web_search_enabled INTEGER NOT NULL DEFAULT 1,
     browser_enabled INTEGER NOT NULL DEFAULT 1,
     cli_session_id TEXT DEFAULT '',
