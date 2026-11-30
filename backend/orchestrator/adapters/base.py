@@ -211,6 +211,7 @@ class AdapterResult:
     session_id: str = ""
     denied_actions: list[str] = field(default_factory=list)
     cancelled: bool = False
+    timed_out: bool = False
 
 
 class BaseCLIAdapter(ABC):
@@ -495,6 +496,7 @@ class BaseCLIAdapter(ABC):
                     model=model,
                     effort=effort,
                     exit_code=124,
+                    timed_out=True,
                     error_summary=f"Timeout após {timeout}s executando {self.provider_name}.",
                     raw_stderr=str(exc),
                 )
@@ -640,6 +642,7 @@ class BaseCLIAdapter(ABC):
                     raw_stdout=compress_stdout(raw_out),
                     raw_stderr=compress_stdout(raw_err),
                     exit_code=124,
+                    timed_out=True,
                     error_summary=timeout_reason,
                     session_id=self.extract_session_id(raw_out),
                 )

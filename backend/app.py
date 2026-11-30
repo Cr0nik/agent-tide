@@ -430,6 +430,20 @@ def create_app(
             status = 404 if "não encontrada" in msg else 400
             raise HTTPException(status_code=status, detail=msg)
 
+    @app.post("/api/chats/{thread_id}/messages/{message_id}/retry")
+    def retry_chat_message(thread_id: str, message_id: str) -> dict[str, Any]:
+        lock = chats.turn_lock(thread_id)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Aguarde a tentativa atual terminar.")
+        try:
+            return chats.send_message(thread_id, retry_message_id=message_id)
+        except ValueError as exc:
+            msg = str(exc)
+            status = 404 if "não encontrada" in msg else 409
+            raise HTTPException(status_code=status, detail=msg)
+        finally:
+            lock.release()
+
     @app.post("/api/chats/{thread_id}/stop")
     def stop_chat(thread_id: str) -> dict[str, Any]:
         try:

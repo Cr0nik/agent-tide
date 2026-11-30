@@ -537,15 +537,15 @@ class ChatService:
                     **attempt_options,
                 )
             self.engine.quota.invalidate(provider)
+            if (last.cancelled or last.timed_out) and stage == "chat" and last.session_id:
+                self.store.update_chat_thread(
+                    thread["id"],
+                    provider=provider,
+                    model=last.model,
+                    effort=last.effort,
+                    cli_session_id=last.session_id,
+                )
             if last.cancelled:
-                if stage == "chat" and last.session_id:
-                    self.store.update_chat_thread(
-                        thread["id"],
-                        provider=provider,
-                        model=last.model,
-                        effort=last.effort,
-                        cli_session_id=last.session_id,
-                    )
                 return last
             if last.rate_limited:
                 self.engine.cooldown.trigger_cooldown(provider, last.rate_limit_reason)
@@ -634,7 +634,7 @@ class ChatService:
         self,
         thread_id: str,
         *,
-        content: str,
+        content: str = "",
         attachment_ids: list[str] | None = None,
         provider: str | None = None,
         model: str | None = None,
@@ -645,10 +645,47 @@ class ChatService:
         permission_mode: str | None = None,
         web_search_enabled: bool | None = None,
         browser_enabled: bool | None = None,
+        retry_message_id: str | None = None,
     ) -> dict[str, Any]:
         thread = self.store.get_chat_thread(thread_id)
         if not thread:
             raise ValueError(f"Conversa '{thread_id}' não encontrada.")
+
+        existing_msgs = self.store.list_chat_messages(thread_id)
+        retry_reply: dict[str, Any] | None = None
+        retry_context = ""
+        if retry_message_id is not None:
+            if not existing_msgs or existing_msgs[-1]["id"] != retry_message_id:
+                raise ValueError("Só é possível tentar novamente o último turno da conversa.")
+            latest = existing_msgs.pop()
+            if latest["role"] == "assistant":
+                meta = latest["metadata"]
+                if (
+                    meta.get("execution_report") or meta.get("voice_call")
+                    or not (meta.get("stopped") or meta.get("rate_limited") or meta.get("error")
+                            or (meta.get("orchestrated_run_id") and latest["content"].startswith("Status do planejamento: ")))
+                    or not existing_msgs or existing_msgs[-1]["role"] != "user"
+                ):
+                    raise ValueError("A última mensagem não tem uma tentativa pendente.")
+                retry_reply = latest
+                orchestrator_enabled = bool(meta.get("orchestrated_run_id"))
+                if orchestrator_enabled and meta["orchestrated_run_id"] != thread.get("linked_run_id"):
+                    raise ValueError("O planejamento associado à mensagem mudou.")
+                latest = existing_msgs.pop()
+            if latest["role"] != "user" or latest["metadata"].get("voice_call"):
+                raise ValueError("A última mensagem não tem uma tentativa pendente.")
+            content = latest["content"]
+            attachment_ids = [
+                a["id"] for a in self.store.list_chat_attachments(thread_id)
+                if a["message_id"] == latest["id"]
+            ]
+            retry_context = (
+                "[Retomada da última mensagem. Confira o estado atual e continue o trabalho pendente, "
+                "preservando o que já foi concluído.]\n"
+            )
+            partial = (retry_reply or {}).get("metadata", {}).get("partial_text")
+            if isinstance(partial, str) and partial:
+                retry_context += f"[Resposta parcial da tentativa interrompida]\n{partial[-2400:]}\n\n"
 
         clean_ids = [aid for aid in (attachment_ids or []) if aid][:MAX_ATTACHMENTS_PER_MESSAGE]
         attachments = (
@@ -698,7 +735,6 @@ class ChatService:
             use_effort, service_tier = adapter.resolve_chat_options(use_model, use_effort, saved_tier)
         use_dry = thread["dry_run"] if dry_run is None else dry_run
 
-        existing_msgs = self.store.list_chat_messages(thread_id)
         updates: dict[str, Any] = {
             "provider": use_provider,
             "model": use_model,
@@ -716,21 +752,17 @@ class ChatService:
                 updates["title"] = derived
         self.store.update_chat_thread(thread_id, **updates)
 
-        public_attachments = [_public_attachment(a) for a in attachments]
-        user_meta = {"attachments": public_attachments} if public_attachments else {}
-        user_msg = self.store.add_chat_message(
-            thread_id=thread_id,
-            role="user",
-            content=clean_content,
-            provider=use_provider,
-            model=use_model,
-            effort=use_effort,
-            metadata=user_meta,
-        )
-        if attachments:
-            self.store.bind_attachments_to_message(
-                thread_id, [a["id"] for a in attachments], user_msg["id"]
+        if retry_message_id is None:
+            public_attachments = [_public_attachment(a) for a in attachments]
+            user_meta = {"attachments": public_attachments} if public_attachments else {}
+            user_msg = self.store.add_chat_message(
+                thread_id=thread_id, role="user", content=clean_content, provider=use_provider,
+                model=use_model, effort=use_effort, metadata=user_meta,
             )
+            if attachments:
+                self.store.bind_attachments_to_message(
+                    thread_id, [a["id"] for a in attachments], user_msg["id"]
+                )
 
         attachments_prompt = self._format_attachments_prompt(attachments)
         effective_user_text = clean_content or "Analise os arquivos anexados pelo usuário."
@@ -755,6 +787,14 @@ class ChatService:
                 mode = thread["orchestrator_mode"] or settings["mode"]
                 linked_id = str(thread.get("linked_run_id") or "")
                 existing_run = self.store.get_run(linked_id) if linked_id else None
+                if retry_message_id is not None and existing_run and existing_run["status"] not in {
+                    "awaiting_approval", "paused", "failed",
+                }:
+                    raise ValueError("O planejamento mudou. Confira o estado atual no cartão do Orquestrador.")
+                if retry_message_id is not None and existing_run and any(
+                    cp["status"] != "pending" for cp in self.store.list_checkpoints(existing_run["id"])
+                ):
+                    raise ValueError("Use Retomar no cartão do Orquestrador para continuar os checkpoints.")
 
                 # If a linked run is currently active, pause it cleanly before applying the new message
                 if existing_run and existing_run["status"] in {
@@ -793,7 +833,7 @@ class ChatService:
                     return self.get_snapshot(thread_id)  # type: ignore[return-value]
 
                 # Case A2: Linked run paused with checkpoints -> record user's guidance and continue from next checkpoint
-                if existing_run and existing_run["status"] == "paused":
+                if retry_message_id is None and existing_run and existing_run["status"] == "paused":
                     existing_cps = self.store.list_checkpoints(existing_run["id"])
                     if existing_cps:
                         self.store.update_run(
@@ -829,7 +869,7 @@ class ChatService:
                 # Case A3: Linked run awaiting approval (or paused before checkpoints) -> adjust SAME plan preserving original goal!
                 replanning_existing = bool(
                     existing_run
-                    and existing_run["status"] in {"awaiting_approval", "paused"}
+                    and (existing_run["status"] in {"awaiting_approval", "paused"} or retry_message_id is not None)
                 )
                 if replanning_existing and existing_run is not None:
                     run = existing_run
@@ -839,15 +879,14 @@ class ChatService:
                         dry_run=bool(use_dry),
                         provider_order=settings["provider_order"],
                     )
-                    self.engine.handoff.log_decision(
-                        run["id"],
-                        "user",
-                        "Resposta / ajuste do usuário ao plano",
-                        user_payload_with_files,
-                    )
+                    if retry_message_id is None:
+                        self.engine.handoff.log_decision(
+                            run["id"], "user", "Resposta / ajuste do usuário ao plano", user_payload_with_files,
+                        )
+                    feedback = "" if retry_message_id is not None and run["goal"] == user_payload_with_files else user_payload_with_files
                     run_snap = self.engine.run_plan(
                         run["id"],
-                        feedback=user_payload_with_files,
+                        feedback=feedback,
                         cancel_event=cancel_ev,
                     )
                 else:
@@ -910,6 +949,7 @@ class ChatService:
                     reply_meta = {
                         "orchestrated_run_id": run["id"],
                         "planner_attempt": planner_details.get("attempt"),
+                        "error": True,
                     }
 
                 self.store.add_chat_message(
@@ -920,6 +960,7 @@ class ChatService:
                     model=planner_details.get("model", ""),
                     effort=planner_details.get("effort", ""),
                     metadata=reply_meta,
+                    message_id=retry_reply["id"] if retry_reply else None,
                 )
                 self.engine._emit(
                     "chat.message_created",
@@ -1033,7 +1074,7 @@ class ChatService:
                 res = self._invoke_chat_turn(
                     thread, existing_msgs, selection=(use_provider, use_model, use_effort),
                     profile_mode=thread["orchestrator_mode"] or settings["mode"], stage=cli_stage,
-                    payload=f"Usuário: {user_payload_with_files}", profile_prefix=profile_prefix,
+                    payload=f"{retry_context}Usuário: {user_payload_with_files}", profile_prefix=profile_prefix,
                     caps_prefix=caps_prefix, work_dir=work_dir, service_tier=service_tier,
                     cancel_event=cancel_ev,
                     options={
@@ -1047,9 +1088,9 @@ class ChatService:
                 if res.cancelled:
                     partial_out = (res.output_text or "").strip()
                     reply_text = (
-                        f"{partial_out}\n\n⏹️ Execução interrompida pelo usuário. Envie sua próxima mensagem para continuar de onde parou."
+                        f"{partial_out}\n\n⏹️ Execução interrompida pelo usuário."
                         if partial_out
-                        else "⏹️ Execução interrompida pelo usuário. Envie sua próxima mensagem para continuar de onde parou."
+                        else "⏹️ Execução interrompida pelo usuário."
                     )
                     reply_meta = {"stopped": True, "partial_text": partial_out}
                 elif res.rate_limited:
@@ -1058,6 +1099,8 @@ class ChatService:
                 elif not res.ok:
                     reply_text = f"⚠️ Erro ao executar {use_provider} ({use_model} / {use_effort}):\n{res.error_summary}"
                     reply_meta = {"error": True}
+                    if res.timed_out and res.output_text.strip():
+                        reply_meta["partial_text"] = res.output_text.strip()
                 else:
                     reply_text = res.output_text or "(sem saída textual)"
                     reply_meta = {"dry_run": False, "exit_code": res.exit_code, "usage": usage_tokens}
@@ -1070,6 +1113,7 @@ class ChatService:
                 model=use_model,
                 effort=use_effort,
                 metadata=reply_meta,
+                message_id=retry_reply["id"] if retry_reply else None,
             )
             self.engine._emit(
                 "chat.message_created",

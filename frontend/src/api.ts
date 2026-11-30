@@ -252,6 +252,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  retryChatMessage: (threadId: string, messageId: string) =>
+    req<ChatSnapshot>(`/chats/${threadId}/messages/${messageId}/retry`, { method: "POST" }),
+
   stopChat: (threadId: string) =>
     req<ChatSnapshot>(`/chats/${threadId}/stop`, { method: "POST" }),
 

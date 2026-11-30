@@ -186,7 +186,7 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             cmd = [
                 executable,
                 "--output-format",
-                "json",
+                "stream-json" if stage in {"execute", "chat"} else "json",
             ]
             if stage in {"plan", "cross_review"}:
                 cmd.extend(["--mode", "plan"])
@@ -256,22 +256,50 @@ class GeminiCLIAdapter(BaseCLIAdapter):
     @staticmethod
     def _print_result(stdout: str) -> dict[str, Any] | None:
         raw = stdout.strip()
-        for candidate in (raw, raw.rsplit("\n", 1)[-1].strip()):
+        streaming = False
+        for candidate in (raw, *reversed(raw.splitlines())):
+            candidate = candidate.strip()
             if not candidate.startswith("{"):
                 continue
             try:
                 data = json.loads(candidate)
             except ValueError:
                 continue
-            if isinstance(data, dict) and any(key in data for key in ("response", "text", "result")):
+            if not isinstance(data, dict):
+                continue
+            event = data.get("event")
+            if event == "result" and isinstance(data.get("result"), dict):
+                return data["result"]
+            if event in ("init", "step_update"):
+                streaming = True
+            elif not event and any(key in data for key in ("response", "text", "result")):
                 return data
-        return None
+        # Progress events alone are never a checkpoint report.
+        return {} if streaming else None
 
     def parse_output(self, stdout: str, stderr: str) -> str:
         result = self._print_result(stdout)
         if result is None:
             return stdout.strip() or stderr.strip()
         return str(result.get("response") or result.get("text") or result.get("result") or "")
+
+    def extract_usage(self, stdout: str) -> dict[str, int]:
+        result = self._print_result(stdout)
+        return super().extract_usage(json.dumps(result) if result is not None else stdout)
+
+    def extract_progress_event(self, line: str) -> str:
+        try:
+            data = json.loads(line)
+        except ValueError:
+            return ""
+        step = data.get("step_update") if isinstance(data, dict) else None
+        if not isinstance(step, dict) or step.get("state") != "ACTIVE":
+            return ""
+        if step.get("step_type") == "tool" and step.get("tool_name"):
+            return f"Executando ferramenta: {step['tool_name']}"
+        if step.get("step_type") == "agent_response":
+            return "Gemini está processando a solicitação."
+        return ""
 
     def extract_denied_actions(self, stdout: str) -> list[str]:
         result = self._print_result(stdout)

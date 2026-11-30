@@ -905,6 +905,7 @@ export default function App() {
         if (activeChatIdRef.current === persistedId || activeChatIdRef.current === initialId) {
           setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
         }
+        if (persistedId !== DRAFT_CHAT_ID) await refreshActiveChat(persistedId);
         return null;
       } finally {
         setChatBusy(initialId, false);
@@ -918,8 +919,27 @@ export default function App() {
         });
       }
     },
-    [ensurePersistedChat, refreshChats, refreshProviders, setChatBusy]
+    [ensurePersistedChat, refreshActiveChat, refreshChats, refreshProviders, setChatBusy]
   );
+
+  const handleRetryChatMessage = useCallback(async (messageId: string) => {
+    const threadId = activeChatRef.current?.thread.id;
+    if (!threadId || threadId === DRAFT_CHAT_ID) return;
+    setChatBusy(threadId, true);
+    setErrorBanner(null);
+    try {
+      const snapshot = await api.retryChatMessage(threadId, messageId);
+      if (activeChatIdRef.current === threadId) setActiveChat(snapshot);
+      await Promise.all([refreshChats(), refreshProviders()]);
+    } catch (err) {
+      if (activeChatIdRef.current === threadId) {
+        setErrorBanner(err instanceof Error ? err.message : "Erro ao tentar novamente.");
+      }
+      await refreshActiveChat(threadId);
+    } finally {
+      setChatBusy(threadId, false);
+    }
+  }, [refreshActiveChat, refreshChats, refreshProviders, setChatBusy]);
 
   const handleStopChat = useCallback(async () => {
     const cur = activeChatRef.current;
@@ -1134,6 +1154,7 @@ export default function App() {
             stopping={stoppingChats.has(activeChat.thread.id)}
             liveActivity={liveActivityByThread[activeChat.thread.id] ?? ""}
             onSendMessage={handleSendChatMessage}
+            onRetryMessage={handleRetryChatMessage}
             onStopChat={handleStopChat}
             onEnsureThread={handleEnsureThreadId}
             onRefreshAfterVoiceTurn={handleRefreshAfterVoiceTurn}

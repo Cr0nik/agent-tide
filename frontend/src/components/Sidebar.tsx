@@ -778,13 +778,13 @@ export const Sidebar = memo(function Sidebar({
                 quota.windows.length > 0;
               const remPct = hasRealQuota ? quota.primary_percent_remaining! : null;
               const primaryWins = (quota?.windows ?? []).filter(
-                (w) => w.group === "primary" || w.kind === "session" || w.kind === "weekly"
+                (w) => w.group !== "secondary" && w.percent_remaining != null
               );
-              const win5h = primaryWins.find((w) => w.kind === "session" && w.group !== "secondary");
-              const win7d = primaryWins.find((w) => w.kind === "weekly" && w.group !== "secondary");
+              const win5h = primaryWins.find((w) => w.kind === "session");
+              const win7d = primaryWins.find((w) => w.kind === "weekly");
               const summaryWindows = [
-                win5h && win5h.percent_remaining != null ? { tag: "5h", win: win5h } : null,
-                win7d && win7d.percent_remaining != null ? { tag: "7d", win: win7d } : null,
+                win5h ? { tag: "5h", win: win5h } : null,
+                win7d ? { tag: "7d", win: win7d } : null,
               ].filter((entry): entry is { tag: string; win: NonNullable<typeof win5h> } => entry !== null);
               const limitingWin = quota?.windows.find(
                 (w) => w.id === quota.primary_limiting_window_id
@@ -831,7 +831,7 @@ export const Sidebar = memo(function Sidebar({
                     </span>
 
                     {isCooldown ? (
-                      <span className="inline-flex items-center gap-1 font-mono text-[10px] text-tide-amber shrink-0">
+                      <span title="Cooldown do provedor" className="inline-flex items-center gap-1 font-mono text-[10px] text-tide-amber shrink-0">
                         <Clock className="h-2.5 w-2.5" />
                         {formatShortCountdown(liveSec)}
                       </span>
@@ -852,7 +852,7 @@ export const Sidebar = memo(function Sidebar({
                     )}
                   </div>
 
-                  {hasRealQuota && !isCooldown && summaryWindows.length > 0 ? (
+                  {summaryWindows.length > 0 ? (
                     <div className="mt-1.5 space-y-1">
                       {summaryWindows.map(({ tag, win }) => {
                         const wRem = Math.round(win.percent_remaining!);

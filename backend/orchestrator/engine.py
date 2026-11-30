@@ -468,6 +468,7 @@ class OrchestratorEngine:
             "e SEMPRE devolva um relato textual objetivo com os arquivos, verificações e resultados reais. Se o MCP `handoff` não estiver disponível, conclua normalmente pelo relato textual.\n\n"
             "Só execute commit ou push quando o usuário pedir explicitamente essa ação neste repositório. "
             "Se precisar de autorização, solicite-a no relato.\n\n"
+            "Ao retomar após uma falha, verifique as alterações já existentes antes de continuar o checkpoint.\n\n"
             f"## Checkpoint Atual\n- Título: {checkpoint['title']}\n- Descrição: {checkpoint['description']}\n"
             f"- Critério de aceitação: {checkpoint['acceptance_criteria']}\n"
             f"- Tentativa anterior / erro: {checkpoint.get('last_error') or 'nenhum'}\n\n"
@@ -1090,6 +1091,7 @@ class OrchestratorEngine:
 
         self.store.update_run(run_id, status="executing", last_error="")
 
+        timed_out_providers: set[str] = set()
         while True:
             if pause_ev.is_set():
                 self.store.update_run(run_id, status="paused")
@@ -1111,8 +1113,8 @@ class OrchestratorEngine:
             # Choose active provider
             order = run["provider_order"]
             active = run.get("active_provider")
-            if not active or not self._is_provider_usable(active, dry_run=dry_run):
-                active = self._select_provider(order, dry_run=dry_run)
+            if not active or active in timed_out_providers or not self._is_provider_usable(active, dry_run=dry_run):
+                active = self._select_provider(order, dry_run=dry_run, exclude=timed_out_providers)
                 if not active:
                     err = "Todos os provedores da esteira estão em cooldown ou aguardando login."
                     self.store.update_run(run_id, status="paused", last_error=err)
@@ -1131,6 +1133,8 @@ class OrchestratorEngine:
 
             # Determine model tier & effort (auto-escalate if checkpoint marked escalated)
             is_escalated = next_cp["model_tier"] == "escalation" or next_cp["status"] == "escalated"
+            if (next_cp.get("last_error") or "").startswith(("Sem atividade por ", "Timeout após ")):
+                is_escalated = False  # Also handles runs stored before timeouts had their own path.
             tier = "escalation" if is_escalated else base_tier
             adapter = self.adapters[active]
             model, exec_effort = self.resolve_run_profile(
@@ -1215,7 +1219,9 @@ class OrchestratorEngine:
                 )
 
             if res.cancelled or pause_ev.is_set():
-                self.store.update_checkpoint(next_cp["id"], status="pending")
+                stopped_checkpoint = self.store.get_checkpoint(next_cp["id"])
+                if stopped_checkpoint and stopped_checkpoint["status"] == "running":
+                    self.store.update_checkpoint(next_cp["id"], status="pending")
                 self.store.update_run(run_id, status="paused")
                 return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
@@ -1257,7 +1263,7 @@ class OrchestratorEngine:
                     stash_ref=stash_info.get("stash_ref", ""),
                     last_error=res.rate_limit_reason,
                 )
-                next_provider = self._select_provider(order, dry_run=dry_run, exclude={active})
+                next_provider = self._select_provider(order, dry_run=dry_run, exclude={active} | timed_out_providers)
                 self._emit(
                     "tide.failover",
                     run_id=run_id,
@@ -1276,7 +1282,11 @@ class OrchestratorEngine:
                 )
                 self._sleep_if_paced()
                 if not next_provider:
-                    err = "Cota esgotada em todos os provedores disponíveis. Aguardando cooldown ou desbloqueio manual."
+                    err = (
+                        "Não há outro provedor disponível para retomar este checkpoint."
+                        if timed_out_providers
+                        else "Cota esgotada em todos os provedores disponíveis. Aguardando cooldown ou desbloqueio manual."
+                    )
                     self.store.update_run(run_id, status="paused", last_error=err)
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 self.store.update_run(run_id, status="executing", active_provider=next_provider)
@@ -1288,7 +1298,37 @@ class OrchestratorEngine:
                 return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
             saved_checkpoint = self.store.get_checkpoint(next_cp["id"])
             recorded = saved_checkpoint if saved_checkpoint and saved_checkpoint["status"] == "completed" else None
-            report = res.output_text.strip() or (recorded or {}).get("summary", "")
+            if res.timed_out and not recorded:
+                timed_out_providers.add(active)
+                attempts = int(next_cp["attempts"]) + 1
+                self.store.update_checkpoint(
+                    next_cp["id"], status="pending", attempts=attempts,
+                    last_error=res.error_summary, last_error_hash="", same_error_count=0,
+                )
+                self._emit(
+                    "checkpoint.log", run_id=run_id, provider=active, checkpoint_id=next_cp["id"],
+                    payload={"level": "warn", "message": f"Tentativa #{attempts}: {res.error_summary}"},
+                )
+                next_provider = self._select_provider(order, dry_run=dry_run, exclude=timed_out_providers)
+                if next_provider:
+                    self.store.update_run(run_id, active_provider=next_provider)
+                    self._emit(
+                        "tide.failover", run_id=run_id, provider=next_provider, checkpoint_id=next_cp["id"],
+                        payload={"from_provider": active, "to_provider": next_provider, "reason": res.error_summary},
+                    )
+                    continue
+
+                err = (
+                    f"Checkpoint #{next_cp['seq']}: {res.error_summary} "
+                    "Sem outro provedor disponível. Use Retomar para continuar deste checkpoint."
+                )
+                self.store.update_run(run_id, status="paused", last_error=err)
+                self._emit(
+                    "run.paused", run_id=run_id, provider=active, checkpoint_id=next_cp["id"], payload={"reason": err}
+                )
+                return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
+
+            report = (recorded or {}).get("summary") or res.output_text.strip()
             if res.ok and len(report) < 8:
                 res.ok = False
                 res.error_summary = "O CLI terminou sem registrar o trabalho e a validação do checkpoint."
@@ -1296,7 +1336,7 @@ class OrchestratorEngine:
                     res.error_summary += " Ações bloqueadas: " + ", ".join(res.denied_actions) + "."
 
             # Case C: Execution failure -> record_failure + auto-escalation after 2 identical errors
-            if not res.ok:
+            if not res.ok and not (res.timed_out and recorded):
                 fail_info = self.handoff.record_failure(next_cp["id"], res.error_summary)
                 self._emit(
                     "checkpoint.log",
@@ -1326,7 +1366,8 @@ class OrchestratorEngine:
             changed = list(dict.fromkeys([*(recorded or {}).get("files_changed", []), *res.files_changed]))
 
             summary_text = (recorded or {}).get("summary") or compress_stdout(report, 2600)
-            self.handoff.save_checkpoint(next_cp["id"], summary_text, changed)
+            if not recorded or changed != recorded["files_changed"]:
+                self.handoff.save_checkpoint(next_cp["id"], summary_text, changed)
             self._emit(
                 "checkpoint.completed",
                 run_id=run_id,
@@ -1341,6 +1382,7 @@ class OrchestratorEngine:
                     "log": compress_stdout(res.raw_stdout or summary_text, 800),
                 },
             )
+            timed_out_providers.clear()
 
     def _is_provider_usable(self, provider: str, *, dry_run: bool) -> bool:
         if provider not in self.adapters:

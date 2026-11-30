@@ -4,6 +4,7 @@ import {
   FileText,
   GitBranch,
   Loader2,
+  RotateCcw,
   Square,
   User,
   Volume2,
@@ -59,6 +60,7 @@ interface ChatWorkspaceProps {
     attachmentIds?: string[],
     localFiles?: File[]
   ) => Promise<string | null>;
+  onRetryMessage: (messageId: string) => Promise<void>;
   onStopChat: () => Promise<void>;
   onEnsureThread?: () => Promise<string | null>;
   onRefreshAfterVoiceTurn: () => Promise<void>;
@@ -206,12 +208,14 @@ interface ChatMessageItemProps {
   message: ChatMessage;
   isSpeaking: boolean;
   onSpeak: (msgId: string, content: string) => void;
+  onRetry?: (messageId: string) => Promise<void>;
 }
 
 const ChatMessageItem = memo(function ChatMessageItem({
   message: m,
   isSpeaking,
   onSpeak,
+  onRetry,
 }: ChatMessageItemProps) {
   const isUser = m.role === "user";
   const attachments = extractMessageAttachments(m.metadata);
@@ -248,6 +252,17 @@ const ChatMessageItem = memo(function ChatMessageItem({
 
         {/* Body */}
         {m.content && <div className="whitespace-pre-wrap break-words">{m.content}</div>}
+
+        {onRetry && (
+          <button
+            type="button"
+            onClick={() => void onRetry(m.id)}
+            className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-tide-ready/30 bg-tide-ready/10 px-2.5 py-1 text-xs font-medium text-tide-ready hover:bg-tide-ready/20"
+          >
+            <RotateCcw aria-hidden="true" className="h-3 w-3" />
+            Tentar novamente
+          </button>
+        )}
 
         {/* Bottom Footer: Model & Provider metadata + Replay Jarvis voice */}
         {!isUser && (
@@ -298,19 +313,22 @@ const ChatMessageList = memo(function ChatMessageList({
   messages,
   speakingMsgId,
   onSpeak,
+  onRetryLatest,
 }: {
   messages: ChatMessage[];
   speakingMsgId: string | null;
   onSpeak: (msgId: string, content: string) => void;
+  onRetryLatest?: (messageId: string) => Promise<void>;
 }) {
   return (
     <>
-      {messages.map((m) => (
+      {messages.map((m, index) => (
         <ChatMessageItem
           key={m.id}
           message={m}
           isSpeaking={speakingMsgId === m.id}
           onSpeak={onSpeak}
+          onRetry={index === messages.length - 1 ? onRetryLatest : undefined}
         />
       ))}
     </>
@@ -331,6 +349,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   stopping = false,
   liveActivity = "",
   onSendMessage,
+  onRetryMessage,
   onStopChat,
   onEnsureThread,
   onRefreshAfterVoiceTurn,
@@ -835,6 +854,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       : "J.A.R.V.I.S está pensando...");
 
   const hasPendingTurn = pendingUserText !== null || pendingUserAttachments.length > 0;
+  const latest = messages[messages.length - 1];
+  const latestMeta = latest?.metadata;
+  const planRetryAllowed = !latestMeta?.orchestrated_run_id || (
+    latestMeta.orchestrated_run_id === linked_run?.run.id &&
+    ["awaiting_approval", "paused", "failed"].includes(linked_run.run.status) &&
+    linked_run.checkpoints.every((cp) => cp.status === "pending")
+  );
+  const canRetryLatest = !busy && !stopping && !hasPendingTurn && !callOpen && latest &&
+    !latestMeta?.voice_call && !latestMeta?.execution_report && planRetryAllowed &&
+    (latest.role === "user" ||
+      (latest.role === "assistant" && messages[messages.length - 2]?.role === "user" &&
+        (latestMeta?.stopped || latestMeta?.rate_limited || latestMeta?.error ||
+          (latestMeta?.orchestrated_run_id && latest.content.startsWith("Status do planejamento: ")))));
   const showEmptyHero = messages.length === 0 && !linked_run && !hasPendingTurn;
 
   const headerQuota = currentProvider?.usage?.quota;
@@ -1008,6 +1040,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 messages={messages}
                 speakingMsgId={speakingMsgId}
                 onSpeak={handleSpeakMessage}
+                onRetryLatest={canRetryLatest ? onRetryMessage : undefined}
               />
 
               {/* Optimistic User Bubble while awaiting response */}

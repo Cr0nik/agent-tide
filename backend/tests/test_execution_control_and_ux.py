@@ -3,11 +3,13 @@ cross-review retry, Codex non-interactive policy, and untitled new chats."""
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
@@ -199,6 +201,145 @@ def test_real_subprocess_cancellation_terminates_quickly(tmp_path: Path, monkeyp
     assert res.cancelled is True
     assert res.ok is False
     assert elapsed < 4.0
+
+
+def test_agy_stream_progress_and_final_report(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "stream.db")
+    adapter = OrchestratorEngine(store=store, home_dir=tmp_path).adapters["gemini"]
+    command = adapter.build_command(executable="agy.exe", stage="execute", model="test", project_dir=tmp_path)
+    assert command[command.index("--output-format") + 1] == "stream-json"
+
+    step = json.dumps({"event": "step_update", "step_update": {
+        "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
+    }})
+    result = json.dumps({"event": "result", "result": {
+        "response": "Validação concluída.", "usage": {"input_tokens": 42},
+        "denied_actions": [{"action": "command"}],
+    }})
+    assert adapter.extract_progress_event(step) == "Executando ferramenta: read_file"
+    assert adapter.parse_output(step, "") == ""
+    stdout = f"{step}\n{result}\n"
+    assert adapter.parse_output(stdout, "") == "Validação concluída."
+    assert adapter.extract_usage(stdout)["input_tokens"] == 42
+    assert adapter.extract_denied_actions(stdout) == ["command"]
+
+
+@pytest.mark.parametrize("recovery", ["pause", "failover", "exhausted", "saved"])
+def test_checkpoint_timeout_preserves_progress(tmp_path: Path, monkeypatch, recovery: str) -> None:
+    _, store, engine = _make_env(tmp_path, monkeypatch)
+    order = ["gemini", "codex"] if recovery in {"failover", "exhausted"} else ["gemini"]
+    run = store.create_run(goal="Validar", project_dir=str(tmp_path), provider_order=order)
+    first, second = store.create_checkpoints(run["id"], [{"seq": 1, "title": "Preparar"}, {"seq": 2, "title": "Validar"}])
+    engine.handoff.save_checkpoint(first["id"], "Preparação concluída.", ["prep.txt"])
+    timeout_error = "Sem atividade por 300s executando gemini."
+    store.update_checkpoint(second["id"], status="escalated", model_tier="escalation", attempts=4, last_error=timeout_error)
+    calls = []
+
+    def timeout(**kw):
+        calls.append(("gemini", kw["model_tier"]))
+        (tmp_path / "partial.txt").write_text("preserved", encoding="utf-8")
+        if recovery == "saved":
+            engine.handoff.save_checkpoint(second["id"], "Validação concluída antes do timeout.", ["partial.txt"])
+        return AdapterResult(False, "gemini", kw["model_override"], timed_out=True, error_summary=timeout_error)
+
+    def complete(**kw):
+        calls.append(("codex", kw["model_tier"]))
+        assert (tmp_path / "partial.txt").read_text(encoding="utf-8") == "preserved"
+        if recovery == "exhausted":
+            return AdapterResult(
+                False, "codex", kw["model_override"], timed_out=True,
+                error_summary="Timeout após 900s executando codex.",
+            )
+        return AdapterResult(True, "codex", kw["model_override"], output_text="Validação concluída.")
+
+    monkeypatch.setattr(engine.adapters["gemini"], "invoke", timeout)
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", complete)
+    snapshot = engine.execute_run_sync(run["id"])
+    assert snapshot["checkpoints"][0]["summary"] == "Preparação concluída."
+    assert calls == [(provider, "executor_eco") for provider in order]
+    if recovery in {"pause", "exhausted"}:
+        assert snapshot["run"]["status"] == "paused"
+        assert snapshot["checkpoints"][1]["status"] == "pending"
+        assert "Retomar" in snapshot["run"]["last_error"]
+    else:
+        assert snapshot["run"]["status"] == "completed"
+        assert snapshot["checkpoints"][1]["status"] == "completed"
+        saves = [event for event in snapshot["events"] if event["event_type"] == "checkpoint.saved"]
+        assert len(saves) == 2
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_retry_reuses_chat_session_message_and_attachment(tmp_path: Path, monkeypatch, cancelled: bool) -> None:
+    client, store, engine = _make_env(tmp_path, monkeypatch)
+    thread_id = client.post("/api/chats", json={"provider": "codex", "dry_run": False}).json()["thread"]["id"]
+    path = f"/api/chats/{thread_id}"
+    upload = client.post(f"{path}/attachments", files={"files": ("dados.txt", b"sample", "text/plain")})
+    attachment_id = upload.json()["attachments"][0]["id"]
+    calls = []
+
+    def invoke(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return AdapterResult(
+                False, "codex", kw["model_override"], cancelled=cancelled, timed_out=not cancelled,
+                session_id="cli-original",
+                output_text="Trecho salvo.", error_summary="Sem atividade.",
+            )
+        return AdapterResult(True, "codex", kw["model_override"], output_text="Concluído.", session_id="cli-original")
+
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", invoke)
+    original = client.post(f"{path}/messages", json={"content": "Analise", "attachment_ids": [attachment_id]}).json()
+    reply_id = original["messages"][-1]["id"]
+    assert original["messages"][-1]["metadata"]["stopped" if cancelled else "error"]
+    assert client.post(f"{path}/messages/{original['messages'][0]['id']}/retry").status_code == 409
+    updated = client.post(f"{path}/messages/{reply_id}/retry")
+    assert updated.status_code == 200
+    assert [m["id"] for m in updated.json()["messages"]] == [m["id"] for m in original["messages"]]
+    assert updated.json()["messages"][-1]["content"] == "Concluído."
+    assert calls[1]["session_id"] == "cli-original"
+    assert "Trecho salvo." in calls[1]["prompt"] and "dados.txt" in calls[1]["prompt"]
+    assert calls[1]["prompt"].count("Usuário: Analise") == 1
+    assert store.list_chat_attachments(thread_id)[0]["message_id"] == original["messages"][0]["id"]
+    assert client.post(f"{path}/messages/{reply_id}/retry").status_code == 409
+
+
+def test_retry_recovers_persisted_message_without_response(tmp_path: Path, monkeypatch) -> None:
+    client, store, engine = _make_env(tmp_path, monkeypatch)
+    thread_id = client.post("/api/chats", json={"provider": "codex", "dry_run": False}).json()["thread"]["id"]
+    user = store.add_chat_message(thread_id=thread_id, role="user", content="Continuar")
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", lambda **kw: AdapterResult(
+        True, "codex", kw["model_override"], output_text="Concluído.",
+    ))
+    path = f"/api/chats/{thread_id}/messages/{user['id']}/retry"
+    with client.app.state.chats.turn_lock(thread_id):
+        assert client.post(path).status_code == 409
+    retry = client.post(path)
+    assert retry.status_code == 200
+    messages = retry.json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[0]["id"] == user["id"]
+
+
+def test_retry_planning_keeps_run_and_original_goal(tmp_path: Path, monkeypatch) -> None:
+    client, _, engine = _make_env(tmp_path, monkeypatch)
+    thread_id = client.post("/api/chats", json={
+        "provider": "codex", "dry_run": False, "orchestrator_enabled": True,
+    }).json()["thread"]["id"]
+    path = f"/api/chats/{thread_id}/messages"
+    adapter = engine.adapters["codex"]
+    monkeypatch.setattr(adapter, "invoke", lambda **kw: AdapterResult(False, "codex", "model", error_summary="Timeout"))
+    old = client.post(path, json={"content": "Planejar validação"}).json()
+    run = old["linked_run"]["run"]
+    assert run["status"] == "failed"
+    plan = engine.mock_adapter.simulate_plan(run_id=run["id"], provider="codex", model="model", goal=run["goal"])
+    monkeypatch.setattr(adapter, "invoke", lambda **kw: plan)
+    retry = client.post(f"{path}/{old['messages'][-1]['id']}/retry")
+    assert retry.status_code == 200
+    snapshot = retry.json()
+    assert snapshot["linked_run"]["run"]["id"] == run["id"]
+    assert snapshot["linked_run"]["run"]["goal"] == run["goal"]
+    assert snapshot["linked_run"]["run"]["status"] == "awaiting_approval"
+    assert len(snapshot["messages"]) == len(old["messages"])
 
 
 def test_cross_review_retries_context_only_after_empty_response(tmp_path: Path, monkeypatch) -> None:
