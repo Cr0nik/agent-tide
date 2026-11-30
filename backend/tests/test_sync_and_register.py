@@ -14,6 +14,7 @@ from backend.scripts.bootstrap_economy import (
     bootstrap_economy,
     ensure_npm_tool,
 )
+from backend.scripts import register_stack
 from backend.scripts.register_stack import (
     _should_update_mcp_entry,
     inspect_provider_economy,
@@ -25,6 +26,33 @@ from backend.scripts.sync_skills import (
     list_bundled_skills,
     sync_all_skills,
 )
+
+
+def test_windows_codex_prefers_desktop_over_sandbox(tmp_path: Path, monkeypatch) -> None:
+    sandbox = tmp_path / ".codex" / ".sandbox-bin" / "codex.exe"
+    desktop = tmp_path / "OpenAI.Codex" / "app" / "resources" / "codex.exe"
+    for executable in (sandbox, desktop):
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+
+    path_cli = None
+
+    def resolve_path(_name, extra_candidates=None):
+        return path_cli or next((str(path) for path in extra_candidates or [] if path.is_file()), None)
+
+    monkeypatch.setattr(register_stack.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(register_stack, "get_user_home", lambda: tmp_path)
+    monkeypatch.setattr(register_stack, "resolve_executable", resolve_path)
+    monkeypatch.setattr(register_stack, "_registered_codex_executable", lambda _: desktop)
+
+    assert register_stack.resolve_codex_executable() == str(desktop)
+    path_cli = str(sandbox)
+    assert register_stack.resolve_codex_executable() == str(desktop)
+    path_cli = str(tmp_path / "standalone" / "codex.exe")
+    assert register_stack.resolve_codex_executable() == path_cli
+    path_cli = None
+    desktop.unlink()
+    assert register_stack.resolve_codex_executable() == str(sandbox)
 
 
 def test_sync_rules_preserves_personal_rules_and_is_idempotent(tmp_path: Path) -> None:

@@ -14,7 +14,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -108,13 +110,49 @@ def resolve_agy_executable(
     return resolve_executable("agy", extra_candidates=candidates)
 
 
+@lru_cache(maxsize=1)
+def _registered_codex_executable(_minute: int) -> Path | None:
+    """Find Codex Desktop even when a GUI launcher omits it from PATH."""
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        return None
+    powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    try:
+        package = subprocess.run(
+            [
+                str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                "Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | "
+                "Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+            timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    for location in package.stdout.splitlines():
+        if location.strip():
+            executable = Path(location.strip()) / "app" / "resources" / "codex.exe"
+            if executable.is_file():
+                return executable
+    return None
+
+
 def resolve_codex_executable(home_dir: Path | None = None) -> str | None:
     home = Path(home_dir) if home_dir else get_user_home()
     is_win = platform.system().lower() == "windows"
     candidates: list[Path] = []
     if is_win:
+        sandbox_exe = home / ".codex" / ".sandbox-bin" / "codex.exe"
+        if home == get_user_home():
+            path_exe = resolve_executable("codex")
+            if path_exe and Path(path_exe) != sandbox_exe:
+                return path_exe
+            desktop_exe = _registered_codex_executable(int(time.monotonic() // 60))
+            if desktop_exe and desktop_exe.is_file():
+                return str(desktop_exe)
         appdata = os.environ.get("APPDATA")
-        candidates.append(home / ".codex" / ".sandbox-bin" / "codex.exe")
+        candidates.append(sandbox_exe)
         if appdata:
             candidates.append(Path(appdata) / "npm" / "codex.cmd")
         candidates.append(home / "AppData" / "Roaming" / "npm" / "codex.cmd")
