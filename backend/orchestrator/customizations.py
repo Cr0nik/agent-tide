@@ -295,3 +295,78 @@ def switch_git_branch(
     if res.returncode != 0:
         return {"ok": False, "error": (res.stderr or res.stdout).strip()}
     return {"ok": True, **inspect_git_branches(project_dir)}
+
+
+def create_git_worktree(
+    project_dir: str | Path, branch_name: str
+) -> dict[str, Any]:
+    """Create an isolated git worktree keeping the user's main checkout untouched."""
+    info = inspect_git_branches(project_dir)
+    if not info["is_git_repo"]:
+        return {"ok": False, "error": "Diretório não é um repositório Git."}
+    clean_branch = branch_name.strip()
+    if not re.match(r"^[A-Za-z0-9._/-]+$", clean_branch):
+        return {"ok": False, "error": "Nome de branch inválido para worktree."}
+
+    repo_root = Path(project_dir).resolve()
+    safe_dir = re.sub(r"[^A-Za-z0-9._-]+", "-", clean_branch).strip("-") or "worktree"
+    wt_root = repo_root.parent / f".agent-tide-worktrees" / repo_root.name / safe_dir
+    wt_root.parent.mkdir(parents=True, exist_ok=True)
+
+    git = shutil.which("git") or "git"
+    exists_branch = clean_branch in info["branches"]
+    args = (
+        ["worktree", "add", str(wt_root), clean_branch]
+        if exists_branch
+        else ["worktree", "add", "-b", clean_branch, str(wt_root)]
+    )
+    res = subprocess.run(
+        [git, *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        shell=False,
+    )
+    if res.returncode != 0:
+        return {"ok": False, "error": (res.stderr or res.stdout).strip()}
+    return {
+        "ok": True,
+        "worktree_path": str(wt_root),
+        "branch_name": clean_branch,
+        **inspect_git_branches(repo_root),
+    }
+
+
+def discover_local_git_projects(home_dir: Path | None = None, limit: int = 24) -> list[dict[str, str]]:
+    """Fast 1-level discovery of local Git repositories in common user directories."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    roots = [
+        home / "Desktop",
+        home / "Documents",
+        home / "projects",
+        home / "Projects",
+        home / "dev",
+        home / "code",
+    ]
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for base in roots:
+        if not base.exists() or not base.is_dir():
+            continue
+        try:
+            for child in sorted(base.iterdir(), key=lambda p: p.name.lower()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if (child / ".git").exists():
+                    resolved = str(child.resolve())
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        found.append({"name": child.name, "path": resolved})
+                        if len(found) >= limit:
+                            return found
+        except Exception:
+            continue
+    return found

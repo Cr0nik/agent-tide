@@ -187,17 +187,27 @@ export interface GitDiffSummary {
   stashes: string[];
 }
 
-// ---- Direct Chats, Branches & Customizations ----
+// ---- Projects, Direct Chats, Branches & Customizations ----
+export interface ProjectItem {
+  id: string;
+  name: string;
+  path: string;
+  created_at?: string;
+  last_opened_at?: string;
+}
+
 export interface ChatThread {
   id: string;
   title: string;
   kind: "normal" | "project_branch";
   project_dir: string;
   branch_name: string;
+  worktree_path: string;
   provider: string;
   model: string;
   effort: string;
   dry_run: boolean;
+  plan_mode: boolean;
   orchestrator_enabled: boolean;
   linked_run_id: string;
   pinned: boolean;

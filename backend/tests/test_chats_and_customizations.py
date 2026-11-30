@@ -222,3 +222,29 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     usage = client.get("/api/usage/summary")
     assert usage.status_code == 200
     assert len(usage.json()["providers"]) == 3
+
+    # 5. Projects CRUD, Git Worktree creation & Plan Mode switch
+    p_add = client.post("/api/projects", json={"path": str(repo)})
+    assert p_add.status_code == 200
+    assert any(p["name"] == "demo_repo" for p in p_add.json()["projects"])
+
+    wt = client.post(
+        "/api/projects/worktree",
+        json={"project_dir": str(repo), "branch_name": "feat/wt-isolated"},
+    )
+    assert wt.status_code == 200
+    assert wt.json()["ok"] is True
+    assert Path(wt.json()["worktree_path"]).exists()
+
+    plan_chat = client.post(
+        "/api/chats",
+        json={"kind": "normal", "provider": "gemini", "dry_run": True, "plan_mode": True},
+    )
+    assert plan_chat.status_code == 200
+    assert plan_chat.json()["thread"]["plan_mode"] is True
+    pl_msg = client.post(
+        f"/api/chats/{plan_chat.json()['thread']['id']}/messages",
+        json={"content": "Planejar módulo de auth", "plan_mode": True},
+    )
+    assert pl_msg.status_code == 200
+    assert "Modo Plan" in pl_msg.json()["messages"][1]["content"]

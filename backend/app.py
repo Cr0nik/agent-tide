@@ -20,6 +20,8 @@ if str(_REPO_ROOT) not in sys.path:
 from backend.db.store import StateStore
 from backend.orchestrator.chat_service import ChatService
 from backend.orchestrator.customizations import (
+    create_git_worktree,
+    discover_local_git_projects,
     discover_mcps,
     discover_rules_and_hooks,
     discover_skills,
@@ -29,10 +31,12 @@ from backend.orchestrator.customizations import (
 )
 from backend.orchestrator.engine import OrchestratorEngine
 from backend.orchestrator.models import (
+    AddProjectRequest,
     AdjustPlanRequest,
     ApproveRunRequest,
     CreateChatRequest,
     CreateRunRequest,
+    CreateWorktreeRequest,
     OrchestratorSettingsRequest,
     PromoteChatRequest,
     ProviderOrderRequest,
@@ -252,10 +256,12 @@ def create_app(
             kind=body.kind,
             project_dir=body.project_dir,
             branch_name=body.branch_name,
+            worktree_path=body.worktree_path,
             provider=body.provider,
             model=body.model,
             effort=body.effort,
             dry_run=body.dry_run,
+            plan_mode=body.plan_mode,
             orchestrator_enabled=body.orchestrator_enabled,
         )
 
@@ -271,11 +277,15 @@ def create_app(
         updated = state_store.update_chat_thread(
             thread_id,
             title=body.title,
+            kind=body.kind,
+            project_dir=body.project_dir,
             provider=body.provider,
             model=body.model,
             effort=body.effort,
             branch_name=body.branch_name,
+            worktree_path=body.worktree_path,
             dry_run=body.dry_run,
+            plan_mode=body.plan_mode,
             orchestrator_enabled=body.orchestrator_enabled,
             pinned=body.pinned,
         )
@@ -300,6 +310,7 @@ def create_app(
                 model=body.model,
                 effort=body.effort,
                 dry_run=body.dry_run,
+                plan_mode=body.plan_mode,
                 orchestrator_enabled=body.orchestrator_enabled,
             )
         except ValueError as exc:
@@ -317,7 +328,33 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-    # ---- Project Branches ----
+    # ---- Projects, Branches & Worktrees ----
+    @app.get("/api/projects")
+    def list_projects() -> dict[str, Any]:
+        saved = state_store.list_projects()
+        if not saved:
+            default_repo = get_repo_root()
+            if default_repo.exists():
+                state_store.add_project(str(default_repo), default_repo.name)
+                saved = state_store.list_projects()
+        discovered = discover_local_git_projects(home_dir=orch.home_dir)
+        return {"projects": saved, "discovered": discovered}
+
+    @app.post("/api/projects")
+    def add_project(body: AddProjectRequest) -> dict[str, Any]:
+        p = Path(body.path).expanduser()
+        if not p.exists() or not p.is_dir():
+            raise HTTPException(status_code=400, detail="Diretório não encontrado.")
+        proj = state_store.add_project(str(p), body.name)
+        return {"project": proj, "projects": state_store.list_projects()}
+
+    @app.delete("/api/projects/{project_id}")
+    def remove_project(project_id: str) -> dict[str, Any]:
+        ok = state_store.delete_project(project_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+        return {"ok": True, "projects": state_store.list_projects()}
+
     @app.get("/api/projects/branches")
     def get_project_branches(project_dir: str = Query(..., min_length=1)) -> dict[str, Any]:
         return inspect_git_branches(project_dir)
@@ -329,6 +366,13 @@ def create_app(
         )
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error", "Erro ao trocar branch."))
+        return res
+
+    @app.post("/api/projects/worktree")
+    def post_create_worktree(body: CreateWorktreeRequest) -> dict[str, Any]:
+        res = create_git_worktree(body.project_dir, body.branch_name)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "Erro ao criar worktree."))
         return res
 
     # ---- Customizations Discovery (Skills, MCPs, Rules & Hooks) ----

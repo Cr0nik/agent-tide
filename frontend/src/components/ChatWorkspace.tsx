@@ -13,8 +13,10 @@ import type {
   ChatSnapshot,
   GitDiffSummary,
   OrchestratorSettings,
+  ProjectItem,
   ProviderInfo,
 } from "../types";
+import { BranchPickerPopover } from "./BranchPickerPopover";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
 import { SelectMenu } from "./ui/SelectMenu";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
@@ -25,6 +27,7 @@ const CALM_SPRING = { type: "spring" as const, stiffness: 140, damping: 26, mass
 interface ChatWorkspaceProps {
   snapshot: ChatSnapshot;
   providers: ProviderInfo[];
+  projects: ProjectItem[];
   orchestratorSettings: OrchestratorSettings;
   branchInfo: BranchInfo | null;
   sseConnected: boolean;
@@ -32,13 +35,21 @@ interface ChatWorkspaceProps {
   busy: boolean;
   onSendMessage: (content: string) => Promise<void>;
   onUpdateThread: (patch: {
+    kind?: "normal" | "project_branch";
+    project_dir?: string;
     provider?: string;
     model?: string;
     effort?: string;
     branch_name?: string;
+    worktree_path?: string;
     dry_run?: boolean;
+    plan_mode?: boolean;
     orchestrator_enabled?: boolean;
   }) => Promise<void>;
+  onSelectProjectOnChat: (projectDir: string) => Promise<void>;
+  onSelectBranchOnChat: (branchName: string) => Promise<void>;
+  onCreateWorktreeOnChat: (branchName: string) => Promise<void>;
+  onOpenAddProject: () => void;
   onOpenOrchestratorSettings: () => void;
   onInspectSubscription: (providerId: string) => void;
   onApproveRun: (note: string) => Promise<void>;
@@ -77,6 +88,7 @@ function shortModel(id: string): string {
 export function ChatWorkspace({
   snapshot,
   providers,
+  projects,
   orchestratorSettings,
   branchInfo,
   sseConnected,
@@ -84,6 +96,10 @@ export function ChatWorkspace({
   busy,
   onSendMessage,
   onUpdateThread,
+  onSelectProjectOnChat,
+  onSelectBranchOnChat,
+  onCreateWorktreeOnChat,
+  onOpenAddProject,
   onOpenOrchestratorSettings,
   onInspectSubscription,
   onApproveRun,
@@ -132,16 +148,35 @@ export function ChatWorkspace({
     });
   };
 
+  const handlePlanToggle = (next: boolean) => {
+    void onUpdateThread({
+      plan_mode: next,
+      orchestrator_enabled: next ? false : thread.orchestrator_enabled,
+    });
+  };
+
+  const handleOrchestratorToggle = (next: boolean) => {
+    void onUpdateThread({
+      orchestrator_enabled: next,
+      plan_mode: next ? false : thread.plan_mode,
+    });
+  };
+
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col">
-      {/* Ultra-Clean Minimal Header (Only Title/Branch + Active Usage Chip + SSE Dot) */}
+      {/* Ultra-Clean Minimal Header */}
       <header className="flex items-center justify-between gap-4 px-6 py-3.5 border-b border-tide-light/10 bg-[#080E18]/60 backdrop-blur-md">
         <div className="flex items-center gap-2.5 min-w-0">
           <h1 className="text-sm font-medium text-slate-100 truncate">{thread.title}</h1>
-          {thread.kind === "project_branch" && (
+          {thread.project_dir && (
             <span className="inline-flex items-center gap-1 rounded-full border border-tide-ready/25 bg-tide-ready/10 px-2.5 py-0.5 font-mono text-[10px] text-tide-ready shrink-0">
               <GitBranch className="h-2.5 w-2.5" />
               {thread.branch_name || branchInfo?.current_branch || "main"}
+            </span>
+          )}
+          {thread.plan_mode && !thread.orchestrator_enabled && (
+            <span className="rounded-full border border-tide-amber/30 bg-tide-amber/10 px-2 py-0.5 font-mono text-[10px] text-tide-amber shrink-0">
+              Plan
             </span>
           )}
         </div>
@@ -198,14 +233,18 @@ export function ChatWorkspace({
                 <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
                   {thread.orchestrator_enabled
                     ? "Modo Orquestrador ativo"
-                    : thread.kind === "project_branch"
-                    ? `Branch ${thread.branch_name || "main"} pronta`
+                    : thread.plan_mode
+                    ? "Modo Plan (somente leitura)"
+                    : thread.project_dir
+                    ? `Pronto em ${thread.project_dir.split(/[\\/]/).pop()} (${thread.branch_name || "main"})`
                     : "Como posso ajudar hoje?"}
                 </h2>
                 <p className="text-sm text-slate-400">
                   {thread.orchestrator_enabled
-                    ? `Perfil ${orchestratorSettings.mode === "power" ? "Máximo" : orchestratorSettings.mode} · Planejamento com Crítica & Premissas, Checkpoints e Failover automático.`
-                    : `Conversa direta com ${currentProvider?.display_name ?? thread.provider} · ${thread.model} (${thread.effort || "xhigh"}) · Zero API key.`}
+                    ? `Perfil ${orchestratorSettings.mode === "power" ? "Máximo" : orchestratorSettings.mode} · Crítica & Premissas, Checkpoints e Failover automático.`
+                    : thread.plan_mode
+                    ? "O agente analisa e planeja sem editar arquivos até você decidir executar."
+                    : `Conversa direta com ${currentProvider?.display_name ?? thread.provider} · ${thread.model} (${thread.effort || "medium"}) · Zero API key.`}
                 </p>
               </div>
 
@@ -271,7 +310,6 @@ export function ChatWorkspace({
                 );
               })}
 
-              {/* Inline Glass-Box Orchestration Card right inside the chat */}
               {linked_run && (
                 <InlineOrchestratorCard
                   snapshot={linked_run}
@@ -291,17 +329,18 @@ export function ChatWorkspace({
         </div>
       </div>
 
-      {/* Big-Tech Floating Composer Box (Cursor / Claude / ChatGPT pattern) */}
-      <div className="px-6 pb-6 pt-2">
+      {/* Bottom Floating Composer + Project/Branch Bar (Exact Image 3 bottom bar!) */}
+      <div className="px-6 pb-4 pt-2">
         <form
           onSubmit={(e) => void handleSubmit(e)}
           className={`mx-auto max-w-3xl rounded-2xl border bg-[#0C1523]/95 backdrop-blur-xl shadow-[0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-all ${
             thread.orchestrator_enabled
               ? "border-tide-action/45 shadow-tideGlow"
+              : thread.plan_mode
+              ? "border-tide-amber/40 shadow-amberGlow"
               : "border-tide-light/15 focus-within:border-tide-light/35"
           }`}
         >
-          {/* Textarea */}
           <div className="px-4 pt-3.5 pb-2">
             <textarea
               rows={2}
@@ -315,16 +354,17 @@ export function ChatWorkspace({
               }}
               placeholder={
                 thread.orchestrator_enabled
-                  ? "Descreva a tarefa — o Orquestrador vai planejar com Crítica & Premissas antes de executar..."
+                  ? "Descreva a tarefa — o Orquestrador vai planejar com Crítica & Premissas e Checkpoints..."
+                  : thread.plan_mode
+                  ? "Descreva o que deseja planejar em modo somente leitura (/plan)..."
                   : "Envie uma mensagem (Enter envia, Shift+Enter quebra linha)..."
               }
               className="max-h-40 min-h-[44px] w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
           </div>
 
-          {/* Unified Action Toolbar INSIDE Composer */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-tide-light/10 px-3 py-2.5">
-            {/* Left: Custom Dark SelectMenus + Orchestrator Switch */}
+            {/* Left: Provider/Model/Effort + Plan Switch + Orquestrador Switch */}
             <div className="flex flex-wrap items-center gap-2">
               <SelectMenu
                 ariaLabel="Selecionar assinatura"
@@ -369,8 +409,8 @@ export function ChatWorkspace({
                     ariaLabel="Selecionar nível de esforço"
                     compact
                     placement="top"
-                    menuWidthClass="min-w-[165px]"
-                    value={thread.effort || "xhigh"}
+                    menuWidthClass="min-w-[160px]"
+                    value={thread.effort || "medium"}
                     options={effortOptions.map((eff) => ({
                       value: eff,
                       label: `Esforço: ${eff}`,
@@ -401,15 +441,35 @@ export function ChatWorkspace({
                 </button>
               )}
 
-              {/* The ONE Simple Switch to toggle Orchestrator Mode */}
               <div className="h-4 w-px bg-tide-light/12 mx-0.5 hidden sm:block" />
 
-              <Tooltip text="Quando ativo, sua mensagem gera um plano com Crítica & Premissas, Checkpoints automáticos e Failover entre assinaturas.">
+              {/* Plan Mode Switch */}
+              <Tooltip text="Ativa modo /plan somente leitura para planejar e auditar sem editar arquivos.">
+                <div className="inline-flex items-center gap-2 rounded-xl border border-tide-light/12 bg-abyss/60 px-2.5 py-1.5">
+                  <ToggleSwitch
+                    size="sm"
+                    accent="amber"
+                    checked={thread.plan_mode}
+                    onChange={handlePlanToggle}
+                    ariaLabel="Ativar modo Plan nesta conversa"
+                  />
+                  <span
+                    className={`text-xs font-medium select-none ${
+                      thread.plan_mode ? "text-tide-amber" : "text-slate-400"
+                    }`}
+                  >
+                    Plan
+                  </span>
+                </div>
+              </Tooltip>
+
+              {/* Orchestrator Switch */}
+              <Tooltip text="Ativa esteira multi-agentes: Crítica & Premissas, Revisão Cruzada, Checkpoints e Failover automático.">
                 <div className="inline-flex items-center gap-2 rounded-xl border border-tide-light/12 bg-abyss/60 px-2.5 py-1.5">
                   <ToggleSwitch
                     size="sm"
                     checked={thread.orchestrator_enabled}
-                    onChange={(next) => void onUpdateThread({ orchestrator_enabled: next })}
+                    onChange={handleOrchestratorToggle}
                     ariaLabel="Ativar modo Orquestrador nesta conversa"
                   />
                   <span
@@ -423,7 +483,7 @@ export function ChatWorkspace({
               </Tooltip>
             </div>
 
-            {/* Right: Clear Simulation Mode Toggle + Primary Send Button */}
+            {/* Right: Simulation / OAuth Real + Primary Send/Plan Button */}
             <div className="flex items-center gap-2">
               <Tooltip text="Modo Simulação testa todo o fluxo sem gastar cota real. Clique para alternar para sua assinatura OAuth real.">
                 <button
@@ -448,13 +508,26 @@ export function ChatWorkspace({
                 <Send className="h-3.5 w-3.5" />
                 {busy
                   ? "Processando..."
-                  : thread.orchestrator_enabled
+                  : thread.orchestrator_enabled || thread.plan_mode
                   ? "Planejar"
                   : "Enviar"}
               </button>
             </div>
           </div>
         </form>
+
+        {/* Bottom-Left Project & Searchable Branch + Worktree Bar (Exact Image 3) */}
+        <BranchPickerPopover
+          projects={projects}
+          selectedProjectDir={thread.project_dir}
+          selectedBranch={thread.branch_name}
+          worktreePath={thread.worktree_path}
+          branchInfo={branchInfo}
+          onSelectProject={onSelectProjectOnChat}
+          onSelectBranch={onSelectBranchOnChat}
+          onCreateWorktree={onCreateWorktreeOnChat}
+          onOpenAddProject={onOpenAddProject}
+        />
       </div>
     </div>
   );

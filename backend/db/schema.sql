@@ -97,16 +97,26 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id, id);
 
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_opened_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chat_threads (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'normal',          -- normal | project_branch
     project_dir TEXT NOT NULL DEFAULT '',
     branch_name TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT 'gemini',
     model TEXT NOT NULL DEFAULT '',
     effort TEXT NOT NULL DEFAULT '',
     dry_run INTEGER NOT NULL DEFAULT 1,
+    plan_mode INTEGER NOT NULL DEFAULT 0,
     orchestrator_enabled INTEGER NOT NULL DEFAULT 0,
     cli_session_id TEXT DEFAULT '',
     linked_run_id TEXT DEFAULT '',

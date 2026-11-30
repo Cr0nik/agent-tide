@@ -6,6 +6,7 @@ import type {
   ExecutionMode,
   GitDiffSummary,
   OrchestratorSettings,
+  ProjectItem,
   ProviderInfo,
   Run,
   RunSnapshot,
@@ -132,10 +133,12 @@ export const api = {
     kind: "normal" | "project_branch";
     project_dir?: string;
     branch_name?: string;
+    worktree_path?: string;
     provider?: string;
     model?: string;
     effort?: string;
     dry_run?: boolean;
+    plan_mode?: boolean;
     orchestrator_enabled?: boolean;
   }) =>
     req<ChatSnapshot>("/chats", {
@@ -149,11 +152,15 @@ export const api = {
     threadId: string,
     payload: {
       title?: string;
+      kind?: "normal" | "project_branch";
+      project_dir?: string;
       provider?: string;
       model?: string;
       effort?: string;
       branch_name?: string;
+      worktree_path?: string;
       dry_run?: boolean;
+      plan_mode?: boolean;
       orchestrator_enabled?: boolean;
       pinned?: boolean;
     }
@@ -174,6 +181,7 @@ export const api = {
       model?: string;
       effort?: string;
       dry_run?: boolean;
+      plan_mode?: boolean;
       orchestrator_enabled?: boolean;
     }
   ) =>
@@ -191,7 +199,23 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // ---- Branches & Customizations ----
+  // ---- Projects, Branches & Worktrees ----
+  listProjects: () =>
+    req<{ projects: ProjectItem[]; discovered: Array<{ name: string; path: string }> }>(
+      "/projects"
+    ),
+
+  addProject: (path: string, name?: string) =>
+    req<{ project: ProjectItem; projects: ProjectItem[] }>("/projects", {
+      method: "POST",
+      body: JSON.stringify({ path, name }),
+    }),
+
+  deleteProject: (projectId: string) =>
+    req<{ ok: boolean; projects: ProjectItem[] }>(`/projects/${projectId}`, {
+      method: "DELETE",
+    }),
+
   getBranches: (projectDir: string) =>
     req<BranchInfo>(`/projects/branches?project_dir=${encodeURIComponent(projectDir)}`),
 
@@ -204,6 +228,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  createWorktree: (payload: { project_dir: string; branch_name: string }) =>
+    req<BranchInfo & { ok: boolean; worktree_path: string; branch_name: string }>(
+      "/projects/worktree",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
 
   getCustomizations: (projectDir?: string) =>
     req<CustomizationsOverview>(

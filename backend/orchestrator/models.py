@@ -76,20 +76,26 @@ class CreateChatRequest(BaseModel):
     kind: str = Field(default="normal", pattern="^(normal|project_branch)$")
     project_dir: str = ""
     branch_name: str = ""
+    worktree_path: str = ""
     provider: str = "gemini"
     model: str = ""
     effort: str = ""
     dry_run: bool = True
+    plan_mode: bool = False
     orchestrator_enabled: bool = False
 
 
 class UpdateChatRequest(BaseModel):
     title: str | None = None
+    kind: str | None = Field(default=None, pattern="^(normal|project_branch)$")
+    project_dir: str | None = None
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
     branch_name: str | None = None
+    worktree_path: str | None = None
     dry_run: bool | None = None
+    plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
     pinned: bool | None = None
 
@@ -100,7 +106,18 @@ class SendChatMessageRequest(BaseModel):
     model: str | None = None
     effort: str | None = None
     dry_run: bool | None = None
+    plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
+
+
+class AddProjectRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    name: str | None = None
+
+
+class CreateWorktreeRequest(BaseModel):
+    project_dir: str = Field(..., min_length=1)
+    branch_name: str = Field(..., min_length=1)
 
 
 class OrchestratorSettingsRequest(BaseModel):

@@ -37,20 +37,20 @@ class ChatService:
         kind: str = "normal",
         project_dir: str = "",
         branch_name: str = "",
+        worktree_path: str = "",
         provider: str = "gemini",
         model: str = "",
         effort: str = "",
         dry_run: bool | None = None,
+        plan_mode: bool = False,
         orchestrator_enabled: bool = False,
     ) -> dict[str, Any]:
         settings = self.engine.get_orchestrator_settings()
         use_dry = settings["dry_run"] if dry_run is None else dry_run
 
         adapter = self.engine.adapters.get(provider) or self.engine.adapters["gemini"]
-        # Use lighter executor tier by default for casual normal chats (saves thinking tokens);
-        # Orchestrator mode uses the configured planner/executor profile automatically.
-        default_role = "planner" if (orchestrator_enabled or kind == "project_branch") else "executor"
-        default_mode = settings["mode"] if (orchestrator_enabled or kind == "project_branch") else "eco"
+        default_role = "planner" if (orchestrator_enabled or plan_mode or kind == "project_branch") else "executor"
+        default_mode = settings["mode"] if (orchestrator_enabled or plan_mode or kind == "project_branch") else "eco"
         default_model, default_effort = adapter.resolve_profile(default_mode, default_role)
         resolved_model = model or default_model
         resolved_effort = effort or default_effort
@@ -65,10 +65,12 @@ class ChatService:
             kind=kind,
             project_dir=project_dir,
             branch_name=resolved_branch,
+            worktree_path=worktree_path,
             provider=provider,
             model=resolved_model,
             effort=resolved_effort,
             dry_run=use_dry,
+            plan_mode=plan_mode,
             orchestrator_enabled=orchestrator_enabled,
         )
         self.engine._emit(
@@ -92,6 +94,7 @@ class ChatService:
         model: str | None = None,
         effort: str | None = None,
         dry_run: bool | None = None,
+        plan_mode: bool | None = None,
         orchestrator_enabled: bool | None = None,
     ) -> dict[str, Any]:
         thread = self.store.get_chat_thread(thread_id)
@@ -104,6 +107,7 @@ class ChatService:
             if orchestrator_enabled is None
             else orchestrator_enabled
         )
+        use_plan = thread["plan_mode"] if plan_mode is None else plan_mode
         use_provider = provider or thread["provider"] or "gemini"
         adapter = self.engine.adapters.get(use_provider)
         if not adapter:
@@ -120,6 +124,7 @@ class ChatService:
             "model": use_model,
             "effort": use_effort,
             "dry_run": use_dry,
+            "plan_mode": use_plan,
             "orchestrator_enabled": use_orch,
         }
         if not existing_msgs and thread["title"] in {"Nova Conversa", ""}:
@@ -135,9 +140,16 @@ class ChatService:
             effort=use_effort,
         )
 
+        effective_project_dir = (
+            thread.get("worktree_path")
+            or thread["project_dir"]
+            or settings["default_project_dir"]
+            or str(get_repo_root())
+        )
+
         # ---- Branch A: Orchestrator Mode ON -> Plan + Critique Gate inline inside this chat ----
         if use_orch:
-            proj = thread["project_dir"] or settings["default_project_dir"] or str(get_repo_root())
+            proj = effective_project_dir
             order = list(settings["provider_order"])
             if use_provider in order:
                 order = [use_provider] + [p for p in order if p != use_provider]
@@ -224,35 +236,40 @@ class ChatService:
                 if thread["kind"] == "project_branch" and thread["project_dir"]
                 else "em conversa direta"
             )
+            mode_tag = "Modo Plan · " if use_plan else ""
             reply_text = (
-                f"[Simulação · {adapter.config.get('display_name', use_provider)} · {use_model} · {use_effort}]\n\n"
+                f"[Simulação · {mode_tag}{adapter.config.get('display_name', use_provider)} · {use_model} · {use_effort}]\n\n"
                 f"Recebi sua mensagem {scope}:\n> {content[:240]}\n\n"
-                "- Para tarefas multi-etapas com Crítica & Premissas, Checkpoints e Failover automático, "
-                "ative o switch Orquestrador na barra abaixo.\n"
-                "- Para enviar ao CLI autenticado via assinatura OAuth, alterne Simulação → OAuth Real."
+                + (
+                    "- Modo Plan ativo: resposta em modo somente leitura para planejamento antes de editar arquivos.\n"
+                    if use_plan
+                    else "- Para planejamento somente leitura ative Plan; para esteira completa com Checkpoints e Failover ative Orquestrador.\n"
+                )
+                + "- Para enviar ao CLI autenticado via assinatura OAuth, alterne Simulação → OAuth Real."
             )
-            reply_meta = {"dry_run": True}
+            reply_meta = {"dry_run": True, "plan_mode": use_plan}
         else:
             work_dir = (
                 self._get_lightweight_chat_cwd()
-                if is_normal_chat
+                if (is_normal_chat and not use_plan)
                 else (
-                    Path(thread["project_dir"])
-                    if thread["project_dir"] and Path(thread["project_dir"]).exists()
+                    Path(effective_project_dir)
+                    if effective_project_dir and Path(effective_project_dir).exists()
                     else get_repo_root()
                 )
             )
+            cli_stage = "plan" if use_plan else "chat"
             res = adapter.invoke(
-                stage="chat",
+                stage=cli_stage,
                 prompt=prompt,
-                model_tier="executor_eco" if is_normal_chat else "planner",
+                model_tier="planner" if use_plan else ("executor_eco" if is_normal_chat else "planner"),
                 project_dir=work_dir,
                 run_id=thread_id,
                 db_path=self.store.db_path,
                 model_override=use_model,
                 effort_override=use_effort,
-                session_id=prev_session_id,
-                lightweight_chat=is_normal_chat,
+                session_id="" if use_plan else prev_session_id,
+                lightweight_chat=is_normal_chat and not use_plan,
                 timeout=180,
             )
             usage_tokens = res.usage or usage_tokens

@@ -13,6 +13,7 @@ import type {
   CustomizationsOverview,
   GitDiffSummary,
   OrchestratorSettings,
+  ProjectItem,
   ProviderInfo,
   TideEvent,
 } from "./types";
@@ -28,10 +29,16 @@ const DEFAULT_SETTINGS: OrchestratorSettings = {
 export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
+  const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [settings, setSettings] = useState<OrchestratorSettings>(DEFAULT_SETTINGS);
   const [sseConnected, setSseConnected] = useState(false);
+
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [discoveredProjects, setDiscoveredProjects] = useState<
+    Array<{ name: string; path: string }>
+  >([]);
 
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [activeChat, setActiveChat] = useState<ChatSnapshot | null>(null);
@@ -48,12 +55,25 @@ export default function App() {
   activeChatIdRef.current = activeChat?.thread.id ?? null;
 
   const refreshBranches = useCallback(async (dir: string) => {
-    if (!dir) return;
+    if (!dir) {
+      setBranchInfo(null);
+      return;
+    }
     try {
       const b = await api.getBranches(dir);
       setBranchInfo(b);
     } catch {
       setBranchInfo(null);
+    }
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    try {
+      const res = await api.listProjects();
+      setProjects(res.projects);
+      setDiscoveredProjects(res.discovered);
+    } catch {
+      // ignore
     }
   }, []);
 
@@ -95,32 +115,38 @@ export default function App() {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [health, prov, orchCfg, chatsRes] = await Promise.all([
+      const [health, prov, orchCfg, chatsRes, projRes] = await Promise.all([
         api.health(),
         api.getProviders(false),
         api.getOrchestratorSettings(),
         api.listChats(),
+        api.listProjects(),
       ]);
       const dir = orchCfg.default_project_dir || health.default_project_dir;
       setProviders(prov.providers);
       setSettings({ ...orchCfg, default_project_dir: dir });
       setThreads(chatsRes.threads);
+      setProjects(projRes.projects);
+      setDiscoveredProjects(projRes.discovered);
 
       if (chatsRes.threads.length > 0) {
         const first = await api.getChat(chatsRes.threads[0].id);
         setActiveChat(first);
+        if (first.thread.project_dir) {
+          void refreshBranches(first.thread.project_dir);
+        }
       } else {
         const created = await api.createChat({
           kind: "normal",
           provider: prov.providers[0]?.provider ?? "gemini",
           dry_run: orchCfg.dry_run,
+          plan_mode: false,
           orchestrator_enabled: false,
         });
         setActiveChat(created);
         setThreads([created.thread]);
       }
 
-      void refreshBranches(dir);
       void refreshCustomizations(dir);
     } catch (err) {
       setErrorBanner(
@@ -132,6 +158,14 @@ export default function App() {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    if (activeChat?.thread.project_dir) {
+      void refreshBranches(activeChat.thread.project_dir);
+    } else {
+      setBranchInfo(null);
+    }
+  }, [activeChat?.thread.project_dir, refreshBranches]);
 
   useEffect(() => {
     const unsub = subscribeTideEvents(
@@ -161,13 +195,27 @@ export default function App() {
     return unsub;
   }, [refreshActiveChat, refreshChats, refreshProviders]);
 
+  // ---- Projects ----
+  const handleAddProject = async (path: string, name?: string) => {
+    setErrorBanner(null);
+    try {
+      const res = await api.addProject(path, name);
+      setProjects(res.projects);
+      await refreshProjects();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao adicionar projeto.");
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    const res = await api.deleteProject(projectId);
+    setProjects(res.projects);
+  };
+
   // ---- Global Orchestrator Settings & Providers ----
   const handleUpdateSettings = async (patch: Partial<OrchestratorSettings>) => {
     const updated = await api.updateOrchestratorSettings(patch);
     setSettings(updated);
-    if (patch.default_project_dir) {
-      void refreshBranches(patch.default_project_dir);
-    }
   };
 
   const handleReorder = async (nextOrder: string[]) => {
@@ -195,16 +243,38 @@ export default function App() {
     setProviders(res.providers);
   };
 
-  // ---- Chat & Branch Actions ----
-  const handleNewChat = async (kind: "normal" | "project_branch", branchName?: string) => {
+  // ---- Chat & Branch / Worktree Actions ----
+  const handleNewNormalChat = async () => {
     setErrorBanner(null);
     const created = await api.createChat({
-      kind,
-      project_dir: kind === "project_branch" ? settings.default_project_dir : "",
-      branch_name:
-        kind === "project_branch" ? branchName || branchInfo?.current_branch || "main" : "",
+      kind: "normal",
       provider: providers[0]?.provider ?? "gemini",
       dry_run: settings.dry_run,
+      plan_mode: false,
+      orchestrator_enabled: false,
+    });
+    setActiveChat(created);
+    setActiveView("chat");
+    await refreshChats();
+  };
+
+  const handleNewProjectChat = async (projectPath: string) => {
+    setErrorBanner(null);
+    let curBranch = "main";
+    try {
+      const b = await api.getBranches(projectPath);
+      setBranchInfo(b);
+      if (b.current_branch) curBranch = b.current_branch;
+    } catch {
+      // non-git folder ok
+    }
+    const created = await api.createChat({
+      kind: "project_branch",
+      project_dir: projectPath,
+      branch_name: curBranch,
+      provider: providers[0]?.provider ?? "gemini",
+      dry_run: settings.dry_run,
+      plan_mode: false,
       orchestrator_enabled: false,
     });
     setActiveChat(created);
@@ -227,28 +297,89 @@ export default function App() {
         const nextSnap = await api.getChat(nextList[0].id);
         setActiveChat(nextSnap);
       } else {
-        await handleNewChat("normal");
+        await handleNewNormalChat();
       }
     }
   };
 
-  const handleTogglePinChat = async (thread: ChatThread) => {
-    await api.updateChat(thread.id, { pinned: !thread.pinned });
-    await refreshChats();
-  };
-
   const handleUpdateChat = async (patch: {
+    kind?: "normal" | "project_branch";
+    project_dir?: string;
     provider?: string;
     model?: string;
     effort?: string;
     branch_name?: string;
+    worktree_path?: string;
     dry_run?: boolean;
+    plan_mode?: boolean;
     orchestrator_enabled?: boolean;
   }) => {
     if (!activeChat) return;
     const updated = await api.updateChat(activeChat.thread.id, patch);
     setActiveChat(updated);
     await refreshChats();
+  };
+
+  const handleSelectProjectOnChat = async (projectDir: string) => {
+    if (!activeChat) return;
+    if (!projectDir) {
+      await handleUpdateChat({
+        kind: "normal",
+        project_dir: "",
+        branch_name: "",
+        worktree_path: "",
+      });
+      setBranchInfo(null);
+      return;
+    }
+    let curBranch = "main";
+    try {
+      const b = await api.getBranches(projectDir);
+      setBranchInfo(b);
+      if (b.current_branch) curBranch = b.current_branch;
+    } catch {
+      setBranchInfo(null);
+    }
+    await handleUpdateChat({
+      kind: "project_branch",
+      project_dir: projectDir,
+      branch_name: curBranch,
+      worktree_path: "",
+    });
+  };
+
+  const handleSelectBranchOnChat = async (branchName: string) => {
+    if (!activeChat || !activeChat.thread.project_dir) return;
+    setErrorBanner(null);
+    try {
+      const res = await api.switchBranch({
+        project_dir: activeChat.thread.project_dir,
+        branch_name: branchName,
+        create_new: false,
+      });
+      setBranchInfo(res);
+      await handleUpdateChat({ branch_name: res.current_branch, worktree_path: "" });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao trocar de branch.");
+    }
+  };
+
+  const handleCreateWorktreeOnChat = async (branchName: string) => {
+    if (!activeChat || !activeChat.thread.project_dir) return;
+    setErrorBanner(null);
+    try {
+      const res = await api.createWorktree({
+        project_dir: activeChat.thread.project_dir,
+        branch_name: branchName,
+      });
+      setBranchInfo(res);
+      await handleUpdateChat({
+        branch_name: res.branch_name,
+        worktree_path: res.worktree_path,
+      });
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao criar worktree.");
+    }
   };
 
   const handleSendChatMessage = async (content: string) => {
@@ -262,6 +393,7 @@ export default function App() {
         model: activeChat.thread.model,
         effort: activeChat.thread.effort,
         dry_run: activeChat.thread.dry_run,
+        plan_mode: activeChat.thread.plan_mode,
         orchestrator_enabled: activeChat.thread.orchestrator_enabled,
       });
       setActiveChat(updated);
@@ -270,21 +402,6 @@ export default function App() {
       setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleSwitchBranch = async (branchName: string, createNew = false) => {
-    if (!settings.default_project_dir) return;
-    setErrorBanner(null);
-    try {
-      const res = await api.switchBranch({
-        project_dir: settings.default_project_dir,
-        branch_name: branchName,
-        create_new: createNew,
-      });
-      setBranchInfo(res);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao alternar branch.");
     }
   };
 
@@ -355,19 +472,22 @@ export default function App() {
         collapsed={sidebarCollapsed}
         activeView={activeView}
         activeChatId={activeChat?.thread.id ?? null}
+        projects={projects}
+        discoveredProjects={discoveredProjects}
         threads={threads}
         providers={providers}
-        branchInfo={branchInfo}
         skillsCount={customizations?.skills.length ?? 0}
         mcpsCount={customizations?.mcps.length ?? 0}
+        addProjectModalOpen={addProjectModalOpen}
+        onSetAddProjectModalOpen={setAddProjectModalOpen}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         onSelectView={setActiveView}
-        onNewNormalChat={() => handleNewChat("normal")}
-        onNewProjectBranchChat={(b) => handleNewChat("project_branch", b)}
+        onNewNormalChat={handleNewNormalChat}
+        onNewProjectChat={handleNewProjectChat}
         onSelectChat={handleSelectChat}
         onDeleteChat={handleDeleteChat}
-        onTogglePinChat={handleTogglePinChat}
-        onSwitchBranch={handleSwitchBranch}
+        onAddProject={handleAddProject}
+        onDeleteProject={handleDeleteProject}
         onInspectSubscription={setInspectedProviderId}
       />
 
@@ -391,6 +511,7 @@ export default function App() {
           <ChatWorkspace
             snapshot={activeChat}
             providers={providers}
+            projects={projects}
             orchestratorSettings={settings}
             branchInfo={branchInfo}
             sseConnected={sseConnected}
@@ -398,6 +519,10 @@ export default function App() {
             busy={busy}
             onSendMessage={handleSendChatMessage}
             onUpdateThread={handleUpdateChat}
+            onSelectProjectOnChat={handleSelectProjectOnChat}
+            onSelectBranchOnChat={handleSelectBranchOnChat}
+            onCreateWorktreeOnChat={handleCreateWorktreeOnChat}
+            onOpenAddProject={() => setAddProjectModalOpen(true)}
             onOpenOrchestratorSettings={() => setActiveView("orchestrator_settings")}
             onInspectSubscription={setInspectedProviderId}
             onApproveRun={handleApproveRun}

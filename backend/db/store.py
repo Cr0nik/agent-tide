@@ -66,6 +66,14 @@ class StateStore:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN cli_session_id TEXT DEFAULT ''"
                 )
+            if "plan_mode" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0"
+                )
+            if "worktree_path" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''"
+                )
             ucols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(usage_logs)").fetchall()
@@ -477,6 +485,47 @@ class StateStore:
             "events": self.list_events(run_id, limit=200),
         }
 
+    # ---- Projects ----
+    def add_project(self, path: str, name: str | None = None) -> dict[str, Any]:
+        resolved = str(Path(path).expanduser().resolve())
+        clean_name = (name or Path(resolved).name).strip() or "project"
+        now = utc_now()
+        pid = f"proj-{uuid.uuid4().hex[:8]}"
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM projects WHERE path = ?", (resolved,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE projects SET last_opened_at = ? WHERE id = ?",
+                    (now, existing["id"]),
+                )
+                row = conn.execute(
+                    "SELECT * FROM projects WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return dict(row)  # type: ignore[arg-type]
+            conn.execute(
+                """
+                INSERT INTO projects (id, name, path, created_at, last_opened_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (pid, clean_name, resolved, now, now),
+            )
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+        return dict(row)  # type: ignore[arg-type]
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM projects ORDER BY last_opened_at DESC, name ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_project(self, project_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return cur.rowcount > 0
+
     # ---- Chat Threads & Messages (Normal Chats + Project-by-Branch Chats) ----
     def create_chat_thread(
         self,
@@ -485,10 +534,12 @@ class StateStore:
         kind: str = "normal",
         project_dir: str = "",
         branch_name: str = "",
+        worktree_path: str = "",
         provider: str = "gemini",
         model: str = "",
         effort: str = "",
         dry_run: bool = True,
+        plan_mode: bool = False,
         orchestrator_enabled: bool = False,
     ) -> dict[str, Any]:
         tid = f"chat-{uuid.uuid4().hex[:10]}"
@@ -503,9 +554,10 @@ class StateStore:
             conn.execute(
                 """
                 INSERT INTO chat_threads (
-                    id, title, kind, project_dir, branch_name, provider, model, effort,
-                    dry_run, orchestrator_enabled, linked_run_id, pinned, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)
+                    id, title, kind, project_dir, branch_name, worktree_path,
+                    provider, model, effort, dry_run, plan_mode, orchestrator_enabled,
+                    cli_session_id, linked_run_id, pinned, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?)
                 """,
                 (
                     tid,
@@ -513,10 +565,12 @@ class StateStore:
                     kind,
                     project_dir,
                     branch_name,
+                    worktree_path,
                     provider,
                     model,
                     effort,
                     1 if dry_run else 0,
+                    1 if plan_mode else 0,
                     1 if orchestrator_enabled else 0,
                     now,
                     now,
@@ -547,12 +601,15 @@ class StateStore:
     def update_chat_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
         allowed = {
             "title",
+            "kind",
             "project_dir",
             "branch_name",
+            "worktree_path",
             "provider",
             "model",
             "effort",
             "dry_run",
+            "plan_mode",
             "orchestrator_enabled",
             "cli_session_id",
             "linked_run_id",
@@ -563,7 +620,7 @@ class StateStore:
         for k, v in fields.items():
             if k not in allowed or v is None:
                 continue
-            if k in {"dry_run", "pinned", "orchestrator_enabled"}:
+            if k in {"dry_run", "pinned", "orchestrator_enabled", "plan_mode"}:
                 v = 1 if v else 0
             updates.append(f"{k} = ?")
             values.append(v)
@@ -645,7 +702,9 @@ class StateStore:
         d = dict(row)
         d["dry_run"] = bool(d["dry_run"])
         d["pinned"] = bool(d["pinned"])
+        d["plan_mode"] = bool(d.get("plan_mode", 0))
         d["orchestrator_enabled"] = bool(d.get("orchestrator_enabled", 0))
+        d["worktree_path"] = d.get("worktree_path") or ""
         return d
 
     # ---- Usage Tracking (Real 5h & 7d local telemetry) ----
