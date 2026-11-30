@@ -352,8 +352,17 @@ class OrchestratorEngine:
                 return p
         return None
 
-    def _build_plan_prompt(self, run: dict[str, Any], feedback: str = "", gate_error: str = "") -> str:
+    def _build_plan_prompt(
+        self, run: dict[str, Any], feedback: str = "", gate_error: str = "", *, context_only: bool = False
+    ) -> str:
         rules_text = get_master_rules_path().read_text(encoding="utf-8")
+        handoff_state = self.handoff.read_state(run["id"])
+        handoff_state.pop("goal", None)  # Already included as the task below.
+        retry_instruction = (
+            "Nesta revisão, use exclusivamente o contexto desta mensagem. Não chame ferramentas, "
+            "MCPs ou habilidades. Entregue o plano em texto e registre as lacunas como [NÃO VERIFICADO].\n"
+            if context_only else ""
+        )
         extra = ""
         if feedback:
             extra += f"\n\n## Ajuste solicitado pelo usuário\n{feedback}\n"
@@ -369,14 +378,18 @@ class OrchestratorEngine:
             f"run_id: {run['id']}\n"
             f"project_dir: {run['project_dir']}\n"
             f"mode: {run['mode']}\n\n"
-            f"## Tarefa\n{run['goal']}\n"
-            f"{extra}\n"
+            "Para esta etapa, o Agent Tide já executou `read_state(run_id)`. Use o estado fornecido "
+            "abaixo e respeite as decisões ativas, sem repetir a chamada ao MCP Handoff.\n"
+            f"{retry_instruction}"
             "Se uma ferramenta ou leitura for bloqueada, prossiga com o contexto disponível, sem repetir a operação negada. "
             "Marque o que depender dessa operação como [NÃO VERIFICADO] e entregue o plano em texto.\n"
             "Responda em Markdown estruturado contendo obrigatoriamente:\n"
             "1. `## Resumo`\n"
             "2. `## Crítica & Premissas` (com `### Riscos`, `### Trade-offs` e `### Itens [NÃO VERIFICADO]`)\n"
-            "3. `## Checkpoints` (lista numerada `1. **Título** — descrição | Critério: ...`)\n"
+            "3. `## Checkpoints` (lista numerada `1. **Título** — descrição | Critério: ...`)\n\n"
+            f"## Estado de Handoff\n```json\n{json.dumps(handoff_state, ensure_ascii=False)}\n```\n\n"
+            f"{extra}\n"
+            f"## Tarefa\n{run['goal']}\n"
         )
 
     def _build_cross_review_prompt(self, run: dict[str, Any], plan_markdown: str, planner_provider: str) -> str:
@@ -429,6 +442,7 @@ class OrchestratorEngine:
         adapter = self.adapters[planner]
         model, planner_effort = self.resolve_run_profile(planner, run["mode"], "planner")
         gate_error = ""
+        context_only = False
         gate_result: CritiqueGateResult | None = None
         plan_output = ""
         plan_decisions: list[dict[str, str]] = []
@@ -441,7 +455,7 @@ class OrchestratorEngine:
                 provider=planner,
                 payload={
                     "dry_run": dry_run, "feedback": feedback, "attempt": attempt,
-                    "model": model, "effort": planner_effort,
+                    "model": model, "effort": planner_effort, "context_only": context_only,
                 },
             )
             self._sleep_if_paced()
@@ -454,7 +468,9 @@ class OrchestratorEngine:
                     feedback=feedback if not gate_error else f"{feedback} | Revisão Critique Gate",
                 )
             else:
-                prompt = self._build_plan_prompt(run, feedback=feedback, gate_error=gate_error)
+                prompt = self._build_plan_prompt(
+                    run, feedback=feedback, gate_error=gate_error, context_only=context_only
+                )
                 res = adapter.invoke(
                     stage="plan",
                     prompt=prompt,
@@ -521,6 +537,7 @@ class OrchestratorEngine:
                 break
 
             gate_error = " ".join(gate_result.reasons)
+            context_only = not plan_output.strip()
             self._emit(
                 "critique_gate.rejected",
                 run_id=run_id,

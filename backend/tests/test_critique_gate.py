@@ -111,7 +111,17 @@ def test_empty_gemini_plan_reports_denial_and_invoked_profile(tmp_path: Path, mo
         assert command[command.index("--effort") + 1] == "xhigh"
         assert command[command.index("--mode") + 1] == "plan"
     assert execute.call_count == 2
-    assert "Ações bloqueadas pelo CLI: read_file." in execute.call_args.args[0][-1]
+    first_prompt = execute.call_args_list[0].args[0][-1]
+    retry_prompt = execute.call_args_list[1].args[0][-1]
+    for prompt in (first_prompt, retry_prompt):
+        assert "o Agent Tide já executou `read_state(run_id)`" in prompt
+        assert '"active_decisions": []' in prompt
+        assert '"run_id": "' + run["run"]["id"] + '"' in prompt
+    assert "Não chame ferramentas" not in first_prompt
+    assert "Não chame ferramentas" in retry_prompt
+    assert "Ações bloqueadas pelo CLI: read_file." in retry_prompt
+    attempts = [event["payload"] for event in run["events"] if event["event_type"] == "run.planning_started"]
+    assert [attempt["context_only"] for attempt in attempts] == [False, True]
 
     message = snapshot["messages"][-1]
     assert (message["model"], message["effort"]) == ("gemini-4-neon-xhigh", "xhigh")
