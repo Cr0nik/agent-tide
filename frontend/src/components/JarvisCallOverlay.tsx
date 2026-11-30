@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -54,7 +54,27 @@ const MIN_SPEECH_MS = 320;
 const SILENCE_END_MS = 820;
 const IDLE_RECYCLE_MS = 12000;
 
-export function JarvisCallOverlay({
+const VOICE_PRESET_OPTIONS = DEFAULT_VOICE_PRESETS.map((v) => ({
+  value: v.id,
+  label: v.label,
+}));
+
+/** Isolated 10Hz timer so elapsed ticks never re-render the entire Call Overlay. */
+const ThinkingElapsedSuffix = memo(function ThinkingElapsedSuffix() {
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setSec((Date.now() - started) / 1000);
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, []);
+  return <> · {sec.toFixed(1)}s</>;
+});
+
+export const JarvisCallOverlay = memo(function JarvisCallOverlay({
   open,
   threadId,
   projectName = "",
@@ -71,7 +91,6 @@ export function JarvisCallOverlay({
 }: JarvisCallOverlayProps) {
   const [orbState, setOrbState] = useState<JarvisOrbState>("idle");
   const [subStatus, setSubStatus] = useState<string>("");
-  const [audioLevel, setAudioLevel] = useState(0);
   const [muted, setMuted] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [liveTranscript, setLiveTranscript] = useState("");
@@ -83,7 +102,10 @@ export function JarvisCallOverlay({
   const [warmingUp, setWarmingUp] = useState(false);
   const [speechDetected, setSpeechDetected] = useState(false);
   const [fallbackInput, setFallbackInput] = useState("");
-  const [elapsedSec, setElapsedSec] = useState(0);
+
+  // Live audio amplitude fed directly into JarvisOrbCanvas via ref (0 React re-renders/sec!)
+  const audioLevelRef = useRef(0);
+  const startMicLoopRef = useRef<(() => void) | null>(null);
 
   const openRef = useRef(open);
   const mutedRef = useRef(muted);
@@ -121,19 +143,6 @@ export function JarvisCallOverlay({
   engineModeRef.current = engineMode;
   pronunciationRef.current = pronunciation;
   cinematicDspRef.current = cinematicDsp;
-
-  // Elapsed timer while J.A.R.V.I.S is thinking
-  useEffect(() => {
-    if (orbState !== "thinking") {
-      setElapsedSec(0);
-      return;
-    }
-    const started = Date.now();
-    const id = setInterval(() => {
-      setElapsedSec((Date.now() - started) / 1000);
-    }, 100);
-    return () => clearInterval(id);
-  }, [orbState]);
 
   const stopBrowserRecognition = useCallback(() => {
     const rec = browserRecRef.current;
@@ -177,6 +186,7 @@ export function JarvisCallOverlay({
       cancelAnimationFrame(micRafRef.current);
       micRafRef.current = 0;
     }
+    startMicLoopRef.current = null;
     if (micStreamRef.current) {
       micStreamRef.current.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
@@ -345,51 +355,57 @@ export function JarvisCallOverlay({
 
       const timeData = new Uint8Array(analyser.fftSize);
       const tick = () => {
-        if (!openRef.current) return;
-        if (listeningActiveRef.current && !mutedRef.current && !processingRef.current) {
-          analyser.getByteTimeDomainData(timeData);
-          let sumSq = 0;
-          for (let i = 0; i < timeData.length; i++) {
-            const v = (timeData[i] - 128) / 128;
-            sumSq += v * v;
-          }
-          const rms = Math.sqrt(sumSq / timeData.length);
-          const visualLvl = Math.min(1, rms * 6.5);
-          setAudioLevel(visualLvl);
+        micRafRef.current = 0;
+        if (!openRef.current || !listeningActiveRef.current || mutedRef.current || processingRef.current) {
+          return;
+        }
+        analyser.getByteTimeDomainData(timeData);
+        let sumSq = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          const v = (timeData[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / timeData.length);
+        audioLevelRef.current = Math.min(1, rms * 6.5);
 
-          const usingLocalRecorder =
-            engineModeRef.current !== "browser" || browserBlockedRef.current;
-          const now = performance.now();
-          const rec = recorderRef.current;
+        const usingLocalRecorder =
+          engineModeRef.current !== "browser" || browserBlockedRef.current;
+        const now = performance.now();
+        const rec = recorderRef.current;
 
-          if (usingLocalRecorder && rec && rec.state === "recording") {
-            if (rms >= SPEECH_START_RMS) {
-              if (!speechStartedAtRef.current) {
-                speechStartedAtRef.current = now;
-                setSpeechDetected(true);
-              }
-              silenceStartedAtRef.current = 0;
-            } else if (speechStartedAtRef.current) {
-              if (rms < SPEECH_SILENCE_RMS) {
-                if (!silenceStartedAtRef.current) {
-                  silenceStartedAtRef.current = now;
-                } else if (
-                  now - speechStartedAtRef.current >= MIN_SPEECH_MS &&
-                  now - silenceStartedAtRef.current >= SILENCE_END_MS
-                ) {
-                  listeningActiveRef.current = false;
-                  stopRecorder(false);
-                }
-              }
-            } else if (now - recorderStartedAtRef.current >= IDLE_RECYCLE_MS) {
-              stopRecorder(true);
-              startFreshSegmentRecorder();
+        if (usingLocalRecorder && rec && rec.state === "recording") {
+          if (rms >= SPEECH_START_RMS) {
+            if (!speechStartedAtRef.current) {
+              speechStartedAtRef.current = now;
+              setSpeechDetected(true);
             }
+            silenceStartedAtRef.current = 0;
+          } else if (speechStartedAtRef.current) {
+            if (rms < SPEECH_SILENCE_RMS) {
+              if (!silenceStartedAtRef.current) {
+                silenceStartedAtRef.current = now;
+              } else if (
+                now - speechStartedAtRef.current >= MIN_SPEECH_MS &&
+                now - silenceStartedAtRef.current >= SILENCE_END_MS
+              ) {
+                listeningActiveRef.current = false;
+                stopRecorder(false);
+                return;
+              }
+            }
+          } else if (now - recorderStartedAtRef.current >= IDLE_RECYCLE_MS) {
+            stopRecorder(true);
+            startFreshSegmentRecorder();
           }
         }
         micRafRef.current = requestAnimationFrame(tick);
       };
-      micRafRef.current = requestAnimationFrame(tick);
+      startMicLoopRef.current = () => {
+        if (!micRafRef.current && openRef.current && listeningActiveRef.current && !mutedRef.current && !processingRef.current) {
+          micRafRef.current = requestAnimationFrame(tick);
+        }
+      };
+      startMicLoopRef.current();
       setMicWarning(null);
       return true;
     } catch {
@@ -497,6 +513,7 @@ export function JarvisCallOverlay({
         return;
       }
       listeningActiveRef.current = true;
+      startMicLoopRef.current?.();
       setOrbState("listening");
       setSubStatus("");
 
@@ -544,12 +561,12 @@ export function JarvisCallOverlay({
           }
         },
         onLevel: (lvl) => {
-          if (openRef.current) setAudioLevel(lvl);
+          if (openRef.current) audioLevelRef.current = lvl;
         },
         onIdle: () => {
           speechQueueRef.current = null;
           processingRef.current = false;
-          setAudioLevel(0);
+          audioLevelRef.current = 0;
           setSubStatus("");
           void onTurnCompleted();
           if (openRef.current && !mutedRef.current) {
@@ -631,7 +648,7 @@ export function JarvisCallOverlay({
       stopMicPipeline();
       setOrbState("idle");
       setSubStatus("");
-      setAudioLevel(0);
+      audioLevelRef.current = 0;
       setLiveTranscript("");
       setSpeechDetected(false);
       return;
@@ -685,13 +702,13 @@ export function JarvisCallOverlay({
         }
       },
       onLevel: (lvl) => {
-        if (!cancelled) setAudioLevel(lvl);
+        if (!cancelled) audioLevelRef.current = lvl;
       },
       onIdle: () => {
         if (cancelled) return;
         speechQueueRef.current = null;
         processingRef.current = false;
-        setAudioLevel(0);
+        audioLevelRef.current = 0;
         setSubStatus("");
         if (openRef.current && !mutedRef.current) {
           beginListeningRef.current();
@@ -764,7 +781,7 @@ export function JarvisCallOverlay({
       listeningActiveRef.current = false;
       stopBrowserRecognition();
       stopRecorder(true);
-      setAudioLevel(0);
+      audioLevelRef.current = 0;
       if (!processingRef.current) setOrbState("idle");
     } else if (!processingRef.current) {
       beginListening();
@@ -790,7 +807,7 @@ export function JarvisCallOverlay({
     if (orbState === "speaking") {
       stopSpeechAndStream();
       processingRef.current = false;
-      setAudioLevel(0);
+      audioLevelRef.current = 0;
       setSubStatus("");
       if (!muted) beginListening();
       else setOrbState("idle");
@@ -807,7 +824,7 @@ export function JarvisCallOverlay({
         ? "Captando sua voz · pare ou toque na esfera para enviar"
         : "Ouvindo você... pode falar agora"
       : orbState === "thinking"
-      ? `${subStatus || "J.A.R.V.I.S está pensando"} · ${elapsedSec.toFixed(1)}s`
+      ? subStatus || "J.A.R.V.I.S está pensando"
       : orbState === "speaking"
       ? "J.A.R.V.I.S falando · toque na esfera para interromper"
       : muted
@@ -823,8 +840,8 @@ export function JarvisCallOverlay({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.22 }}
-          className="fixed inset-0 z-[100] flex flex-col justify-between bg-[#03070E]/96 backdrop-blur-2xl"
+          transition={{ duration: 0.2 }}
+          className="fixed inset-0 z-[100] flex flex-col justify-between bg-[radial-gradient(ellipse_at_50%_42%,rgba(14,34,58,0.97)_0%,rgba(5,11,22,0.99)_52%,rgba(3,7,14,0.995)_100%)]"
         >
           {/* Top header: J.A.R.V.I.S identity + Gemini 4 Neon High + 3-way Voice Engine Toggle + Voice selector */}
           <header className="flex flex-wrap items-center justify-between gap-3 px-6 py-5">
@@ -860,7 +877,7 @@ export function JarvisCallOverlay({
                   <button
                     type="button"
                     onClick={() => handleSwitchEngineMode("browser")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
                       engineMode === "browser"
                         ? "bg-tide-light/20 text-tide-glacial border border-tide-light/40 shadow-[0_0_12px_rgba(125,211,252,0.2)]"
                         : "text-slate-400 hover:text-slate-200 border border-transparent"
@@ -878,7 +895,7 @@ export function JarvisCallOverlay({
                   <button
                     type="button"
                     onClick={() => handleSwitchEngineMode("cpu")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
                       engineMode === "cpu"
                         ? "bg-tide-action/20 text-tide-glacial border border-tide-action/40 shadow-[0_0_12px_rgba(56,189,248,0.2)]"
                         : "text-slate-400 hover:text-slate-200 border border-transparent"
@@ -900,7 +917,7 @@ export function JarvisCallOverlay({
                   <button
                     type="button"
                     onClick={() => handleSwitchEngineMode("gpu")}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
                       engineMode === "gpu"
                         ? "bg-tide-ready/20 text-tide-ready border border-tide-ready/40 shadow-[0_0_12px_rgba(94,234,212,0.2)]"
                         : "text-slate-400 hover:text-slate-200 border border-transparent"
@@ -924,10 +941,7 @@ export function JarvisCallOverlay({
                 menuWidthClass="min-w-[265px]"
                 value={voicePresetId}
                 prefixIcon={<Volume2 className="h-3.5 w-3.5 text-tide-light" />}
-                options={DEFAULT_VOICE_PRESETS.map((v) => ({
-                  value: v.id,
-                  label: v.label,
-                }))}
+                options={VOICE_PRESET_OPTIONS}
                 onChange={onVoicePresetChange}
               />
 
@@ -951,8 +965,9 @@ export function JarvisCallOverlay({
             >
               <JarvisOrbCanvas
                 state={orbState}
-                audioLevel={audioLevel}
+                audioLevelRef={audioLevelRef}
                 size={330}
+                paused={!open}
                 onClick={handleOrbTap}
               />
             </motion.div>
@@ -974,6 +989,7 @@ export function JarvisCallOverlay({
                   }`}
                 />
                 {statusText}
+                {orbState === "thinking" && <ThinkingElapsedSuffix />}
               </div>
 
               {orbState === "listening" && speechDetected && (
@@ -1049,7 +1065,7 @@ export function JarvisCallOverlay({
               type="button"
               onClick={handleToggleMute}
               aria-label={muted ? "Ativar microfone" : "Silenciar microfone"}
-              className={`flex h-13 w-13 items-center justify-center rounded-full border p-3.5 transition-all ${
+              className={`flex h-13 w-13 items-center justify-center rounded-full border p-3.5 transition-colors ${
                 muted
                   ? "border-tide-amber/40 bg-tide-amber/15 text-tide-amber"
                   : "border-tide-light/20 bg-elevated/80 text-slate-100 hover:border-tide-light/40"
@@ -1063,7 +1079,7 @@ export function JarvisCallOverlay({
               type="button"
               onClick={() => setShowCaptions((v) => !v)}
               aria-label="Alternar legendas"
-              className={`flex h-13 w-13 items-center justify-center rounded-full border p-3.5 transition-all ${
+              className={`flex h-13 w-13 items-center justify-center rounded-full border p-3.5 transition-colors ${
                 showCaptions
                   ? "border-tide-light/30 bg-tide-light/15 text-tide-glacial"
                   : "border-tide-light/15 bg-elevated/70 text-slate-400 hover:text-slate-200"
@@ -1077,7 +1093,7 @@ export function JarvisCallOverlay({
               type="button"
               onClick={onClose}
               aria-label="Encerrar ligação"
-              className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-500/85 text-white shadow-[0_0_24px_rgba(244,63,94,0.45)] hover:bg-rose-500 transition-all"
+              className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-500/85 text-white shadow-[0_0_24px_rgba(244,63,94,0.45)] hover:bg-rose-500 transition-colors"
               title="Encerrar ligação"
             >
               <PhoneOff className="h-5 w-5" />
@@ -1090,4 +1106,4 @@ export function JarvisCallOverlay({
 
   if (typeof document === "undefined") return null;
   return createPortal(overlay, document.body);
-}
+});

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -81,6 +82,14 @@ class StateStore:
             if "sort_order" not in cols:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
+                )
+            if "web_search_enabled" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN web_search_enabled INTEGER NOT NULL DEFAULT 1"
+                )
+            if "browser_enabled" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN browser_enabled INTEGER NOT NULL DEFAULT 1"
                 )
 
     def get_journal_mode(self) -> str:
@@ -541,6 +550,8 @@ class StateStore:
         dry_run: bool = True,
         plan_mode: bool = False,
         orchestrator_enabled: bool = False,
+        web_search_enabled: bool = True,
+        browser_enabled: bool = True,
     ) -> dict[str, Any]:
         tid = f"chat-{uuid.uuid4().hex[:10]}"
         now = utc_now()
@@ -560,8 +571,9 @@ class StateStore:
                 INSERT INTO chat_threads (
                     id, title, kind, project_dir, branch_name, worktree_path,
                     provider, model, effort, dry_run, plan_mode, orchestrator_enabled,
+                    web_search_enabled, browser_enabled,
                     cli_session_id, linked_run_id, pinned, color, sort_order, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?, ?, ?)
                 """,
                 (
                     tid,
@@ -576,6 +588,8 @@ class StateStore:
                     1 if dry_run else 0,
                     1 if plan_mode else 0,
                     1 if orchestrator_enabled else 0,
+                    1 if web_search_enabled else 0,
+                    1 if browser_enabled else 0,
                     next_order,
                     now,
                     now,
@@ -616,6 +630,8 @@ class StateStore:
             "dry_run",
             "plan_mode",
             "orchestrator_enabled",
+            "web_search_enabled",
+            "browser_enabled",
             "cli_session_id",
             "linked_run_id",
             "pinned",
@@ -627,7 +643,14 @@ class StateStore:
         for k, v in fields.items():
             if k not in allowed or v is None:
                 continue
-            if k in {"dry_run", "pinned", "orchestrator_enabled", "plan_mode"}:
+            if k in {
+                "dry_run",
+                "pinned",
+                "orchestrator_enabled",
+                "plan_mode",
+                "web_search_enabled",
+                "browser_enabled",
+            }:
                 v = 1 if v else 0
             elif k == "title":
                 v = str(v).strip()[:80] or "Nova Conversa"
@@ -665,7 +688,112 @@ class StateStore:
     def delete_chat_thread(self, thread_id: str) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM chat_threads WHERE id = ?", (thread_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            att_dir = self.db_path.parent / "attachments" / thread_id
+            if att_dir.exists():
+                shutil.rmtree(att_dir, ignore_errors=True)
+        return deleted
+
+    # ---- Chat Attachments ----
+    def add_chat_attachment(
+        self,
+        *,
+        attachment_id: str,
+        thread_id: str,
+        original_name: str,
+        stored_path: str,
+        mime_type: str,
+        size_bytes: int,
+        is_image: bool,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_attachments (
+                    id, thread_id, message_id, original_name, stored_path,
+                    mime_type, size_bytes, is_image, created_at
+                ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attachment_id,
+                    thread_id,
+                    original_name,
+                    stored_path,
+                    mime_type,
+                    int(size_bytes),
+                    1 if is_image else 0,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM chat_attachments WHERE id = ?", (attachment_id,)
+            ).fetchone()
+        return self._row_to_attachment(row)  # type: ignore[arg-type]
+
+    def get_chat_attachment(self, attachment_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_attachments WHERE id = ?", (attachment_id,)
+            ).fetchone()
+            return self._row_to_attachment(row) if row else None
+
+    def list_chat_attachments(
+        self,
+        thread_id: str,
+        *,
+        attachment_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if attachment_ids is not None:
+                if not attachment_ids:
+                    return []
+                placeholders = ",".join("?" for _ in attachment_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM chat_attachments
+                    WHERE thread_id = ? AND id IN ({placeholders})
+                    ORDER BY created_at ASC
+                    """,
+                    [thread_id, *attachment_ids],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM chat_attachments WHERE thread_id = ? ORDER BY created_at ASC",
+                    (thread_id,),
+                ).fetchall()
+            return [self._row_to_attachment(r) for r in rows]
+
+    def bind_attachments_to_message(
+        self, thread_id: str, attachment_ids: list[str], message_id: str
+    ) -> None:
+        if not attachment_ids:
+            return
+        placeholders = ",".join("?" for _ in attachment_ids)
+        with self.connect() as conn:
+            conn.execute(
+                f"""
+                UPDATE chat_attachments
+                SET message_id = ?
+                WHERE thread_id = ? AND id IN ({placeholders})
+                """,
+                [message_id, thread_id, *attachment_ids],
+            )
+
+    def delete_chat_attachment(self, thread_id: str, attachment_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_attachments WHERE id = ? AND thread_id = ?",
+                (attachment_id, thread_id),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "DELETE FROM chat_attachments WHERE id = ? AND thread_id = ?",
+                (attachment_id, thread_id),
+            )
+            return self._row_to_attachment(row)
 
     def add_chat_message(
         self,
@@ -731,9 +859,19 @@ class StateStore:
         d["pinned"] = bool(d["pinned"])
         d["plan_mode"] = bool(d.get("plan_mode", 0))
         d["orchestrator_enabled"] = bool(d.get("orchestrator_enabled", 0))
+        d["web_search_enabled"] = bool(d.get("web_search_enabled", 1))
+        d["browser_enabled"] = bool(d.get("browser_enabled", 1))
         d["worktree_path"] = d.get("worktree_path") or ""
         d["color"] = d.get("color") or ""
         d["sort_order"] = int(d.get("sort_order") or 0)
+        return d
+
+    @staticmethod
+    def _row_to_attachment(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["is_image"] = bool(d.get("is_image", 0))
+        d["size_bytes"] = int(d.get("size_bytes") or 0)
+        d["message_id"] = d.get("message_id") or ""
         return d
 
     @staticmethod

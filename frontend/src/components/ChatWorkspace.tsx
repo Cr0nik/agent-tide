@@ -1,24 +1,32 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AudioLines,
+  Compass,
+  FileText,
   GitBranch,
+  Globe,
   GripHorizontal,
   Loader2,
   Maximize2,
   Mic,
   MicOff,
   Minimize2,
+  Paperclip,
   Send,
   Settings2,
   Sparkles,
   User,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
+import { api } from "../api";
 import type {
   AppUserSettings,
   BranchInfo,
+  ChatAttachment,
+  ChatMessage,
   ChatSnapshot,
   GitDiffSummary,
   OrchestratorSettings,
@@ -54,7 +62,7 @@ interface ChatWorkspaceProps {
   sseConnected: boolean;
   diffSummary: GitDiffSummary | null;
   busy: boolean;
-  onSendMessage: (content: string) => Promise<string | null>;
+  onSendMessage: (content: string, attachmentIds?: string[]) => Promise<string | null>;
   onRefreshAfterVoiceTurn: () => Promise<void>;
   onUpdateAppSettings: (patch: Partial<AppUserSettings>) => Promise<void>;
   onUpdateThread: (patch: {
@@ -68,6 +76,8 @@ interface ChatWorkspaceProps {
     dry_run?: boolean;
     plan_mode?: boolean;
     orchestrator_enabled?: boolean;
+    web_search_enabled?: boolean;
+    browser_enabled?: boolean;
   }) => Promise<void>;
   onSelectProjectOnChat: (projectDir: string) => Promise<void>;
   onSelectBranchOnChat: (branchName: string) => Promise<void>;
@@ -81,6 +91,7 @@ interface ChatWorkspaceProps {
   onPauseRun: () => Promise<void>;
   onFailoverRun: () => Promise<void>;
   onRefreshDiff: () => Promise<void>;
+  onCallOpenChange?: (open: boolean) => void;
 }
 
 const STARTER_PROMPTS = [
@@ -108,7 +119,210 @@ function shortModel(id: string): string {
     .replace("-low", "");
 }
 
-export function ChatWorkspace({
+/** Isolated 10Hz elapsed clock so thinking ticks never re-render the chat workspace or message history. */
+const ThinkingElapsedClock = memo(function ThinkingElapsedClock() {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const started = Date.now();
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setElapsed((Date.now() - started) / 1000);
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, []);
+  return <span className="font-mono text-[10px] text-tide-light">{elapsed.toFixed(1)}s</span>;
+});
+
+function formatFileSize(sizeBytes: number): string {
+  if (sizeBytes < 1024) return `${sizeBytes} B`;
+  if (sizeBytes < 1024 * 1024) return `${(sizeBytes / 1024).toFixed(1)} KB`;
+  return `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function extractMessageAttachments(meta: Record<string, unknown> | undefined): ChatAttachment[] {
+  const raw = meta?.attachments;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is ChatAttachment =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as ChatAttachment).id === "string" &&
+      typeof (item as ChatAttachment).original_name === "string"
+  );
+}
+
+const MessageAttachmentsView = memo(function MessageAttachmentsView({
+  attachments,
+}: {
+  attachments: ChatAttachment[];
+}) {
+  if (attachments.length === 0) return null;
+  const images = attachments.filter((a) => a.is_image);
+  const files = attachments.filter((a) => !a.is_image);
+  return (
+    <div className="mb-2.5 space-y-2">
+      {images.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {images.map((img) => (
+            <a
+              key={img.id}
+              href={img.url}
+              target="_blank"
+              rel="noreferrer"
+              title={`${img.original_name} (${formatFileSize(img.size_bytes)}) — abrir imagem`}
+              className="group relative block overflow-hidden rounded-xl border border-tide-light/20 bg-abyss/80"
+            >
+              <img
+                src={img.url}
+                alt={img.original_name}
+                loading="lazy"
+                className="max-h-44 max-w-[220px] object-cover transition-opacity group-hover:opacity-90"
+              />
+              <span className="absolute inset-x-0 bottom-0 truncate bg-abyss/80 px-2 py-0.5 text-[10px] text-slate-200">
+                {img.original_name}
+              </span>
+            </a>
+          ))}
+        </div>
+      )}
+      {files.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {files.map((f) => (
+            <a
+              key={f.id}
+              href={f.url}
+              target="_blank"
+              rel="noreferrer"
+              download={f.original_name}
+              className="inline-flex max-w-[240px] items-center gap-1.5 rounded-xl border border-tide-light/18 bg-abyss/75 px-2.5 py-1.5 text-[11px] text-tide-glacial hover:border-tide-light/40 transition-colors"
+              title={`${f.original_name} (${formatFileSize(f.size_bytes)})`}
+            >
+              <FileText className="h-3.5 w-3.5 shrink-0 text-tide-light" />
+              <span className="truncate">{f.original_name}</span>
+              <span className="shrink-0 font-mono text-[9.5px] text-slate-400">
+                {formatFileSize(f.size_bytes)}
+              </span>
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+interface ChatMessageItemProps {
+  message: ChatMessage;
+  isSpeaking: boolean;
+  onSpeak: (msgId: string, content: string) => void;
+}
+
+const ChatMessageItem = memo(function ChatMessageItem({
+  message: m,
+  isSpeaking,
+  onSpeak,
+}: ChatMessageItemProps) {
+  const isUser = m.role === "user";
+  const attachments = extractMessageAttachments(m.metadata);
+  return (
+    <div
+      className={`chat-msg-item chat-msg-enter flex gap-3.5 ${
+        isUser ? "justify-end" : "justify-start"
+      }`}
+    >
+      {!isUser && (
+        <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-tide-ready/30 bg-tide-action/10 shadow-[0_0_14px_rgba(94,234,212,0.22)]">
+          <span className="h-2.5 w-2.5 rounded-full bg-tide-ready shadow-[0_0_8px_#5EEAD4]" />
+        </div>
+      )}
+
+      <div
+        className={`max-w-[84%] rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
+          isUser
+            ? "bg-elevated border border-tide-light/18 text-slate-100"
+            : "tide-panel text-slate-200"
+        }`}
+      >
+        {/* Top: J.A.R.V.I.S Name */}
+        {!isUser && (
+          <div className="mb-1.5 flex items-center justify-between gap-3">
+            <span className="text-xs font-semibold tracking-wider text-tide-glacial">
+              J.A.R.V.I.S
+            </span>
+          </div>
+        )}
+
+        {/* Uploaded Files & Images */}
+        <MessageAttachmentsView attachments={attachments} />
+
+        {/* Body */}
+        {m.content && <div className="whitespace-pre-wrap break-words">{m.content}</div>}
+
+        {/* Bottom Footer: Model & Provider metadata + Replay Jarvis voice */}
+        {!isUser && (
+          <div className="mt-2.5 flex items-center justify-between gap-4 border-t border-tide-light/10 pt-2">
+            <span className="font-mono text-[10px] text-slate-500">
+              {m.provider}
+              {m.model ? ` · ${m.model}` : ""}
+              {m.effort ? ` · ${m.effort}` : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => onSpeak(m.id, m.content)}
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] transition-colors ${
+                isSpeaking
+                  ? "bg-tide-ready/15 text-tide-ready"
+                  : "text-slate-500 hover:bg-elevated hover:text-tide-light"
+              }`}
+              title={isSpeaking ? "Parar leitura" : "Ouvir na voz do J.A.R.V.I.S"}
+            >
+              {isSpeaking ? (
+                <>
+                  <VolumeX className="h-3 w-3" /> Parar
+                </>
+              ) : (
+                <>
+                  <Volume2 className="h-3 w-3" /> Ouvir
+                </>
+              )}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {isUser && (
+        <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-elevated border border-tide-light/12 text-slate-300">
+          <User className="h-4 w-4" />
+        </div>
+      )}
+    </div>
+  );
+});
+
+const ChatMessageList = memo(function ChatMessageList({
+  messages,
+  speakingMsgId,
+  onSpeak,
+}: {
+  messages: ChatMessage[];
+  speakingMsgId: string | null;
+  onSpeak: (msgId: string, content: string) => void;
+}) {
+  return (
+    <>
+      {messages.map((m) => (
+        <ChatMessageItem
+          key={m.id}
+          message={m}
+          isSpeaking={speakingMsgId === m.id}
+          onSpeak={onSpeak}
+        />
+      ))}
+    </>
+  );
+});
+
+export const ChatWorkspace = memo(function ChatWorkspace({
   snapshot,
   providers,
   projects,
@@ -134,10 +348,17 @@ export function ChatWorkspace({
   onPauseRun,
   onFailoverRun,
   onRefreshDiff,
+  onCallOpenChange,
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState("");
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
-  const [thinkingElapsed, setThinkingElapsed] = useState(0);
+  const [pendingUserAttachments, setPendingUserAttachments] = useState<ChatAttachment[]>([]);
+
+  // Session File Attachments (click paperclip, drag-and-drop, or Ctrl+V paste)
+  const [stagedAttachments, setStagedAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDragOverComposer, setIsDragOverComposer] = useState(false);
 
   // Resizable prompt composer height (drag top edge upward for huge prompts!)
   const [composerHeight, setComposerHeight] = useState<number>(
@@ -153,6 +374,11 @@ export function ChatWorkspace({
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevThreadIdRef = useRef<string>(snapshot.thread.id);
+  const speakingMsgIdRef = useRef<string | null>(null);
+  const appSettingsRef = useRef<AppUserSettings>(appSettings);
   const browserDictationRef = useRef<SpeechRecognitionLike | null>(null);
   const dictationRecorderRef = useRef<MediaRecorder | null>(null);
   const dictationStreamRef = useRef<MediaStream | null>(null);
@@ -160,16 +386,29 @@ export function ChatWorkspace({
   const playbackRef = useRef<SpeechPlaybackHandle | null>(null);
   const { thread, messages, linked_run } = snapshot;
 
+  speakingMsgIdRef.current = speakingMsgId;
+  appSettingsRef.current = appSettings;
+
+  useEffect(() => {
+    onCallOpenChange?.(callOpen);
+    return () => {
+      if (callOpen) onCallOpenChange?.(false);
+    };
+  }, [callOpen, onCallOpenChange]);
+
   useEffect(() => {
     if (!resizingComposer && appSettings.composer_height) {
       setComposerHeight(appSettings.composer_height);
     }
   }, [appSettings.composer_height, resizingComposer]);
 
-  // Reset transient composer draft when opening a new or different conversation
+  // Reset transient composer draft & staged files when opening a new or different conversation
   useEffect(() => {
     setDraft("");
     setPendingUserText(null);
+    setPendingUserAttachments([]);
+    setStagedAttachments([]);
+    setUploadError(null);
     setDictationError(null);
   }, [thread.id]);
 
@@ -188,15 +427,28 @@ export function ChatWorkspace({
     const startHeight = composerHeight;
     const maxH = Math.min(600, Math.max(320, Math.round(window.innerHeight * 0.62)));
     let latestH = startHeight;
+    let dragRaf = 0;
     setResizingComposer(true);
 
     const onMove = (ev: PointerEvent) => {
       const deltaY = startY - ev.clientY;
       latestH = Math.max(84, Math.min(maxH, Math.round(startHeight + deltaY)));
-      setComposerHeight(latestH);
+      if (!dragRaf) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = 0;
+          if (textareaRef.current) {
+            textareaRef.current.style.height = `${latestH}px`;
+          }
+        });
+      }
     };
     const onUp = () => {
+      if (dragRaf) {
+        cancelAnimationFrame(dragRaf);
+        dragRaf = 0;
+      }
       setResizingComposer(false);
+      setComposerHeight(latestH);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       void onUpdateAppSettings({ composer_height: latestH });
@@ -213,34 +465,55 @@ export function ChatWorkspace({
     void onUpdateAppSettings({ composer_height: nextH });
   };
 
-  const currentProvider =
-    providers.find((p) => p.provider === thread.provider) ?? providers[0];
-  const modelOptions = currentProvider?.available_models ?? [];
-  const effortOptions = currentProvider?.supported_efforts ?? [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-  ];
+  const currentProvider = useMemo(
+    () => providers.find((p) => p.provider === thread.provider) ?? providers[0],
+    [providers, thread.provider]
+  );
+  const modelOptions = useMemo(
+    () => currentProvider?.available_models ?? [],
+    [currentProvider]
+  );
+  const effortOptions = useMemo(
+    () => currentProvider?.supported_efforts ?? ["low", "medium", "high", "xhigh", "max"],
+    [currentProvider]
+  );
   const activeProfile = currentProvider?.profiles?.[orchestratorSettings.mode];
 
-  // Live elapsed counter while Jarvis is processing
-  useEffect(() => {
-    if (!busy && !pendingUserText) {
-      setThinkingElapsed(0);
-      return;
-    }
-    const started = Date.now();
-    const id = setInterval(() => {
-      setThinkingElapsed((Date.now() - started) / 1000);
-    }, 100);
-    return () => clearInterval(id);
-  }, [busy, pendingUserText]);
+  const providerMenuOptions = useMemo(
+    () =>
+      providers.map((p) => ({
+        value: p.provider,
+        label: p.display_name,
+        sublabel: p.authenticated ? "Assinatura OAuth ativa" : "Aguardando login OAuth",
+        dotColor: (p.authenticated ? "ready" : "amber") as "ready" | "amber",
+      })),
+    [providers]
+  );
+
+  const modelMenuOptions = useMemo(
+    () =>
+      modelOptions.map((m) => ({
+        value: m.id,
+        label: m.label,
+        badge: m.default_effort,
+      })),
+    [modelOptions]
+  );
+
+  const effortMenuOptions = useMemo(
+    () =>
+      effortOptions.map((eff) => ({
+        value: eff,
+        label: `Esforço: ${eff}`,
+      })),
+    [effortOptions]
+  );
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, pendingUserText, busy, linked_run?.run.status, linked_run?.checkpoints.length]);
+    const switchedThread = prevThreadIdRef.current !== thread.id;
+    prevThreadIdRef.current = thread.id;
+    endRef.current?.scrollIntoView({ behavior: switchedThread ? "auto" : "smooth" });
+  }, [thread.id, messages.length, pendingUserText, busy, linked_run?.run.status, linked_run?.checkpoints.length]);
 
   useEffect(() => {
     return () => {
@@ -261,17 +534,64 @@ export function ChatWorkspace({
     };
   }, []);
 
+  const handleAddFiles = async (incoming: FileList | File[]) => {
+    const files = Array.from(incoming);
+    if (files.length === 0) return;
+    setUploadError(null);
+
+    const remainingSlots = Math.max(0, 10 - stagedAttachments.length);
+    if (remainingSlots === 0) {
+      setUploadError("Limite de 10 arquivos por mensagem atingido.");
+      return;
+    }
+    const batch = files.slice(0, remainingSlots);
+    const oversized = batch.find((f) => f.size > 25 * 1024 * 1024);
+    if (oversized) {
+      setUploadError(`"${oversized.name}" excede o limite de 25 MB.`);
+      return;
+    }
+
+    setUploadingFiles(true);
+    try {
+      const res = await api.uploadChatAttachments(thread.id, batch);
+      setStagedAttachments((prev) => [...prev, ...res.attachments]);
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : "Falha ao enviar arquivo anexo."
+      );
+    } finally {
+      setUploadingFiles(false);
+    }
+  };
+
+  const handleRemoveStagedAttachment = async (attachmentId: string) => {
+    setStagedAttachments((prev) => prev.filter((a) => a.id !== attachmentId));
+    try {
+      await api.deleteChatAttachment(thread.id, attachmentId);
+    } catch {
+      // ignore cleanup failure
+    }
+  };
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = draft.trim();
-    if (!text || busy) return;
+    if ((!text && stagedAttachments.length === 0) || busy || uploadingFiles) return;
     if (dictating) stopDictation(true);
+    const attachmentsToSend = stagedAttachments;
     setDraft("");
+    setStagedAttachments([]);
+    setUploadError(null);
     setPendingUserText(text);
+    setPendingUserAttachments(attachmentsToSend);
     try {
-      await onSendMessage(text);
+      await onSendMessage(
+        text,
+        attachmentsToSend.map((a) => a.id)
+      );
     } finally {
       setPendingUserText(null);
+      setPendingUserAttachments([]);
     }
   };
 
@@ -430,8 +750,8 @@ export function ChatWorkspace({
     await startLocalRecorderDictation();
   };
 
-  const handleSpeakMessage = async (msgId: string, content: string) => {
-    if (speakingMsgId === msgId) {
+  const handleSpeakMessage = useCallback((msgId: string, content: string) => {
+    if (speakingMsgIdRef.current === msgId) {
       playbackRef.current?.stop();
       playbackRef.current = null;
       setSpeakingMsgId(null);
@@ -439,16 +759,33 @@ export function ChatWorkspace({
     }
     playbackRef.current?.stop();
     setSpeakingMsgId(msgId);
-    playbackRef.current = await playJarvisSpeech(content, {
-      presetId: appSettings.voice_preset_id,
-      pronunciation: appSettings.voice_pronunciation,
-      cinematicDsp: appSettings.voice_cinematic_dsp,
+    const cfg = appSettingsRef.current;
+    void playJarvisSpeech(content, {
+      presetId: cfg.voice_preset_id,
+      pronunciation: cfg.voice_pronunciation,
+      cinematicDsp: cfg.voice_cinematic_dsp,
       onEnd: () => {
         setSpeakingMsgId(null);
         playbackRef.current = null;
       },
+    }).then((handle) => {
+      playbackRef.current = handle;
     });
-  };
+  }, []);
+
+  const handleCloseCall = useCallback(() => setCallOpen(false), []);
+  const handleVoicePresetChange = useCallback(
+    (preset: string) => {
+      void onUpdateAppSettings({ voice_preset_id: preset });
+    },
+    [onUpdateAppSettings]
+  );
+  const handleEngineModeChange = useCallback(
+    (mode: AppUserSettings["voice_engine_mode"]) => {
+      void onUpdateAppSettings({ voice_engine_mode: mode });
+    },
+    [onUpdateAppSettings]
+  );
 
   const handleProviderChange = async (nextProvId: string) => {
     const prov = providers.find((p) => p.provider === nextProvId);
@@ -474,18 +811,24 @@ export function ChatWorkspace({
     });
   };
 
+  const webSearchEnabled = thread.web_search_enabled ?? true;
+  const browserEnabled = thread.browser_enabled ?? true;
+
   const thinkingLabel = thread.orchestrator_enabled
     ? "J.A.R.V.I.S está planejando e validando premissas..."
     : thread.plan_mode
     ? "J.A.R.V.I.S está analisando em modo Plan..."
+    : browserEnabled || webSearchEnabled
+    ? "J.A.R.V.I.S está pesquisando e processando..."
     : "J.A.R.V.I.S está pensando...";
 
-  const showEmptyHero = messages.length === 0 && !linked_run && !pendingUserText;
+  const hasPendingTurn = pendingUserText !== null || pendingUserAttachments.length > 0;
+  const showEmptyHero = messages.length === 0 && !linked_run && !hasPendingTurn;
 
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col">
       {/* Ultra-Clean Minimal Header */}
-      <header className="flex items-center justify-between gap-4 px-6 py-3.5 border-b border-tide-light/10 bg-[#080E18]/60 backdrop-blur-md">
+      <header className="flex items-center justify-between gap-4 px-6 py-3.5 border-b border-tide-light/10 bg-[#080E18]/80">
         <div className="flex items-center gap-2.5 min-w-0">
           {thread.color && (
             <span
@@ -562,7 +905,7 @@ export function ChatWorkspace({
 
       {/* Main Centered Conversation Canvas */}
       <div className="flex-1 overflow-y-auto px-6 py-8">
-        <div className={`mx-auto ${chatWidthClass} space-y-6 transition-all duration-200`}>
+        <div className={`mx-auto ${chatWidthClass} space-y-6 transition-[max-width] duration-200`}>
           {showEmptyHero ? (
             <motion.div
               initial={{ opacity: 0, y: 12 }}
@@ -575,6 +918,7 @@ export function ChatWorkspace({
                   state="idle"
                   audioLevel={0.08}
                   size={112}
+                  paused={callOpen}
                   onClick={() => setCallOpen(true)}
                 />
               </div>
@@ -604,7 +948,7 @@ export function ChatWorkspace({
                     key={item.title}
                     type="button"
                     onClick={() => setDraft(item.prompt)}
-                    className="group rounded-2xl border border-tide-light/10 bg-surface/75 p-4 hover:border-tide-light/28 hover:bg-elevated/80 transition-all"
+                    className="group rounded-2xl border border-tide-light/10 bg-surface/75 p-4 hover:border-tide-light/28 hover:bg-elevated/80 transition-colors"
                   >
                     <div className="text-xs font-semibold text-tide-glacial group-hover:text-slate-50">
                       {item.title}
@@ -618,86 +962,15 @@ export function ChatWorkspace({
             </motion.div>
           ) : (
             <>
-              {messages.map((m) => {
-                const isUser = m.role === "user";
-                const isSpeakingThis = speakingMsgId === m.id;
-                return (
-                  <motion.div
-                    key={m.id}
-                    initial={{ opacity: 0, y: 8 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={CALM_SPRING}
-                    className={`flex gap-3.5 ${isUser ? "justify-end" : "justify-start"}`}
-                  >
-                    {!isUser && (
-                      <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-tide-ready/30 bg-tide-action/10 shadow-[0_0_14px_rgba(94,234,212,0.22)]">
-                        <span className="h-2.5 w-2.5 rounded-full bg-tide-ready shadow-[0_0_8px_#5EEAD4]" />
-                      </div>
-                    )}
-
-                    <div
-                      className={`max-w-[84%] rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
-                        isUser
-                          ? "bg-elevated border border-tide-light/18 text-slate-100"
-                          : "tide-panel text-slate-200"
-                      }`}
-                    >
-                      {/* Top: J.A.R.V.I.S Name */}
-                      {!isUser && (
-                        <div className="mb-1.5 flex items-center justify-between gap-3">
-                          <span className="text-xs font-semibold tracking-wider text-tide-glacial">
-                            J.A.R.V.I.S
-                          </span>
-                        </div>
-                      )}
-
-                      {/* Body */}
-                      <div className="whitespace-pre-wrap break-words">{m.content}</div>
-
-                      {/* Bottom Footer: Model & Provider metadata + Replay Jarvis voice */}
-                      {!isUser && (
-                        <div className="mt-2.5 flex items-center justify-between gap-4 border-t border-tide-light/10 pt-2">
-                          <span className="font-mono text-[10px] text-slate-500">
-                            {m.provider}
-                            {m.model ? ` · ${m.model}` : ""}
-                            {m.effort ? ` · ${m.effort}` : ""}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleSpeakMessage(m.id, m.content)}
-                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] transition-colors ${
-                              isSpeakingThis
-                                ? "bg-tide-ready/15 text-tide-ready"
-                                : "text-slate-500 hover:bg-elevated hover:text-tide-light"
-                            }`}
-                            title={isSpeakingThis ? "Parar leitura" : "Ouvir na voz do J.A.R.V.I.S"}
-                          >
-                            {isSpeakingThis ? (
-                              <>
-                                <VolumeX className="h-3 w-3" /> Parar
-                              </>
-                            ) : (
-                              <>
-                                <Volume2 className="h-3 w-3" /> Ouvir
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {isUser && (
-                      <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-elevated border border-tide-light/12 text-slate-300">
-                        <User className="h-4 w-4" />
-                      </div>
-                    )}
-                  </motion.div>
-                );
-              })}
+              <ChatMessageList
+                messages={messages}
+                speakingMsgId={speakingMsgId}
+                onSpeak={handleSpeakMessage}
+              />
 
               {/* Optimistic User Bubble while awaiting response */}
               <AnimatePresence>
-                {pendingUserText && (
+                {hasPendingTurn && (
                   <motion.div
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -706,7 +979,10 @@ export function ChatWorkspace({
                     className="flex justify-end gap-3.5"
                   >
                     <div className="max-w-[84%] rounded-2xl bg-elevated border border-tide-light/18 px-4 py-3 text-[13.5px] leading-relaxed text-slate-100">
-                      <div className="whitespace-pre-wrap break-words">{pendingUserText}</div>
+                      <MessageAttachmentsView attachments={pendingUserAttachments} />
+                      {pendingUserText && (
+                        <div className="whitespace-pre-wrap break-words">{pendingUserText}</div>
+                      )}
                     </div>
                     <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-elevated border border-tide-light/12 text-slate-300">
                       <User className="h-4 w-4" />
@@ -717,7 +993,7 @@ export function ChatWorkspace({
 
               {/* Alive Fluid Jarvis Loading Indicator (never looks frozen!) */}
               <AnimatePresence>
-                {(busy || pendingUserText) && (
+                {(busy || hasPendingTurn) && (
                   <motion.div
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -727,16 +1003,19 @@ export function ChatWorkspace({
                     aria-live="polite"
                   >
                     <div className="shrink-0 -ml-0.5">
-                      <JarvisOrbCanvas state="thinking" audioLevel={0.45} size={38} />
+                      <JarvisOrbCanvas
+                        state="thinking"
+                        audioLevel={0.45}
+                        size={38}
+                        paused={callOpen}
+                      />
                     </div>
                     <div className="tide-panel min-w-[260px] max-w-md rounded-2xl px-4 py-3 space-y-2.5 border-tide-action/25 shadow-tideGlow">
                       <div className="flex items-center justify-between gap-4">
                         <span className="text-xs font-semibold tracking-wider text-tide-glacial">
                           J.A.R.V.I.S
                         </span>
-                        <span className="font-mono text-[10px] text-tide-light">
-                          {thinkingElapsed.toFixed(1)}s
-                        </span>
+                        <ThinkingElapsedClock />
                       </div>
                       <div className="flex items-center gap-2 text-xs text-slate-300">
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-tide-ready" />
@@ -785,18 +1064,51 @@ export function ChatWorkspace({
         </div>
       </div>
 
-      {/* Bottom Floating Composer (Wide + Top Drag-to-Resize Handle for Long Prompts) */}
+      {/* Bottom Floating Composer (Wide + Top Drag-to-Resize Handle + File Attachments + Web/Browser Tools) */}
       <div className="px-6 pb-4 pt-1">
-        {dictationError && (
+        {(dictationError || uploadError) && (
           <div className={`mx-auto mb-2 ${chatWidthClass} text-center text-[11px] text-tide-amber`}>
-            {dictationError}
+            {uploadError || dictationError}
           </div>
         )}
 
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleAddFiles(e.target.files);
+              e.target.value = "";
+            }
+          }}
+        />
+
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className={`mx-auto ${chatWidthClass} rounded-2xl border bg-[#0C1523]/95 backdrop-blur-xl shadow-[0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-colors ${
-            resizingComposer
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              if (!isDragOverComposer) setIsDragOverComposer(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDragOverComposer(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              e.preventDefault();
+              setIsDragOverComposer(false);
+              void handleAddFiles(e.dataTransfer.files);
+            }
+          }}
+          className={`relative mx-auto ${chatWidthClass} rounded-2xl border bg-[linear-gradient(180deg,rgba(15,25,40,0.96),rgba(11,19,31,0.98))] shadow-[inset_0_1px_0_rgba(186,230,253,0.06),0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-colors ${
+            isDragOverComposer
+              ? "border-dashed border-tide-ready bg-[#0D1E2E] shadow-[0_0_32px_-6px_rgba(94,234,212,0.5)]"
+              : resizingComposer
               ? "border-tide-light/55 shadow-[0_0_28px_-6px_rgba(56,189,248,0.45)] select-none"
               : dictating
               ? "border-tide-ready/60 shadow-[0_0_28px_-4px_rgba(94,234,212,0.4)]"
@@ -824,10 +1136,70 @@ export function ChatWorkspace({
             </div>
           </div>
 
+          {/* Staged Attachments Preview Strip */}
+          {(stagedAttachments.length > 0 || uploadingFiles) && (
+            <div className="flex flex-wrap items-center gap-2 px-4 pt-1 pb-2">
+              {stagedAttachments.map((att) => (
+                <div
+                  key={att.id}
+                  className="group inline-flex max-w-[230px] items-center gap-2 rounded-xl border border-tide-light/20 bg-abyss/80 pl-1.5 pr-2 py-1 text-[11px] text-slate-200"
+                >
+                  {att.is_image ? (
+                    <img
+                      src={att.url}
+                      alt={att.original_name}
+                      className="h-8 w-8 shrink-0 rounded-lg object-cover border border-tide-light/15"
+                    />
+                  ) : (
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-elevated text-tide-light">
+                      <FileText className="h-4 w-4" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium text-slate-100">
+                      {att.original_name}
+                    </div>
+                    <div className="font-mono text-[9.5px] text-slate-400">
+                      {formatFileSize(att.size_bytes)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveStagedAttachment(att.id)}
+                    aria-label={`Remover anexo ${att.original_name}`}
+                    className="rounded-md p-0.5 text-slate-500 hover:bg-elevated hover:text-rose-400 transition-colors"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+              {uploadingFiles && (
+                <span className="inline-flex items-center gap-1.5 rounded-xl border border-tide-action/30 bg-tide-action/10 px-2.5 py-1.5 text-[11px] text-tide-glacial">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Anexando...
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="relative px-4 pt-1 pb-2">
             <textarea
+              ref={textareaRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
+              onPaste={(e) => {
+                const pastedFiles: File[] = [];
+                for (const item of Array.from(e.clipboardData.items)) {
+                  if (item.kind === "file") {
+                    const f = item.getAsFile();
+                    if (f) pastedFiles.push(f);
+                  }
+                }
+                if (pastedFiles.length > 0) {
+                  e.preventDefault();
+                  void handleAddFiles(pastedFiles);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
@@ -836,15 +1208,17 @@ export function ChatWorkspace({
               }}
               style={{ height: `${composerHeight}px` }}
               placeholder={
-                dictating
+                isDragOverComposer
+                  ? "Solte os arquivos aqui para anexar à sessão..."
+                  : dictating
                   ? "Gravando seu microfone... clique no microfone novamente para finalizar."
                   : transcribingDictation
                   ? "Transcrevendo áudio localmente..."
                   : thread.orchestrator_enabled
-                  ? "Descreva a tarefa — o J.A.R.V.I.S vai planejar com Crítica & Premissas e Checkpoints..."
+                  ? "Descreva a tarefa ou arraste arquivos — o J.A.R.V.I.S vai planejar com Crítica & Premissas e Checkpoints..."
                   : thread.plan_mode
                   ? "Descreva o que o J.A.R.V.I.S deve planejar em modo somente leitura (/plan)..."
-                  : "Fale ou escreva para o J.A.R.V.I.S (arraste a borda superior para cima para prompts longos)..."
+                  : "Fale, escreva, cole prints ou arraste arquivos para o J.A.R.V.I.S..."
               }
               className="w-full resize-none bg-transparent pr-10 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
@@ -889,14 +1263,7 @@ export function ChatWorkspace({
                 placement="top"
                 menuWidthClass="min-w-[195px]"
                 value={thread.provider}
-                options={providers.map((p) => ({
-                  value: p.provider,
-                  label: p.display_name,
-                  sublabel: p.authenticated
-                    ? "Assinatura OAuth ativa"
-                    : "Aguardando login OAuth",
-                  dotColor: p.authenticated ? "ready" : "amber",
-                }))}
+                options={providerMenuOptions}
                 onChange={(v) => void handleProviderChange(v)}
               />
 
@@ -908,11 +1275,7 @@ export function ChatWorkspace({
                     placement="top"
                     menuWidthClass="min-w-[235px]"
                     value={thread.model}
-                    options={modelOptions.map((m) => ({
-                      value: m.id,
-                      label: m.label,
-                      badge: m.default_effort,
-                    }))}
+                    options={modelMenuOptions}
                     onChange={(modelId) => {
                       const found = modelOptions.find((m) => m.id === modelId);
                       void onUpdateThread({
@@ -928,10 +1291,7 @@ export function ChatWorkspace({
                     placement="top"
                     menuWidthClass="min-w-[155px]"
                     value={thread.effort || "medium"}
-                    options={effortOptions.map((eff) => ({
-                      value: eff,
-                      label: `Esforço: ${eff}`,
-                    }))}
+                    options={effortMenuOptions}
                     onChange={(eff) => void onUpdateThread({ effort: eff })}
                   />
                 </>
@@ -994,15 +1354,72 @@ export function ChatWorkspace({
                   </span>
                 </div>
               </Tooltip>
+
+              <Tooltip text="Permite ao agente fazer pesquisas na web e consultar páginas online nesta conversa.">
+                <button
+                  type="button"
+                  onClick={() => void onUpdateThread({ web_search_enabled: !webSearchEnabled })}
+                  aria-pressed={webSearchEnabled}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    webSearchEnabled
+                      ? "border-tide-action/40 bg-tide-action/12 text-tide-glacial hover:bg-tide-action/20"
+                      : "border-tide-light/12 bg-abyss/60 text-slate-400 hover:border-tide-light/25 hover:text-slate-200"
+                  }`}
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  <span>Web</span>
+                </button>
+              </Tooltip>
+
+              <Tooltip text="Permite ao agente abrir e controlar o navegador (Chrome / DevTools / automação) e executar ferramentas sem bloqueio.">
+                <button
+                  type="button"
+                  onClick={() => void onUpdateThread({ browser_enabled: !browserEnabled })}
+                  aria-pressed={browserEnabled}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    browserEnabled
+                      ? "border-tide-ready/40 bg-tide-ready/12 text-tide-ready hover:bg-tide-ready/20"
+                      : "border-tide-light/12 bg-abyss/60 text-slate-400 hover:border-tide-light/25 hover:text-slate-200"
+                  }`}
+                >
+                  <Compass className="h-3.5 w-3.5" />
+                  <span>Navegador</span>
+                </button>
+              </Tooltip>
             </div>
 
-            {/* Right: Mode + Dictation Mic + Live Call Orb + Send */}
+            {/* Right: Attach Files + Mode + Dictation Mic + Live Call Orb + Send */}
             <div className="flex items-center gap-1.5">
+              <Tooltip text="Anexar arquivos, imagens, PDFs ou código (também pode arrastar ou colar Ctrl+V)">
+                <button
+                  type="button"
+                  disabled={uploadingFiles || busy}
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label="Anexar arquivos na conversa"
+                  className={`relative inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-colors disabled:opacity-45 ${
+                    stagedAttachments.length > 0
+                      ? "border-tide-light/40 bg-tide-light/15 text-tide-glacial hover:bg-tide-light/25"
+                      : "border-tide-light/15 bg-elevated/70 text-slate-300 hover:border-tide-light/35 hover:text-tide-light"
+                  }`}
+                >
+                  {uploadingFiles ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Paperclip className="h-3.5 w-3.5" />
+                  )}
+                  {stagedAttachments.length > 0 && (
+                    <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-tide-action px-1 font-mono text-[9px] font-bold text-abyss">
+                      {stagedAttachments.length}
+                    </span>
+                  )}
+                </button>
+              </Tooltip>
+
               <Tooltip text="Modo Simulação testa todo o fluxo sem gastar cota real. Clique para alternar para sua assinatura OAuth real.">
                 <button
                   type="button"
                   onClick={() => void onUpdateThread({ dry_run: !thread.dry_run })}
-                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-all ${
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     thread.dry_run
                       ? "border-tide-amber/35 bg-tide-amber/10 text-tide-amber hover:bg-tide-amber/20"
                       : "border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20"
@@ -1028,7 +1445,7 @@ export function ChatWorkspace({
                   onClick={() => void handleToggleDictation()}
                   disabled={transcribingDictation}
                   aria-label={dictating ? "Parar ditado por voz" : "Ditar prompt pelo microfone"}
-                  className={`inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-all ${
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-colors ${
                     dictating
                       ? "border-tide-ready bg-tide-ready/20 text-tide-ready animate-pulse"
                       : transcribingDictation
@@ -1052,7 +1469,7 @@ export function ChatWorkspace({
                   type="button"
                   onClick={() => setCallOpen(true)}
                   aria-label="Abrir modo ligação em tempo real com J.A.R.V.I.S"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20 hover:border-tide-ready/50 transition-all shadow-[0_0_14px_rgba(94,234,212,0.18)]"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20 hover:border-tide-ready/50 transition-colors shadow-[0_0_14px_rgba(94,234,212,0.18)]"
                 >
                   <AudioLines className="h-3.5 w-3.5" />
                 </button>
@@ -1060,7 +1477,7 @@ export function ChatWorkspace({
 
               <button
                 type="submit"
-                disabled={busy || !draft.trim()}
+                disabled={busy || uploadingFiles || (!draft.trim() && stagedAttachments.length === 0)}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action px-3.5 py-1.5 text-xs font-semibold text-abyss hover:bg-tide-light transition-colors disabled:opacity-40"
               >
                 {busy ? (
@@ -1104,11 +1521,11 @@ export function ChatWorkspace({
         cinematicDsp={appSettings.voice_cinematic_dsp}
         voicePresetId={appSettings.voice_preset_id}
         engineMode={appSettings.voice_engine_mode}
-        onVoicePresetChange={(preset) => void onUpdateAppSettings({ voice_preset_id: preset })}
-        onEngineModeChange={(mode) => void onUpdateAppSettings({ voice_engine_mode: mode })}
+        onVoicePresetChange={handleVoicePresetChange}
+        onEngineModeChange={handleEngineModeChange}
         onTurnCompleted={onRefreshAfterVoiceTurn}
-        onClose={() => setCallOpen(false)}
+        onClose={handleCloseCall}
       />
     </div>
   );
-}
+});

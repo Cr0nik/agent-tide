@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -99,7 +99,7 @@ function formatRelativeTime(iso: string): string {
   return `${Math.floor(hrs / 24)}d`;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   collapsed,
   activeView,
   activeChatId,
@@ -145,7 +145,11 @@ export function Sidebar({
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 15000);
+    const id = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        setTick((t) => t + 1);
+      }
+    }, 15000);
     return () => clearInterval(id);
   }, []);
 
@@ -256,19 +260,26 @@ export function Sidebar({
     );
   };
 
-  const visibleThreads = filterProjectPath
-    ? threads.filter((t) => t.project_dir === filterProjectPath)
-    : threads;
-
-  const projectNameMap = new Map(projects.map((p) => [p.path, p.name]));
-  const savedPaths = new Set(projects.map((p) => p.path.toLowerCase()));
-  const unaddedDiscovered = discoveredProjects.filter(
-    (d) => !savedPaths.has(d.path.toLowerCase())
+  const visibleThreads = useMemo(
+    () =>
+      filterProjectPath
+        ? threads.filter((t) => t.project_dir === filterProjectPath)
+        : threads,
+    [filterProjectPath, threads]
   );
+
+  const projectNameMap = useMemo(
+    () => new Map(projects.map((p) => [p.path, p.name])),
+    [projects]
+  );
+  const unaddedDiscovered = useMemo(() => {
+    const savedPaths = new Set(projects.map((p) => p.path.toLowerCase()));
+    return discoveredProjects.filter((d) => !savedPaths.has(d.path.toLowerCase()));
+  }, [projects, discoveredProjects]);
 
   if (collapsed) {
     return (
-      <aside className="relative z-30 flex h-screen w-16 shrink-0 flex-col items-center border-r border-tide-light/10 bg-[#09101B]/95 backdrop-blur-xl py-4 gap-2.5">
+      <aside className="relative z-30 flex h-screen w-16 shrink-0 flex-col items-center border-r border-tide-light/10 bg-[linear-gradient(180deg,rgba(11,20,34,0.97)_0%,rgba(9,16,27,0.985)_36%,rgba(8,14,24,0.99)_100%)] py-4 gap-2.5">
         <button
           type="button"
           onClick={onToggleCollapse}
@@ -356,12 +367,7 @@ export function Sidebar({
 
   return (
     <>
-      <motion.aside
-        initial={false}
-        animate={{ width: 276 }}
-        transition={{ type: "spring", stiffness: 140, damping: 26, mass: 0.9 }}
-        className="relative z-30 flex h-screen w-[276px] shrink-0 flex-col border-r border-tide-light/10 bg-[#09101B]/95 backdrop-blur-xl"
-      >
+      <aside className="relative z-30 flex h-screen w-[276px] shrink-0 flex-col border-r border-tide-light/10 bg-[linear-gradient(180deg,rgba(11,20,34,0.97)_0%,rgba(9,16,27,0.985)_36%,rgba(8,14,24,0.99)_100%)]">
         {/* Top Brand */}
         <div className="flex items-center justify-between px-4 py-4">
           <div className="flex items-center gap-2.5">
@@ -622,7 +628,7 @@ export function Sidebar({
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !isEditing) void onSelectChat(t.id);
                       }}
-                      className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-xl px-2 py-2 text-xs transition-all border ${
+                      className={`group relative flex cursor-pointer items-start justify-between gap-1.5 rounded-xl px-2 py-2 text-xs transition-colors border ${
                         isActive
                           ? `${colorSpec.id ? colorSpec.activeBorderClass : "bg-elevated border-tide-light/20"} text-slate-50`
                           : `${colorSpec.id ? colorSpec.rowTintClass : "hover:bg-elevated/55"} text-slate-300 border-transparent`
@@ -873,7 +879,7 @@ export function Sidebar({
             })}
           </div>
         </div>
-      </motion.aside>
+      </aside>
 
       {/* Add Local Project Modal */}
       <AnimatePresence>
@@ -883,7 +889,7 @@ export function Sidebar({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={() => onSetAddProjectModalOpen(false)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-abyss/75 backdrop-blur-sm p-4"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-abyss/82 p-4"
           >
             <motion.div
               initial={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -984,7 +990,7 @@ export function Sidebar({
             <div
               ref={menuRef}
               style={{ top: menuState.top, left: menuState.left }}
-              className="fixed z-[120] w-56 rounded-2xl border border-tide-light/20 bg-[#0D1726]/98 p-1.5 shadow-[0_24px_60px_-14px_rgba(0,0,0,0.92)] backdrop-blur-xl text-xs"
+              className="fixed z-[120] w-56 rounded-2xl border border-tide-light/20 bg-[#0D1726]/98 p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_24px_60px_-14px_rgba(0,0,0,0.92)] text-xs"
             >
               <button
                 type="button"
@@ -1097,4 +1103,4 @@ export function Sidebar({
         })()}
     </>
   );
-}
+});

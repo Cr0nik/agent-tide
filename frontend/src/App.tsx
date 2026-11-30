@@ -1,12 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, subscribeTideEvents } from "./api";
 import { ChatWorkspace } from "./components/ChatWorkspace";
-import { CustomizationsView } from "./components/CustomizationsView";
-import { OrchestratorSettingsView } from "./components/OrchestratorSettingsView";
-import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
+
+const CustomizationsView = lazy(() =>
+  import("./components/CustomizationsView").then((m) => ({ default: m.CustomizationsView }))
+);
+const OrchestratorSettingsView = lazy(() =>
+  import("./components/OrchestratorSettingsView").then((m) => ({
+    default: m.OrchestratorSettingsView,
+  }))
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
 import type {
   AppUserSettings,
   BranchInfo,
@@ -67,9 +76,20 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [failoverPulseKey, setFailoverPulseKey] = useState(0);
+  const [callOverlayOpen, setCallOverlayOpen] = useState(false);
 
+  const activeChatRef = useRef<ChatSnapshot | null>(null);
+  activeChatRef.current = activeChat;
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChat?.thread.id ?? null;
+  const providersRef = useRef<ProviderInfo[]>(providers);
+  providersRef.current = providers;
+  const appSettingsRef = useRef<AppUserSettings>(appSettings);
+  appSettingsRef.current = appSettings;
+  const settingsRef = useRef<OrchestratorSettings>(settings);
+  settingsRef.current = settings;
+  const threadsRef = useRef<ChatThread[]>(threads);
+  threadsRef.current = threads;
   const lastQuotaPollRef = useRef<number>(0);
   const sseLostRef = useRef<boolean>(false);
 
@@ -182,6 +202,8 @@ export default function App() {
           dry_run: userCfg.default_dry_run,
           plan_mode: false,
           orchestrator_enabled: false,
+          web_search_enabled: true,
+          browser_enabled: true,
         });
         setActiveChat(created);
         setThreads([created.thread]);
@@ -227,23 +249,68 @@ export default function App() {
   }, [activeChat?.thread.project_dir, refreshBranches]);
 
   useEffect(() => {
+    let provTimer: number | null = null;
+    let chatsTimer: number | null = null;
+    let activeChatTimer: number | null = null;
+    let pendingChatId: string | null = null;
+
+    const scheduleProviders = (immediate = false) => {
+      if (immediate) {
+        if (provTimer !== null) {
+          window.clearTimeout(provTimer);
+          provTimer = null;
+        }
+        void refreshProviders();
+        return;
+      }
+      if (provTimer !== null) return;
+      provTimer = window.setTimeout(() => {
+        provTimer = null;
+        void refreshProviders();
+      }, 1200);
+    };
+
+    const scheduleChats = () => {
+      if (chatsTimer !== null) return;
+      chatsTimer = window.setTimeout(() => {
+        chatsTimer = null;
+        void refreshChats();
+      }, 250);
+    };
+
+    const scheduleActiveChat = (threadId: string) => {
+      pendingChatId = threadId;
+      if (activeChatTimer !== null) return;
+      activeChatTimer = window.setTimeout(() => {
+        activeChatTimer = null;
+        const targetId = pendingChatId;
+        pendingChatId = null;
+        if (targetId && activeChatIdRef.current === targetId) {
+          void refreshActiveChat(targetId);
+        }
+      }, 160);
+    };
+
     const unsub = subscribeTideEvents(
       (evt: TideEvent) => {
         if (evt.event_type === "tide.failover") {
           setFailoverPulseKey((k) => k + 1);
-          void refreshProviders();
-        }
-        if (
-          evt.event_type.startsWith("provider") ||
-          evt.event_type.startsWith("checkpoint.") ||
-          evt.event_type.startsWith("chat.") ||
+          scheduleProviders(true);
+        } else if (
           evt.event_type === "run.completed" ||
-          evt.event_type === "run.approved"
+          evt.event_type === "run.approved" ||
+          evt.event_type.startsWith("provider")
         ) {
-          void refreshProviders();
+          scheduleProviders(true);
+        } else if (
+          evt.event_type.startsWith("checkpoint.") ||
+          evt.event_type.startsWith("chat.")
+        ) {
+          scheduleProviders(false);
         }
+
         if (evt.event_type.startsWith("chat.")) {
-          void refreshChats();
+          scheduleChats();
           // Only refresh currently open chat if the event belongs to IT (never revert a brand-new chat on chat.created!)
           const evtThreadId =
             typeof evt.payload?.thread_id === "string" ? evt.payload.thread_id : "";
@@ -252,12 +319,12 @@ export default function App() {
             activeChatIdRef.current &&
             (!evtThreadId || evtThreadId === activeChatIdRef.current)
           ) {
-            void refreshActiveChat(activeChatIdRef.current);
+            scheduleActiveChat(activeChatIdRef.current);
           }
           return;
         }
         if (activeChatIdRef.current) {
-          void refreshActiveChat(activeChatIdRef.current);
+          scheduleActiveChat(activeChatIdRef.current);
         }
       },
       (connected) => {
@@ -267,66 +334,77 @@ export default function App() {
         } else if (sseLostRef.current) {
           sseLostRef.current = false;
           setErrorBanner(null);
-          void refreshProviders();
+          scheduleProviders(true);
         }
       }
     );
-    return unsub;
+    return () => {
+      if (provTimer !== null) window.clearTimeout(provTimer);
+      if (chatsTimer !== null) window.clearTimeout(chatsTimer);
+      if (activeChatTimer !== null) window.clearTimeout(activeChatTimer);
+      unsub();
+    };
   }, [refreshActiveChat, refreshChats, refreshProviders]);
 
   // ---- Projects ----
-  const handleAddProject = async (path: string, name?: string) => {
-    setErrorBanner(null);
-    try {
-      const res = await api.addProject(path, name);
-      setProjects(res.projects);
-      await refreshProjects();
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao adicionar projeto.");
-    }
-  };
+  const handleAddProject = useCallback(
+    async (path: string, name?: string) => {
+      setErrorBanner(null);
+      try {
+        const res = await api.addProject(path, name);
+        setProjects(res.projects);
+        await refreshProjects();
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "Erro ao adicionar projeto.");
+      }
+    },
+    [refreshProjects]
+  );
 
-  const handleDeleteProject = async (projectId: string) => {
+  const handleDeleteProject = useCallback(async (projectId: string) => {
     const res = await api.deleteProject(projectId);
     setProjects(res.projects);
-  };
+  }, []);
 
   // ---- Global Orchestrator Settings & Providers ----
-  const handleUpdateSettings = async (patch: Partial<OrchestratorSettings>) => {
+  const handleUpdateSettings = useCallback(async (patch: Partial<OrchestratorSettings>) => {
     const updated = await api.updateOrchestratorSettings(patch);
     setSettings(updated);
-  };
+  }, []);
 
-  const handleReorder = async (nextOrder: string[]) => {
+  const handleReorder = useCallback(async (nextOrder: string[]) => {
     setProviders((prev) => {
       const map = new Map(prev.map((p) => [p.provider, p]));
       return nextOrder.map((id) => map.get(id)).filter(Boolean) as ProviderInfo[];
     });
     const res = await api.setProviderOrder(nextOrder);
     setProviders(res.providers);
-  };
+  }, []);
 
-  const handleRevalidate = async (provider?: string, fixGeminiOAuth = false) => {
-    setErrorBanner(null);
-    const res = await api.revalidateProviders({
-      provider,
-      workspace_dir: settings.default_project_dir || undefined,
-      fix_gemini_oauth: fixGeminiOAuth,
-      install_missing: true,
-    });
-    setProviders(res.providers);
-    await refreshCustomizations(settings.default_project_dir);
-  };
+  const handleRevalidate = useCallback(
+    async (provider?: string, fixGeminiOAuth = false) => {
+      setErrorBanner(null);
+      const dir = settingsRef.current.default_project_dir;
+      const res = await api.revalidateProviders({
+        provider,
+        workspace_dir: dir || undefined,
+        fix_gemini_oauth: fixGeminiOAuth,
+        install_missing: true,
+      });
+      setProviders(res.providers);
+      await refreshCustomizations(dir);
+    },
+    [refreshCustomizations]
+  );
 
-  const handleUnlock = async (provider: string) => {
+  const handleUnlock = useCallback(async (provider: string) => {
     const res = await api.unlockProvider(provider);
     setProviders(res.providers);
-  };
+  }, []);
 
   // ---- User Profile & App Settings ----
-  const handleSaveAppSettings = async (patch: Partial<AppUserSettings>) => {
-    const optimistic = { ...appSettings, ...patch };
-    setAppSettings(optimistic);
+  const handleSaveAppSettings = useCallback(async (patch: Partial<AppUserSettings>) => {
+    setAppSettings((prev) => ({ ...prev, ...patch }));
     try {
       const saved = await api.updateAppSettings(patch);
       setAppSettings({ ...DEFAULT_APP_SETTINGS, ...saved });
@@ -335,17 +413,19 @@ export default function App() {
         err instanceof Error ? err.message : "Erro ao salvar configurações."
       );
     }
-  };
+  }, []);
 
   // ---- Chat & Branch / Worktree Actions ----
-  const handleNewNormalChat = async () => {
+  const handleNewNormalChat = useCallback(async () => {
     setErrorBanner(null);
     const created = await api.createChat({
       kind: "normal",
-      provider: providers[0]?.provider ?? "gemini",
-      dry_run: appSettings.default_dry_run,
+      provider: providersRef.current[0]?.provider ?? "gemini",
+      dry_run: appSettingsRef.current.default_dry_run,
       plan_mode: false,
       orchestrator_enabled: false,
+      web_search_enabled: true,
+      browser_enabled: true,
     });
     activeChatIdRef.current = created.thread.id;
     setActiveChat(created);
@@ -356,80 +436,94 @@ export default function App() {
       ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
     ]);
     await refreshChats();
-  };
+  }, [refreshChats]);
 
-  const handleNewProjectChat = async (projectPath: string) => {
-    setErrorBanner(null);
-    let curBranch = "main";
-    try {
-      const b = await api.getBranches(projectPath);
-      setBranchInfo(b);
-      if (b.current_branch) curBranch = b.current_branch;
-    } catch {
-      // non-git folder ok
-    }
-    const created = await api.createChat({
-      kind: "project_branch",
-      project_dir: projectPath,
-      branch_name: curBranch,
-      provider: providers[0]?.provider ?? "gemini",
-      dry_run: appSettings.default_dry_run,
-      plan_mode: false,
-      orchestrator_enabled: false,
-    });
-    activeChatIdRef.current = created.thread.id;
-    setActiveChat(created);
-    setActiveView("chat");
-    setThreads((prev) => [
-      ...prev.filter((t) => t.pinned),
-      created.thread,
-      ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
-    ]);
-    await refreshChats();
-  };
+  const handleNewProjectChat = useCallback(
+    async (projectPath: string) => {
+      setErrorBanner(null);
+      let curBranch = "main";
+      try {
+        const b = await api.getBranches(projectPath);
+        setBranchInfo(b);
+        if (b.current_branch) curBranch = b.current_branch;
+      } catch {
+        // non-git folder ok
+      }
+      const created = await api.createChat({
+        kind: "project_branch",
+        project_dir: projectPath,
+        branch_name: curBranch,
+        provider: providersRef.current[0]?.provider ?? "gemini",
+        dry_run: appSettingsRef.current.default_dry_run,
+        plan_mode: false,
+        orchestrator_enabled: false,
+        web_search_enabled: true,
+        browser_enabled: true,
+      });
+      activeChatIdRef.current = created.thread.id;
+      setActiveChat(created);
+      setActiveView("chat");
+      setThreads((prev) => [
+        ...prev.filter((t) => t.pinned),
+        created.thread,
+        ...prev.filter((t) => !t.pinned && t.id !== created.thread.id),
+      ]);
+      await refreshChats();
+    },
+    [refreshChats]
+  );
 
-  const handleSelectChat = async (threadId: string) => {
+  const handleSelectChat = useCallback(async (threadId: string) => {
     activeChatIdRef.current = threadId;
     const snap = await api.getChat(threadId);
     if (activeChatIdRef.current === threadId) {
       setActiveChat(snap);
       setActiveView("chat");
     }
-  };
+  }, []);
 
-  const handleRenameChat = async (threadId: string, title: string) => {
-    const clean = title.trim();
-    if (!clean) return;
-    setThreads((prev) =>
-      prev.map((t) => (t.id === threadId ? { ...t, title: clean } : t))
-    );
-    const updated = await api.updateChat(threadId, { title: clean });
-    if (activeChatIdRef.current === threadId) {
-      setActiveChat(updated);
-    }
-    await refreshChats();
-  };
+  const handleRenameChat = useCallback(
+    async (threadId: string, title: string) => {
+      const clean = title.trim();
+      if (!clean) return;
+      setThreads((prev) =>
+        prev.map((t) => (t.id === threadId ? { ...t, title: clean } : t))
+      );
+      const updated = await api.updateChat(threadId, { title: clean });
+      if (activeChatIdRef.current === threadId) {
+        setActiveChat(updated);
+      }
+      await refreshChats();
+    },
+    [refreshChats]
+  );
 
-  const handleTogglePinChat = async (threadId: string, pinned: boolean) => {
-    const updated = await api.updateChat(threadId, { pinned });
-    if (activeChatIdRef.current === threadId) {
-      setActiveChat(updated);
-    }
-    await refreshChats();
-  };
+  const handleTogglePinChat = useCallback(
+    async (threadId: string, pinned: boolean) => {
+      const updated = await api.updateChat(threadId, { pinned });
+      if (activeChatIdRef.current === threadId) {
+        setActiveChat(updated);
+      }
+      await refreshChats();
+    },
+    [refreshChats]
+  );
 
-  const handleSetChatColor = async (threadId: string, color: string) => {
-    setThreads((prev) =>
-      prev.map((t) => (t.id === threadId ? { ...t, color } : t))
-    );
-    const updated = await api.updateChat(threadId, { color });
-    if (activeChatIdRef.current === threadId) {
-      setActiveChat(updated);
-    }
-    await refreshChats();
-  };
+  const handleSetChatColor = useCallback(
+    async (threadId: string, color: string) => {
+      setThreads((prev) =>
+        prev.map((t) => (t.id === threadId ? { ...t, color } : t))
+      );
+      const updated = await api.updateChat(threadId, { color });
+      if (activeChatIdRef.current === threadId) {
+        setActiveChat(updated);
+      }
+      await refreshChats();
+    },
+    [refreshChats]
+  );
 
-  const handleReorderChats = async (nextIds: string[]) => {
+  const handleReorderChats = useCallback(async (nextIds: string[]) => {
     setThreads((prev) => {
       const map = new Map(prev.map((t) => [t.id, t]));
       const ordered = nextIds
@@ -440,201 +534,267 @@ export default function App() {
     });
     const res = await api.reorderChats(nextIds);
     setThreads(res.threads);
-  };
+  }, []);
 
-  const handleDeleteChat = async (threadId: string) => {
-    await api.deleteChat(threadId);
-    const nextList = threads.filter((t) => t.id !== threadId);
-    setThreads(nextList);
-    if (activeChat?.thread.id === threadId) {
-      if (nextList.length > 0) {
-        const nextSnap = await api.getChat(nextList[0].id);
-        setActiveChat(nextSnap);
-      } else {
-        await handleNewNormalChat();
+  const handleDeleteChat = useCallback(
+    async (threadId: string) => {
+      await api.deleteChat(threadId);
+      const nextList = threadsRef.current.filter((t) => t.id !== threadId);
+      setThreads(nextList);
+      if (activeChatIdRef.current === threadId) {
+        if (nextList.length > 0) {
+          const nextSnap = await api.getChat(nextList[0].id);
+          setActiveChat(nextSnap);
+        } else {
+          await handleNewNormalChat();
+        }
       }
-    }
-  };
+    },
+    [handleNewNormalChat]
+  );
 
-  const handleUpdateChat = async (patch: {
-    kind?: "normal" | "project_branch";
-    project_dir?: string;
-    provider?: string;
-    model?: string;
-    effort?: string;
-    branch_name?: string;
-    worktree_path?: string;
-    dry_run?: boolean;
-    plan_mode?: boolean;
-    orchestrator_enabled?: boolean;
-  }) => {
-    if (!activeChat) return;
-    const updated = await api.updateChat(activeChat.thread.id, patch);
-    setActiveChat(updated);
-    await refreshChats();
-  };
+  const handleUpdateChat = useCallback(
+    async (patch: {
+      kind?: "normal" | "project_branch";
+      project_dir?: string;
+      provider?: string;
+      model?: string;
+      effort?: string;
+      branch_name?: string;
+      worktree_path?: string;
+      dry_run?: boolean;
+      plan_mode?: boolean;
+      orchestrator_enabled?: boolean;
+      web_search_enabled?: boolean;
+      browser_enabled?: boolean;
+    }) => {
+      const cur = activeChatRef.current;
+      if (!cur) return;
+      const updated = await api.updateChat(cur.thread.id, patch);
+      setActiveChat(updated);
+      await refreshChats();
+    },
+    [refreshChats]
+  );
 
-  const handleSelectProjectOnChat = async (projectDir: string) => {
-    if (!activeChat) return;
-    if (!projectDir) {
+  const handleSelectProjectOnChat = useCallback(
+    async (projectDir: string) => {
+      if (!activeChatRef.current) return;
+      if (!projectDir) {
+        await handleUpdateChat({
+          kind: "normal",
+          project_dir: "",
+          branch_name: "",
+          worktree_path: "",
+        });
+        setBranchInfo(null);
+        return;
+      }
+      let curBranch = "main";
+      try {
+        const b = await api.getBranches(projectDir);
+        setBranchInfo(b);
+        if (b.current_branch) curBranch = b.current_branch;
+      } catch {
+        setBranchInfo(null);
+      }
       await handleUpdateChat({
-        kind: "normal",
-        project_dir: "",
-        branch_name: "",
+        kind: "project_branch",
+        project_dir: projectDir,
+        branch_name: curBranch,
         worktree_path: "",
       });
-      setBranchInfo(null);
-      return;
-    }
-    let curBranch = "main";
-    try {
-      const b = await api.getBranches(projectDir);
-      setBranchInfo(b);
-      if (b.current_branch) curBranch = b.current_branch;
-    } catch {
-      setBranchInfo(null);
-    }
-    await handleUpdateChat({
-      kind: "project_branch",
-      project_dir: projectDir,
-      branch_name: curBranch,
-      worktree_path: "",
-    });
-  };
+    },
+    [handleUpdateChat]
+  );
 
-  const handleSelectBranchOnChat = async (branchName: string) => {
-    if (!activeChat || !activeChat.thread.project_dir) return;
-    setErrorBanner(null);
-    try {
-      const res = await api.switchBranch({
-        project_dir: activeChat.thread.project_dir,
-        branch_name: branchName,
-        create_new: false,
-      });
-      setBranchInfo(res);
-      await handleUpdateChat({ branch_name: res.current_branch, worktree_path: "" });
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao trocar de branch.");
-    }
-  };
+  const handleSelectBranchOnChat = useCallback(
+    async (branchName: string) => {
+      const cur = activeChatRef.current;
+      if (!cur || !cur.thread.project_dir) return;
+      setErrorBanner(null);
+      try {
+        const res = await api.switchBranch({
+          project_dir: cur.thread.project_dir,
+          branch_name: branchName,
+          create_new: false,
+        });
+        setBranchInfo(res);
+        await handleUpdateChat({ branch_name: res.current_branch, worktree_path: "" });
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "Erro ao trocar de branch.");
+      }
+    },
+    [handleUpdateChat]
+  );
 
-  const handleCreateWorktreeOnChat = async (branchName: string) => {
-    if (!activeChat || !activeChat.thread.project_dir) return;
-    setErrorBanner(null);
-    try {
-      const res = await api.createWorktree({
-        project_dir: activeChat.thread.project_dir,
-        branch_name: branchName,
-      });
-      setBranchInfo(res);
-      await handleUpdateChat({
-        branch_name: res.branch_name,
-        worktree_path: res.worktree_path,
-      });
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao criar worktree.");
-    }
-  };
+  const handleCreateWorktreeOnChat = useCallback(
+    async (branchName: string) => {
+      const cur = activeChatRef.current;
+      if (!cur || !cur.thread.project_dir) return;
+      setErrorBanner(null);
+      try {
+        const res = await api.createWorktree({
+          project_dir: cur.thread.project_dir,
+          branch_name: branchName,
+        });
+        setBranchInfo(res);
+        await handleUpdateChat({
+          branch_name: res.branch_name,
+          worktree_path: res.worktree_path,
+        });
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "Erro ao criar worktree.");
+      }
+    },
+    [handleUpdateChat]
+  );
 
-  const handleSendChatMessage = async (content: string): Promise<string | null> => {
-    if (!activeChat) return null;
-    setBusy(true);
-    setErrorBanner(null);
-    try {
-      const updated = await api.sendChatMessage(activeChat.thread.id, {
-        content,
-        provider: activeChat.thread.provider,
-        model: activeChat.thread.model,
-        effort: activeChat.thread.effort,
-        dry_run: activeChat.thread.dry_run,
-        plan_mode: activeChat.thread.plan_mode,
-        orchestrator_enabled: activeChat.thread.orchestrator_enabled,
-      });
-      setActiveChat(updated);
-      await Promise.all([refreshChats(), refreshProviders()]);
-      const lastAssistant = [...updated.messages]
-        .reverse()
-        .find((m) => m.role === "assistant");
-      return lastAssistant?.content ?? null;
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
-      return null;
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleSendChatMessage = useCallback(
+    async (content: string, attachmentIds: string[] = []): Promise<string | null> => {
+      const cur = activeChatRef.current;
+      if (!cur) return null;
+      setBusy(true);
+      setErrorBanner(null);
+      try {
+        const updated = await api.sendChatMessage(cur.thread.id, {
+          content,
+          attachment_ids: attachmentIds,
+          provider: cur.thread.provider,
+          model: cur.thread.model,
+          effort: cur.thread.effort,
+          dry_run: cur.thread.dry_run,
+          plan_mode: cur.thread.plan_mode,
+          orchestrator_enabled: cur.thread.orchestrator_enabled,
+          web_search_enabled: cur.thread.web_search_enabled ?? true,
+          browser_enabled: cur.thread.browser_enabled ?? true,
+        });
+        setActiveChat(updated);
+        await Promise.all([refreshChats(), refreshProviders()]);
+        const lastAssistant = [...updated.messages]
+          .reverse()
+          .find((m) => m.role === "assistant");
+        return lastAssistant?.content ?? null;
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshChats, refreshProviders]
+  );
 
-  const handleRefreshAfterVoiceTurn = async () => {
-    if (!activeChat) return;
+  const handleRefreshAfterVoiceTurn = useCallback(async () => {
+    const cur = activeChatRef.current;
+    if (!cur) return;
     await Promise.all([
-      refreshActiveChat(activeChat.thread.id),
+      refreshActiveChat(cur.thread.id),
       refreshChats(),
       refreshProviders(),
     ]);
-  };
+  }, [refreshActiveChat, refreshChats, refreshProviders]);
 
   // ---- Inline Orchestrated Run Actions ----
-  const activeRunId = activeChat?.linked_run?.run.id;
+  const handleApproveRun = useCallback(
+    async (note: string) => {
+      const cur = activeChatRef.current;
+      const runId = cur?.linked_run?.run.id;
+      if (!runId || !cur) return;
+      setBusy(true);
+      try {
+        await api.approveRun(runId, note);
+        await refreshActiveChat(cur.thread.id);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshActiveChat]
+  );
 
-  const handleApproveRun = async (note: string) => {
-    if (!activeRunId || !activeChat) return;
-    setBusy(true);
-    try {
-      await api.approveRun(activeRunId, note);
-      await refreshActiveChat(activeChat.thread.id);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleAdjustRun = useCallback(
+    async (feedback: string) => {
+      const cur = activeChatRef.current;
+      const runId = cur?.linked_run?.run.id;
+      if (!runId || !cur) return;
+      setBusy(true);
+      try {
+        await api.adjustPlan(runId, feedback);
+        await refreshActiveChat(cur.thread.id);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshActiveChat]
+  );
 
-  const handleAdjustRun = async (feedback: string) => {
-    if (!activeRunId || !activeChat) return;
-    setBusy(true);
-    try {
-      await api.adjustPlan(activeRunId, feedback);
-      await refreshActiveChat(activeChat.thread.id);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleResumeFlaw = useCallback(
+    async (note: string, action: "continue" | "replan") => {
+      const cur = activeChatRef.current;
+      const runId = cur?.linked_run?.run.id;
+      if (!runId || !cur) return;
+      setBusy(true);
+      try {
+        await api.resumeFlaw(runId, note, action);
+        await refreshActiveChat(cur.thread.id);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshActiveChat]
+  );
 
-  const handleResumeFlaw = async (note: string, action: "continue" | "replan") => {
-    if (!activeRunId || !activeChat) return;
-    setBusy(true);
-    try {
-      await api.resumeFlaw(activeRunId, note, action);
-      await refreshActiveChat(activeChat.thread.id);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handlePauseRun = useCallback(async () => {
+    const cur = activeChatRef.current;
+    const runId = cur?.linked_run?.run.id;
+    if (!runId || !cur) return;
+    await api.pauseRun(runId);
+    await refreshActiveChat(cur.thread.id);
+  }, [refreshActiveChat]);
 
-  const handlePauseRun = async () => {
-    if (!activeRunId || !activeChat) return;
-    await api.pauseRun(activeRunId);
-    await refreshActiveChat(activeChat.thread.id);
-  };
-
-  const handleFailoverRun = async () => {
-    if (!activeRunId || !activeChat) return;
-    await api.forceFailover(activeRunId);
+  const handleFailoverRun = useCallback(async () => {
+    const cur = activeChatRef.current;
+    const runId = cur?.linked_run?.run.id;
+    if (!runId || !cur) return;
+    await api.forceFailover(runId);
     setFailoverPulseKey((k) => k + 1);
-    await Promise.all([refreshActiveChat(activeChat.thread.id), refreshProviders()]);
-  };
+    await Promise.all([refreshActiveChat(cur.thread.id), refreshProviders()]);
+  }, [refreshActiveChat, refreshProviders]);
 
-  const handleRefreshDiff = async () => {
-    if (!activeRunId) return;
-    const diff = await api.getDiff(activeRunId);
+  const handleRefreshDiff = useCallback(async () => {
+    const runId = activeChatRef.current?.linked_run?.run.id;
+    if (!runId) return;
+    const diff = await api.getDiff(runId);
     setDiffSummary(diff);
-  };
+  }, []);
+
+  const handleToggleCollapse = useCallback(() => setSidebarCollapsed((c) => !c), []);
+  const handleOpenAddProject = useCallback(() => setAddProjectModalOpen(true), []);
+  const handleOpenOrchestratorSettings = useCallback(
+    () => setActiveView("orchestrator_settings"),
+    []
+  );
+  const handleCloseDrawer = useCallback(() => setInspectedProviderId(null), []);
+  const handleRefreshCustomizationsDefault = useCallback(
+    () => refreshCustomizations(settingsRef.current.default_project_dir),
+    [refreshCustomizations]
+  );
+  const handlePropagateAll = useCallback(() => handleRevalidate(undefined, false), [handleRevalidate]);
 
   const waveStatus = activeChat?.linked_run?.run.status ?? "idle";
-  const inspectedProvider =
-    providers.find((p) => p.provider === inspectedProviderId) ?? null;
+  const wavePaused = callOverlayOpen || addProjectModalOpen || inspectedProviderId !== null;
+  const inspectedProvider = useMemo(
+    () => providers.find((p) => p.provider === inspectedProviderId) ?? null,
+    [providers, inspectedProviderId]
+  );
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-abyss text-slate-100">
-      <WaveCanvas status={waveStatus} failoverPulseKey={failoverPulseKey} />
+      <WaveCanvas
+        status={waveStatus}
+        failoverPulseKey={failoverPulseKey}
+        paused={wavePaused}
+      />
 
       <Sidebar
         collapsed={sidebarCollapsed}
@@ -649,7 +809,7 @@ export default function App() {
         mcpsCount={customizations?.mcps.length ?? 0}
         addProjectModalOpen={addProjectModalOpen}
         onSetAddProjectModalOpen={setAddProjectModalOpen}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onToggleCollapse={handleToggleCollapse}
         onSelectView={setActiveView}
         onNewNormalChat={handleNewNormalChat}
         onNewProjectChat={handleNewProjectChat}
@@ -699,8 +859,8 @@ export default function App() {
             onSelectProjectOnChat={handleSelectProjectOnChat}
             onSelectBranchOnChat={handleSelectBranchOnChat}
             onCreateWorktreeOnChat={handleCreateWorktreeOnChat}
-            onOpenAddProject={() => setAddProjectModalOpen(true)}
-            onOpenOrchestratorSettings={() => setActiveView("orchestrator_settings")}
+            onOpenAddProject={handleOpenAddProject}
+            onOpenOrchestratorSettings={handleOpenOrchestratorSettings}
             onInspectSubscription={setInspectedProviderId}
             onApproveRun={handleApproveRun}
             onAdjustRun={handleAdjustRun}
@@ -708,40 +868,43 @@ export default function App() {
             onPauseRun={handlePauseRun}
             onFailoverRun={handleFailoverRun}
             onRefreshDiff={handleRefreshDiff}
+            onCallOpenChange={setCallOverlayOpen}
           />
         )}
 
-        {activeView === "orchestrator_settings" && (
-          <OrchestratorSettingsView
-            providers={providers}
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            onReorder={handleReorder}
-            onInspectSubscription={setInspectedProviderId}
-          />
-        )}
+        <Suspense fallback={null}>
+          {activeView === "orchestrator_settings" && (
+            <OrchestratorSettingsView
+              providers={providers}
+              settings={settings}
+              onUpdateSettings={handleUpdateSettings}
+              onReorder={handleReorder}
+              onInspectSubscription={setInspectedProviderId}
+            />
+          )}
 
-        {activeView === "customizations" && (
-          <CustomizationsView
-            overview={customizations}
-            projectDir={settings.default_project_dir}
-            onRefresh={() => refreshCustomizations(settings.default_project_dir)}
-            onPropagateAll={() => handleRevalidate(undefined, false)}
-          />
-        )}
+          {activeView === "customizations" && (
+            <CustomizationsView
+              overview={customizations}
+              projectDir={settings.default_project_dir}
+              onRefresh={handleRefreshCustomizationsDefault}
+              onPropagateAll={handlePropagateAll}
+            />
+          )}
 
-        {activeView === "settings" && (
-          <SettingsView
-            settings={appSettings}
-            onSaveSettings={handleSaveAppSettings}
-          />
-        )}
+          {activeView === "settings" && (
+            <SettingsView
+              settings={appSettings}
+              onSaveSettings={handleSaveAppSettings}
+            />
+          )}
+        </Suspense>
       </div>
 
       <SubscriptionDrawer
         provider={inspectedProvider}
         activeMode={settings.mode}
-        onClose={() => setInspectedProviderId(null)}
+        onClose={handleCloseDrawer}
         onRevalidate={handleRevalidate}
         onRefreshUsage={handleRefreshUsage}
         onUnlock={handleUnlock}

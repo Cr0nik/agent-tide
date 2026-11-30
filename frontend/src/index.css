@@ -17,47 +17,73 @@ body,
 }
 
 .tide-panel {
-  background: rgba(12, 20, 32, 0.78);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(125, 211, 252, 0.1);
+  background: linear-gradient(180deg, rgba(16, 27, 44, 0.88) 0%, rgba(11, 19, 31, 0.93) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.11);
+  box-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.06);
 }
 
 .tide-elevated {
-  background: rgba(18, 30, 47, 0.85);
+  background: rgba(18, 30, 47, 0.88);
   border: 1px solid rgba(125, 211, 252, 0.12);
 }
 
 @keyframes waveSlideA {
   0% {
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
   100% {
-    transform: translateX(-50%);
+    transform: translate3d(-50%, 0, 0);
   }
 }
 
 @keyframes waveSlideB {
   0% {
-    transform: translateX(-50%);
+    transform: translate3d(-50%, 0, 0);
   }
   100% {
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes tideSweep {
   0% {
-    transform: translateX(-110%);
+    transform: translate3d(-110%, 0, 0);
     opacity: 0;
   }
   25% {
     opacity: 0.75;
   }
   100% {
-    transform: translateX(115%);
+    transform: translate3d(115%, 0, 0);
     opacity: 0;
   }
+}
+
+@keyframes amberGlowPulse {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes msgEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.wave-gpu-layer {
+  will-change: transform;
+  backface-visibility: hidden;
+  contain: layout style paint;
 }
 
 .animate-wave-slow {
@@ -71,6 +97,36 @@ body,
 }
 .animate-tide-sweep {
   animation: tideSweep 1.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.animate-amber-glow {
+  animation: amberGlowPulse 3.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.wave-paused .animate-wave-slow,
+.wave-paused .animate-wave-med,
+.wave-paused .animate-wave-fast,
+.wave-paused .animate-amber-glow {
+  animation-play-state: paused !important;
+}
+
+.chat-msg-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 110px;
+}
+
+.chat-msg-enter {
+  animation: msgEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-wave-slow,
+  .animate-wave-med,
+  .animate-wave-fast,
+  .animate-amber-glow,
+  .chat-msg-enter {
+    animation: none !important;
+  }
 }
 
 /* Custom calm scrollbars */

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, ChevronDown } from "lucide-react";
 
@@ -29,7 +29,7 @@ const DOT_STYLES: Record<NonNullable<SelectMenuOption["dotColor"]>, string> = {
   blue: "bg-tide-action shadow-[0_0_6px_rgba(56,189,248,0.6)]",
 };
 
-export function SelectMenu({
+export const SelectMenu = memo(function SelectMenu({
   value,
   options,
   onChange,
@@ -71,7 +71,7 @@ export function SelectMenu({
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex items-center justify-between gap-2 rounded-xl border transition-all select-none ${
+        className={`inline-flex items-center justify-between gap-2 rounded-xl border transition-colors select-none ${
           open
             ? "border-tide-action/50 bg-elevated text-slate-50 shadow-tideGlow"
             : "border-tide-light/12 bg-elevated/70 text-slate-200 hover:border-tide-light/25 hover:bg-elevated"
@@ -100,7 +100,7 @@ export function SelectMenu({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: placement === "top" ? 4 : -4, scale: 0.98 }}
             transition={{ duration: 0.14, ease: "easeOut" }}
-            className={`absolute z-50 ${menuWidthClass} max-h-72 overflow-y-auto rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 p-1.5 shadow-[0_18px_48px_-12px_rgba(0,0,0,0.85)] backdrop-blur-xl ${
+            className={`absolute z-50 ${menuWidthClass} max-h-72 overflow-y-auto rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_18px_48px_-12px_rgba(0,0,0,0.85)] ${
               placement === "top" ? "bottom-full mb-2" : "top-full mt-2"
             } ${align === "right" ? "right-0" : "left-0"}`}
           >
@@ -153,4 +153,4 @@ export function SelectMenu({
       </AnimatePresence>
     </div>
   );
-}
+});

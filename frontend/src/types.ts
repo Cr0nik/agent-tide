@@ -294,6 +294,17 @@ export interface ProjectItem {
   last_opened_at?: string;
 }
 
+export interface ChatAttachment {
+  id: string;
+  thread_id: string;
+  original_name: string;
+  mime_type: string;
+  size_bytes: number;
+  is_image: boolean;
+  url: string;
+  created_at?: string;
+}
+
 export interface ChatThread {
   id: string;
   title: string;
@@ -307,6 +318,8 @@ export interface ChatThread {
   dry_run: boolean;
   plan_mode: boolean;
   orchestrator_enabled: boolean;
+  web_search_enabled?: boolean;
+  browser_enabled?: boolean;
   linked_run_id: string;
   pinned: boolean;
   color?: string;

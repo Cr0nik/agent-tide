@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     dry_run INTEGER NOT NULL DEFAULT 1,
     plan_mode INTEGER NOT NULL DEFAULT 0,
     orchestrator_enabled INTEGER NOT NULL DEFAULT 0,
+    web_search_enabled INTEGER NOT NULL DEFAULT 1,
+    browser_enabled INTEGER NOT NULL DEFAULT 1,
     cli_session_id TEXT DEFAULT '',
     linked_run_id TEXT DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
@@ -143,6 +145,21 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    message_id TEXT NOT NULL DEFAULT '',
+    original_name TEXT NOT NULL,
+    stored_path TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    is_image INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (thread_id) REFERENCES chat_threads(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_thread ON chat_attachments(thread_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,

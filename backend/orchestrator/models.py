@@ -84,6 +84,8 @@ class CreateChatRequest(BaseModel):
     dry_run: bool = True
     plan_mode: bool = False
     orchestrator_enabled: bool = False
+    web_search_enabled: bool = True
+    browser_enabled: bool = True
 
 
 class UpdateChatRequest(BaseModel):
@@ -98,6 +100,8 @@ class UpdateChatRequest(BaseModel):
     dry_run: bool | None = None
     plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
+    web_search_enabled: bool | None = None
+    browser_enabled: bool | None = None
     pinned: bool | None = None
     color: str | None = None
     sort_order: int | None = None
@@ -108,13 +112,16 @@ class ReorderChatsRequest(BaseModel):
 
 
 class SendChatMessageRequest(BaseModel):
-    content: str = Field(..., min_length=1)
+    content: str = Field(default="")
+    attachment_ids: list[str] = Field(default_factory=list)
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
     dry_run: bool | None = None
     plan_mode: bool | None = None
     orchestrator_enabled: bool | None = None
+    web_search_enabled: bool | None = None
+    browser_enabled: bool | None = None
 
 
 class AddProjectRequest(BaseModel):

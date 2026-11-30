@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Check,
@@ -24,7 +24,7 @@ interface BranchPickerPopoverProps {
   onOpenAddProject: () => void;
 }
 
-export function BranchPickerPopover({
+export const BranchPickerPopover = memo(function BranchPickerPopover({
   projects,
   selectedProjectDir,
   selectedBranch,
@@ -105,7 +105,7 @@ export function BranchPickerPopover({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 4, scale: 0.98 }}
               transition={{ duration: 0.14 }}
-              className="absolute bottom-full left-0 z-50 mb-2 w-64 rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 p-1.5 shadow-[0_20px_50px_-12px_rgba(0,0,0,0.9)] backdrop-blur-xl"
+              className="absolute bottom-full left-0 z-50 mb-2 w-64 rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 p-1.5 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_20px_50px_-12px_rgba(0,0,0,0.9)]"
             >
               <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                 Projeto da conversa
@@ -206,7 +206,7 @@ export function BranchPickerPopover({
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 4, scale: 0.98 }}
                 transition={{ duration: 0.14 }}
-                className="absolute bottom-full left-0 z-50 mb-2 w-80 rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 shadow-[0_22px_56px_-12px_rgba(0,0,0,0.92)] backdrop-blur-xl overflow-hidden"
+                className="absolute bottom-full left-0 z-50 mb-2 w-80 rounded-2xl border border-tide-light/18 bg-[#0D1726]/98 shadow-[inset_0_1px_0_rgba(186,230,253,0.07),0_22px_56px_-12px_rgba(0,0,0,0.92)] overflow-hidden"
               >
                 {/* Search branches input */}
                 <div className="flex items-center gap-2 border-b border-tide-light/10 px-3.5 py-2.5">
@@ -331,4 +331,4 @@ export function BranchPickerPopover({
       )}
     </div>
   );
-}
+});

@@ -1,5 +1,4 @@
-import { useState } from "react";
-import { motion } from "framer-motion";
+import { useMemo, useState } from "react";
 import {
   Blocks,
   CheckCircle2,
@@ -13,8 +12,6 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { CustomizationsOverview, SkillItem } from "../types";
-
-const CALM_SPRING = { type: "spring" as const, stiffness: 120, damping: 24, mass: 0.9 };
 
 interface CustomizationsViewProps {
   overview: CustomizationsOverview | null;
@@ -40,13 +37,17 @@ export function CustomizationsView({
   const [loadingSkill, setLoadingSkill] = useState(false);
   const [propagating, setPropagating] = useState(false);
 
-  const skills = (overview?.skills ?? []).filter(
-    (s) =>
-      !query.trim() ||
-      s.name.toLowerCase().includes(query.toLowerCase()) ||
-      s.description.toLowerCase().includes(query.toLowerCase()) ||
-      s.source.toLowerCase().includes(query.toLowerCase())
-  );
+  const skills = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = overview?.skills ?? [];
+    if (!q) return list;
+    return list.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q) ||
+        s.source.toLowerCase().includes(q)
+    );
+  }, [overview?.skills, query]);
   const mcps = overview?.mcps ?? [];
   const rulesAndHooks = overview?.rules_and_hooks;
 
@@ -73,7 +74,7 @@ export function CustomizationsView({
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-tide-light/10 bg-surface/75 backdrop-blur-md px-6 py-4">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-tide-light/10 bg-[#080E18]/82 px-6 py-4">
         <div>
           <h1 className="text-base font-semibold text-slate-100">
             Customizações · Skills, MCPs &amp; Regras
@@ -147,11 +148,9 @@ export function CustomizationsView({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {skills.map((s) => (
-                  <motion.button
+                  <button
                     key={s.id}
                     type="button"
-                    layout
-                    transition={CALM_SPRING}
                     onClick={() => void openSkill(s)}
                     className={`rounded-2xl border p-4 text-left transition-colors ${
                       selectedSkill?.path === s.path
@@ -190,7 +189,7 @@ export function CustomizationsView({
                         ))}
                       </div>
                     )}
-                  </motion.button>
+                  </button>
                 ))}
               </div>
             </div>

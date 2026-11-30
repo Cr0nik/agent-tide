@@ -1,6 +1,7 @@
 import type {
   AppUserSettings,
   BranchInfo,
+  ChatAttachment,
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
@@ -150,6 +151,8 @@ export const api = {
     dry_run?: boolean;
     plan_mode?: boolean;
     orchestrator_enabled?: boolean;
+    web_search_enabled?: boolean;
+    browser_enabled?: boolean;
   }) =>
     req<ChatSnapshot>("/chats", {
       method: "POST",
@@ -172,6 +175,8 @@ export const api = {
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      web_search_enabled?: boolean;
+      browser_enabled?: boolean;
       pinned?: boolean;
       color?: string;
       sort_order?: number;
@@ -191,16 +196,43 @@ export const api = {
   deleteChat: (threadId: string) =>
     req<{ ok: boolean }>(`/chats/${threadId}`, { method: "DELETE" }),
 
+  uploadChatAttachments: async (
+    threadId: string,
+    files: File[]
+  ): Promise<{ attachments: ChatAttachment[] }> => {
+    const form = new FormData();
+    for (const f of files) {
+      form.append("files", f, f.name);
+    }
+    const res = await fetch(`${API_BASE}/chats/${threadId}/attachments`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+    return res.json() as Promise<{ attachments: ChatAttachment[] }>;
+  },
+
+  deleteChatAttachment: (threadId: string, attachmentId: string) =>
+    req<{ ok: boolean }>(`/chats/${threadId}/attachments/${attachmentId}`, {
+      method: "DELETE",
+    }),
+
   sendChatMessage: (
     threadId: string,
     payload: {
       content: string;
+      attachment_ids?: string[];
       provider?: string;
       model?: string;
       effort?: string;
       dry_run?: boolean;
       plan_mode?: boolean;
       orchestrator_enabled?: boolean;
+      web_search_enabled?: boolean;
+      browser_enabled?: boolean;
     }
   ) =>
     req<ChatSnapshot>(`/chats/${threadId}/messages`, {

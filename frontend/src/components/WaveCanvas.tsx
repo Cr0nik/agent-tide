@@ -1,9 +1,10 @@
-import { motion } from "framer-motion";
+import { memo, useEffect, useState } from "react";
 import type { RunStatus } from "../types";
 
 interface WaveCanvasProps {
   status: RunStatus;
   failoverPulseKey: number;
+  paused?: boolean;
 }
 
 const WAVE_THEME: Record<
@@ -107,34 +108,48 @@ const WAVE_THEME: Record<
   },
 };
 
-export function WaveCanvas({ status, failoverPulseKey }: WaveCanvasProps) {
+export const WaveCanvas = memo(function WaveCanvas({
+  status,
+  failoverPulseKey,
+  paused = false,
+}: WaveCanvasProps) {
+  const [tabHidden, setTabHidden] = useState(
+    () => typeof document !== "undefined" && document.visibilityState === "hidden"
+  );
+
+  useEffect(() => {
+    const onVisibility = () => {
+      setTabHidden(document.visibilityState === "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
   const theme = WAVE_THEME[status] ?? WAVE_THEME.idle;
   const isAmberPulse = status === "paused_flaw";
+  const isPaused = paused || tabHidden;
 
   return (
     <div
-      className="pointer-events-none fixed inset-x-0 top-0 z-0 h-[340px] overflow-hidden select-none"
+      className={`pointer-events-none fixed inset-x-0 top-0 z-0 h-[340px] overflow-hidden select-none ${
+        isPaused ? "wave-paused" : ""
+      }`}
+      style={{ contain: "strict" }}
       aria-hidden="true"
     >
-      {/* Ambient top glow */}
-      <motion.div
-        className="absolute inset-0"
-        animate={{
-          opacity: isAmberPulse ? [0.65, 1, 0.65] : 1,
-          background: theme.glow,
-        }}
-        transition={
-          isAmberPulse
-            ? { duration: 3.4, repeat: Infinity, ease: "easeInOut" }
-            : { duration: 1.2, ease: "easeOut" }
-        }
+      {/* Ambient top glow (pure CSS, zero JS main-thread gradient interpolation) */}
+      <div
+        className={`absolute inset-0 transition-opacity duration-700 ${
+          isAmberPulse ? "animate-amber-glow" : ""
+        }`}
+        style={{ background: theme.glow }}
       />
 
       {/* Horizontal tide-turn wave sweep on failover */}
       {failoverPulseKey > 0 && (
         <div
           key={failoverPulseKey}
-          className="animate-tide-sweep absolute inset-y-0 left-0 w-1/2"
+          className="wave-gpu-layer animate-tide-sweep absolute inset-y-0 left-0 w-1/2"
           style={{
             background:
               "linear-gradient(90deg, transparent, rgba(56,189,248,0.28), rgba(186,230,253,0.34), transparent)",
@@ -144,7 +159,7 @@ export function WaveCanvas({ status, failoverPulseKey }: WaveCanvasProps) {
 
       {/* Layer 1 (Back wave) */}
       <div
-        className="animate-wave-slow absolute inset-x-0 top-12 flex w-[200%] opacity-90"
+        className="wave-gpu-layer animate-wave-slow absolute inset-x-0 top-12 flex w-[200%] opacity-90"
         style={{ animationDuration: theme.speed }}
       >
         {[0, 1].map((idx) => (
@@ -163,7 +178,7 @@ export function WaveCanvas({ status, failoverPulseKey }: WaveCanvasProps) {
       </div>
 
       {/* Layer 2 (Mid wave) */}
-      <div className="animate-wave-med absolute inset-x-0 top-16 flex w-[200%]">
+      <div className="wave-gpu-layer animate-wave-med absolute inset-x-0 top-16 flex w-[200%]">
         {[0, 1].map((idx) => (
           <svg
             key={idx}
@@ -180,7 +195,7 @@ export function WaveCanvas({ status, failoverPulseKey }: WaveCanvasProps) {
       </div>
 
       {/* Layer 3 (Front crest wave with luminous stroke) */}
-      <div className="animate-wave-fast absolute inset-x-0 top-20 flex w-[200%]">
+      <div className="wave-gpu-layer animate-wave-fast absolute inset-x-0 top-20 flex w-[200%]">
         {[0, 1].map((idx) => (
           <svg
             key={idx}
@@ -216,7 +231,7 @@ export function WaveCanvas({ status, failoverPulseKey }: WaveCanvasProps) {
       />
     </div>
   );
-}
+});
 
 export function getWaveStatusLabel(status: RunStatus): string {
   return (WAVE_THEME[status] ?? WAVE_THEME.idle).label;

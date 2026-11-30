@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
@@ -35,7 +35,7 @@ interface InlineOrchestratorCardProps {
   onRefreshDiff: () => Promise<void>;
 }
 
-export function InlineOrchestratorCard({
+export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
   snapshot,
   diffSummary,
   busy,
@@ -80,7 +80,7 @@ export function InlineOrchestratorCard({
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={CALM_SPRING}
-      className="rounded-2xl border border-tide-light/18 bg-[#0D1726]/90 backdrop-blur-xl shadow-2xl overflow-hidden"
+      className="rounded-2xl border border-tide-light/18 bg-[linear-gradient(180deg,rgba(15,25,42,0.94),rgba(11,19,31,0.97))] shadow-[inset_0_1px_0_rgba(186,230,253,0.06),0_20px_50px_-15px_rgba(0,0,0,0.72)] overflow-hidden"
     >
       {/* Compact Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-tide-light/10 px-5 py-3.5 bg-elevated/40">
@@ -449,4 +449,4 @@ export function InlineOrchestratorCard({
       </div>
     </motion.div>
   );
-}
+});

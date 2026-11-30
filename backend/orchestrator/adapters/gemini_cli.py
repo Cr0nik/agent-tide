@@ -107,14 +107,23 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         prompt: str = "",
         session_id: str = "",
         lightweight_chat: bool = False,
+        allow_web_search: bool = False,
+        allow_browser: bool = False,
+        extra_dirs: list[Path] | None = None,
+        image_paths: list[Path] | None = None,
     ) -> list[str]:
         mapped_model = self._map_model_for_binary(executable, model)
+        dirs = [str(d) for d in (extra_dirs or []) if d]
 
         if self._is_agy_binary(executable):
             # Verified via `agy.exe --help` & live tests:
             # - ONLY pass `--mode plan` during Orchestrator `plan` / `cross_review` stages!
             # - NEVER pass `--disable-slash-commands`: in `agy`, it disables skill expansion,
             #   which would deactivate bundled token-economy skills during chat sessions.
+            # - When `allow_browser` or `allow_web_search` is active in chat/execute, pass
+            #   `--mode auto --dangerously-skip-permissions` so headless `--print` mode can
+            #   run web research, browser automation (browser/Chrome DevTools), and read files
+            #   without hanging on interactive approval prompts.
             # - Reuse `--conversation` across turns for ~70-85% prompt cache reuse.
             cmd = [
                 executable,
@@ -125,9 +134,15 @@ class GeminiCLIAdapter(BaseCLIAdapter):
                 cmd.extend(["--mode", "plan"])
             elif stage == "execute":
                 cmd.extend(["--mode", "accept-edits"])
+                if allow_browser:
+                    cmd.append("--dangerously-skip-permissions")
             else:
+                if allow_browser or allow_web_search:
+                    cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
                 if session_id:
                     cmd.extend(["--conversation", session_id])
+            for d in dirs:
+                cmd.extend(["--add-dir", d])
             if mapped_model:
                 cmd.extend(["--model", mapped_model])
             if effort in {"low", "medium", "high", "xhigh", "max"}:
@@ -140,7 +155,11 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         approval = (
             "plan"
             if stage in {"plan", "cross_review"}
-            else ("auto_edit" if stage == "execute" else "default")
+            else (
+                "yolo"
+                if (allow_browser or allow_web_search)
+                else ("auto_edit" if stage == "execute" else "default")
+            )
         )
         cmd = [
             executable,
@@ -152,6 +171,8 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             approval,
             "--skip-trust",
         ]
+        for d in dirs:
+            cmd.extend(["--include-directories", d])
         if mapped_model:
             cmd.extend(["-m", mapped_model])
         return cmd

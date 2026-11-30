@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -306,6 +306,8 @@ def create_app(
             dry_run=body.dry_run,
             plan_mode=body.plan_mode,
             orchestrator_enabled=body.orchestrator_enabled,
+            web_search_enabled=body.web_search_enabled,
+            browser_enabled=body.browser_enabled,
         )
 
     @app.get("/api/chats/{thread_id}")
@@ -335,6 +337,8 @@ def create_app(
             dry_run=body.dry_run,
             plan_mode=body.plan_mode,
             orchestrator_enabled=body.orchestrator_enabled,
+            web_search_enabled=body.web_search_enabled,
+            browser_enabled=body.browser_enabled,
             pinned=body.pinned,
             color=body.color,
             sort_order=body.sort_order,
@@ -350,21 +354,67 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
         return {"ok": True}
 
+    @app.post("/api/chats/{thread_id}/attachments")
+    async def upload_chat_attachments(
+        thread_id: str,
+        files: list[UploadFile] = File(...),
+    ) -> dict[str, Any]:
+        if not state_store.get_chat_thread(thread_id):
+            raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
+        saved: list[dict[str, Any]] = []
+        for f in files[:10]:
+            raw = await f.read()
+            try:
+                att = chats.save_attachment(
+                    thread_id,
+                    filename=f.filename or "arquivo",
+                    raw_bytes=raw,
+                    mime_type=f.content_type or "",
+                )
+                saved.append(att)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        return {"attachments": saved}
+
+    @app.get("/api/chats/{thread_id}/attachments/{attachment_id}")
+    def get_chat_attachment_file(thread_id: str, attachment_id: str) -> FileResponse:
+        resolved = chats.resolve_attachment_file(thread_id, attachment_id)
+        if not resolved:
+            raise HTTPException(status_code=404, detail="Anexo não encontrado.")
+        file_path, mime_type, original_name = resolved
+        return FileResponse(
+            path=str(file_path),
+            media_type=mime_type,
+            filename=original_name,
+        )
+
+    @app.delete("/api/chats/{thread_id}/attachments/{attachment_id}")
+    def delete_chat_attachment_file(thread_id: str, attachment_id: str) -> dict[str, Any]:
+        ok = chats.delete_attachment(thread_id, attachment_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Anexo não encontrado.")
+        return {"ok": True}
+
     @app.post("/api/chats/{thread_id}/messages")
     def send_chat_message(thread_id: str, body: SendChatMessageRequest) -> dict[str, Any]:
         try:
             return chats.send_message(
                 thread_id,
                 content=body.content,
+                attachment_ids=body.attachment_ids,
                 provider=body.provider,
                 model=body.model,
                 effort=body.effort,
                 dry_run=body.dry_run,
                 plan_mode=body.plan_mode,
                 orchestrator_enabled=body.orchestrator_enabled,
+                web_search_enabled=body.web_search_enabled,
+                browser_enabled=body.browser_enabled,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            msg = str(exc)
+            status = 404 if "não encontrada" in msg else 400
+            raise HTTPException(status_code=status, detail=msg)
 
     @app.post("/api/chats/{thread_id}/promote")
     def promote_chat(thread_id: str, body: PromoteChatRequest) -> dict[str, Any]:
@@ -569,6 +619,8 @@ def create_app(
             else chats._get_lightweight_chat_cwd()
         )
         user_cfg = state_store.get_app_settings()
+        allow_web = bool(thread.get("web_search_enabled", True))
+        allow_browser = bool(thread.get("browser_enabled", True))
         prompt = build_jarvis_voice_prompt(
             body.content,
             is_first_turn=is_first,
@@ -577,6 +629,8 @@ def create_app(
             user_name=user_cfg.get("user_name", ""),
             user_role=user_cfg.get("user_role", ""),
             user_context=user_cfg.get("user_context", ""),
+            allow_web_search=allow_web,
+            allow_browser=allow_browser,
         )
 
         async def sse_gen() -> AsyncIterator[str]:
@@ -593,6 +647,8 @@ def create_app(
                         session_id=prev_sid,
                         model="gemini-4-neon-high",
                         effort="high",
+                        allow_web_search=allow_web,
+                        allow_browser=allow_browser,
                     ):
                         q.put(item)
                 except Exception as exc:

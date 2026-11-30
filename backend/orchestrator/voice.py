@@ -476,12 +476,24 @@ def build_jarvis_voice_prompt(
     user_name: str = "",
     user_role: str = "",
     user_context: str = "",
+    allow_web_search: bool = True,
+    allow_browser: bool = True,
 ) -> str:
+    caps_parts: list[str] = []
+    if allow_web_search:
+        caps_parts.append("pesquisar na web")
+    if allow_browser:
+        caps_parts.append("abrir/controlar o navegador e executar ferramentas")
+    caps_inline = (
+        f" Você está autorizado a {' e '.join(caps_parts)} quando solicitado."
+        if caps_parts
+        else ""
+    )
     if not is_first_turn:
         return (
             "[Modo ligação de voz J.A.R.V.I.S: responda de forma natural, falada, calma e "
             "direta em 2 a 4 frases, sem markdown ou blocos de código; só consulte arquivos "
-            "do projeto se o usuário pedir.]\n"
+            f"do projeto se o usuário pedir.{caps_inline}]\n"
             f"{user_text}"
         )
 
@@ -509,8 +521,8 @@ def build_jarvis_voice_prompt(
         "sem asteriscos, sem código e sem listas longas. "
         "REGRA CRÍTICA DE VELOCIDADE E CONTEXTO: NÃO consulte, varra, liste nem leia "
         "arquivos do workspace antes que o usuário peça algo concreto sobre o código; "
-        "responda imediatamente com base no que ele disse e só inspecione arquivos se solicitado. "
-        f"{profile_block}{scope}\n\n"
+        "responda imediatamente com base no que ele disse e só inspecione arquivos se solicitado."
+        f"{caps_inline} {profile_block}{scope}\n\n"
         f"Usuário disse: {user_text}"
     )
 
@@ -525,6 +537,8 @@ def stream_agy_voice_turn(
     session_id: str = "",
     model: str = "gemini-4-neon-high",
     effort: str = "high",
+    allow_web_search: bool = True,
+    allow_browser: bool = True,
 ) -> Iterator[dict[str, Any]]:
     """Spawn `agy.exe --output-format stream-json` with sanitized env and yield live text_delta events."""
     cmd = [
@@ -537,6 +551,8 @@ def stream_agy_voice_turn(
         "--effort",
         effort,
     ]
+    if allow_browser or allow_web_search:
+        cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
     if session_id:
         cmd.extend(["--conversation", session_id])
     safe_prompt = prompt if len(prompt) <= 24000 else prompt[:24000]

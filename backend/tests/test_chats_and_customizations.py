@@ -379,3 +379,170 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     reordered2 = client.post("/api/chats/reorder", json={"thread_ids": [c1, c2]})
     ids_after2 = [t["id"] for t in reordered2.json()["threads"]]
     assert ids_after2.index(c1) < ids_after2.index(c2)
+
+
+def test_adapter_web_browser_and_attachment_flags(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "caps.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+    att_dir = tmp_path / "attachments" / "chat-1"
+    att_dir.mkdir(parents=True)
+    img_path = att_dir / "shot.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # 1. Antigravity (`agy.exe`) with web + browser + attachments
+    agy_cmd = engine.adapters["gemini"].build_command(
+        executable="agy.exe",
+        stage="chat",
+        model="gemini-4-neon-xhigh",
+        effort="high",
+        project_dir=tmp_path,
+        prompt="pesquise e abra o navegador",
+        allow_web_search=True,
+        allow_browser=True,
+        extra_dirs=[att_dir],
+    )
+    assert "--mode" in agy_cmd and "auto" in agy_cmd
+    assert "--dangerously-skip-permissions" in agy_cmd
+    assert "--add-dir" in agy_cmd and str(att_dir) in agy_cmd
+
+    # 2. Gemini CLI fallback (`gemini.cmd`)
+    gem_cmd = engine.adapters["gemini"].build_command(
+        executable="gemini.cmd",
+        stage="chat",
+        model="gemini-3.1-pro-preview",
+        project_dir=tmp_path,
+        allow_web_search=True,
+        allow_browser=True,
+        extra_dirs=[att_dir],
+    )
+    assert "--approval-mode" in gem_cmd and "yolo" in gem_cmd
+    assert "--include-directories" in gem_cmd and str(att_dir) in gem_cmd
+
+    # 3. Claude Code (`claude.cmd`): browser mode vs search-only mode
+    cl_browser = engine.adapters["claude"].build_command(
+        executable="claude.cmd",
+        stage="chat",
+        model="opus",
+        effort="high",
+        project_dir=tmp_path,
+        lightweight_chat=True,
+        allow_web_search=True,
+        allow_browser=True,
+        extra_dirs=[att_dir],
+    )
+    assert "--chrome" in cl_browser
+    assert "--permission-mode" in cl_browser and "bypassPermissions" in cl_browser
+    assert "--tools" not in cl_browser
+    assert "--add-dir" in cl_browser and str(att_dir) in cl_browser
+
+    cl_web_only = engine.adapters["claude"].build_command(
+        executable="claude.cmd",
+        stage="chat",
+        model="sonnet",
+        project_dir=tmp_path,
+        lightweight_chat=True,
+        allow_web_search=True,
+        allow_browser=False,
+    )
+    assert "--chrome" not in cl_web_only
+    assert "--allowedTools" in cl_web_only and "WebSearch" in cl_web_only
+
+    # 4. Codex (`codex.exe`): --search before exec, full-access for browser, --add-dir & -i image
+    cx_cmd = engine.adapters["codex"].build_command(
+        executable="codex.exe",
+        stage="chat",
+        model="gpt-5.6-terra",
+        effort="high",
+        project_dir=tmp_path,
+        allow_web_search=True,
+        allow_browser=True,
+        extra_dirs=[att_dir],
+        image_paths=[img_path],
+    )
+    assert cx_cmd.index("--search") < cx_cmd.index("exec")
+    assert "-s" in cx_cmd and "danger-full-access" in cx_cmd
+    assert "--skip-git-repo-check" in cx_cmd
+    assert "--add-dir" in cx_cmd and str(att_dir) in cx_cmd
+    assert "-i" in cx_cmd and str(img_path) in cx_cmd
+
+
+def test_chat_file_attachments_and_session_capabilities_api(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "att_api.db")
+    engine = OrchestratorEngine(
+        store=store,
+        home_dir=tmp_path / "home",
+        mock_adapter=MockCLIAdapter(),
+        dry_run_step_delay_s=0.0,
+    )
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    # 1. New chat defaults to web_search_enabled=True & browser_enabled=True
+    created = client.post("/api/chats", json={"kind": "normal", "dry_run": True})
+    assert created.status_code == 200
+    thread = created.json()["thread"]
+    tid = thread["id"]
+    assert thread["web_search_enabled"] is True
+    assert thread["browser_enabled"] is True
+
+    # 2. Toggle capabilities cleanly via PATCH
+    patched = client.patch(
+        f"/api/chats/{tid}",
+        json={"web_search_enabled": True, "browser_enabled": False},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["thread"]["browser_enabled"] is False
+    client.patch(f"/api/chats/{tid}", json={"browser_enabled": True})
+
+    # 3. Upload text + image attachments
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    up = client.post(
+        f"/api/chats/{tid}/attachments",
+        files=[
+            ("files", ("notes.txt", b"conteudo de teste 123", "text/plain")),
+            ("files", ("screen.png", png_bytes, "image/png")),
+        ],
+    )
+    assert up.status_code == 200
+    atts = up.json()["attachments"]
+    assert len(atts) == 2
+    txt_att = next(a for a in atts if a["original_name"] == "notes.txt")
+    img_att = next(a for a in atts if a["original_name"] == "screen.png")
+    assert txt_att["is_image"] is False
+    assert img_att["is_image"] is True
+
+    # 4. Serve uploaded attachment bytes safely
+    dl = client.get(img_att["url"])
+    assert dl.status_code == 200
+    assert dl.content == png_bytes
+
+    # 5. Send message with attachments only (empty text allowed!)
+    sent = client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "", "attachment_ids": [txt_att["id"], img_att["id"]]},
+    )
+    assert sent.status_code == 200
+    snap = sent.json()
+    assert len(snap["messages"]) == 2
+    user_msg, assistant_msg = snap["messages"][0], snap["messages"][1]
+    assert len(user_msg["metadata"]["attachments"]) == 2
+    assert "notes.txt" in assistant_msg["content"]
+    assert "screen.png" in assistant_msg["content"]
+    assert "Pesquisa Web" in assistant_msg["content"]
+    assert "Navegador" in assistant_msg["content"]
+
+    # 6. Delete individual staged attachment & delete thread cleans disk folder
+    up2 = client.post(
+        f"/api/chats/{tid}/attachments",
+        files=[("files", ("temp.md", b"# temp", "text/markdown"))],
+    )
+    temp_id = up2.json()["attachments"][0]["id"]
+    del_att = client.delete(f"/api/chats/{tid}/attachments/{temp_id}")
+    assert del_att.status_code == 200
+    assert client.get(f"/api/chats/{tid}/attachments/{temp_id}").status_code == 404
+
+    att_dir = tmp_path / "attachments" / tid
+    assert att_dir.exists()
+    del_thread = client.delete(f"/api/chats/{tid}")
+    assert del_thread.status_code == 200
+    assert not att_dir.exists()

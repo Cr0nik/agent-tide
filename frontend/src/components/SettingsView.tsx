@@ -143,7 +143,7 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col overflow-hidden">
       {/* Header */}
-      <header className="flex items-center justify-between gap-4 border-b border-tide-light/10 bg-[#080E18]/70 px-8 py-4 backdrop-blur-md">
+      <header className="flex items-center justify-between gap-4 border-b border-tide-light/10 bg-[#080E18]/82 px-8 py-4">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-tide-light/20 bg-tide-action/15 text-tide-light">
             <Settings className="h-4 w-4" />

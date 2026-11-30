@@ -53,12 +53,18 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         prompt: str = "",
         session_id: str = "",
         lightweight_chat: bool = False,
+        allow_web_search: bool = False,
+        allow_browser: bool = False,
+        extra_dirs: list[Path] | None = None,
+        image_paths: list[Path] | None = None,
     ) -> list[str]:
         # Verified via `claude --help`:
         # - ONLY use `--permission-mode plan` for Orchestrator `plan`/`cross_review`!
-        # - For normal non-project chat (`lightweight_chat=True`), pass `--tools ""` to avoid
-        #   loading heavy coding-tool schemas on casual conversation turns, while NEVER passing
-        #   `--disable-slash-commands` (which disables all skills).
+        # - When `allow_browser` is enabled in chat, pass `--chrome --permission-mode bypassPermissions`
+        #   so Claude can open/control Chrome, perform web research, and run tools non-interactively.
+        # - When only `allow_web_search` is enabled, enable `WebSearch WebFetch Read` with `dontAsk`.
+        # - Only disable tools (`--tools ""`) for strict lightweight chats with no web/browser/files.
+        dirs = [str(d) for d in (extra_dirs or []) if d]
         cmd = [
             executable,
             "-p",
@@ -70,10 +76,27 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         elif stage == "execute":
             cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
         else:
-            if lightweight_chat:
+            if allow_browser:
+                cmd.extend(["--chrome", "--permission-mode", "bypassPermissions"])
+            elif allow_web_search:
+                cmd.extend(
+                    [
+                        "--permission-mode",
+                        "dontAsk",
+                        "--allowedTools",
+                        "WebSearch",
+                        "WebFetch",
+                        "Read",
+                    ]
+                )
+            elif dirs:
+                cmd.extend(["--permission-mode", "dontAsk", "--allowedTools", "Read"])
+            elif lightweight_chat:
                 cmd.extend(["--tools", ""])
             if session_id:
                 cmd.extend(["--resume", session_id])
+        for d in dirs:
+            cmd.extend(["--add-dir", d])
         if model:
             cmd.extend(["--model", model])
         if effort in {"low", "medium", "high", "xhigh", "max"}:

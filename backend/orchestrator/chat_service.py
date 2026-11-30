@@ -1,13 +1,111 @@
-"""Direct chat & project-by-branch conversation service with seamless inline Orchestrator toggle."""
+"""Direct chat & project-by-branch conversation service with file attachments,
+web research, browser capabilities, and seamless inline Orchestrator toggle."""
 
 from __future__ import annotations
 
+import mimetypes
+import re
+import uuid
 from pathlib import Path
 from typing import Any
 
 from backend.orchestrator.customizations import inspect_git_branches
 from backend.orchestrator.engine import OrchestratorEngine
 from backend.paths import get_data_dir, get_repo_root
+
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB per file
+MAX_ATTACHMENTS_PER_MESSAGE = 10
+MAX_INLINE_FILE_BYTES = 8 * 1024
+MAX_INLINE_TOTAL_BYTES = 16 * 1024
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+TEXT_LIKE_EXTENSIONS = {
+    ".txt",
+    ".md",
+    ".markdown",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".cfg",
+    ".csv",
+    ".tsv",
+    ".html",
+    ".htm",
+    ".css",
+    ".scss",
+    ".sql",
+    ".sh",
+    ".ps1",
+    ".bat",
+    ".xml",
+    ".log",
+    ".java",
+    ".go",
+    ".rs",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".cs",
+    ".rb",
+    ".php",
+    ".r",
+}
+
+
+def _sanitize_filename(raw_name: str) -> str:
+    leaf = Path(raw_name or "arquivo").name
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ]+", "_", leaf).strip(" .")
+    if not cleaned:
+        cleaned = "arquivo"
+    if len(cleaned) > 100:
+        stem = Path(cleaned).stem[:80]
+        suffix = Path(cleaned).suffix[:16]
+        cleaned = f"{stem}{suffix}"
+    return cleaned
+
+
+def _format_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def _is_text_like(path: Path, mime_type: str) -> bool:
+    if path.suffix.lower() in TEXT_LIKE_EXTENSIONS:
+        return True
+    mt = (mime_type or "").lower()
+    return mt.startswith("text/") or mt in {
+        "application/json",
+        "application/xml",
+        "application/javascript",
+        "application/x-yaml",
+        "application/toml",
+    }
+
+
+def _public_attachment(rec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": rec["id"],
+        "thread_id": rec["thread_id"],
+        "original_name": rec["original_name"],
+        "mime_type": rec["mime_type"],
+        "size_bytes": rec["size_bytes"],
+        "is_image": bool(rec["is_image"]),
+        "url": f"/api/chats/{rec['thread_id']}/attachments/{rec['id']}",
+        "created_at": rec["created_at"],
+    }
 
 
 class ChatService:
@@ -21,6 +119,139 @@ class ChatService:
         sandbox = get_data_dir() / "chat_sandbox"
         sandbox.mkdir(parents=True, exist_ok=True)
         return sandbox
+
+    def _get_attachments_root(self) -> Path:
+        root = self.store.db_path.parent / "attachments"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _get_thread_attachments_dir(self, thread_id: str) -> Path:
+        safe_tid = re.sub(r"[^A-Za-z0-9_\-]+", "", thread_id) or "thread"
+        d = self._get_attachments_root() / safe_tid
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def save_attachment(
+        self,
+        thread_id: str,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        mime_type: str = "",
+    ) -> dict[str, Any]:
+        thread = self.store.get_chat_thread(thread_id)
+        if not thread:
+            raise ValueError(f"Conversa '{thread_id}' não encontrada.")
+        if not raw_bytes:
+            raise ValueError("Arquivo vazio.")
+        if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+            raise ValueError(
+                f"Arquivo excede o limite de {_format_size(MAX_ATTACHMENT_BYTES)}."
+            )
+
+        safe_name = _sanitize_filename(filename)
+        guessed_mime, _ = mimetypes.guess_type(safe_name)
+        resolved_mime = (mime_type or "").strip() or guessed_mime or "application/octet-stream"
+        is_image = (
+            resolved_mime.lower().startswith("image/")
+            or Path(safe_name).suffix.lower() in IMAGE_EXTENSIONS
+        )
+
+        att_id = f"att-{uuid.uuid4().hex[:10]}"
+        dest_dir = self._get_thread_attachments_dir(thread_id)
+        dest_path = (dest_dir / f"{att_id}_{safe_name}").resolve()
+        dest_path.write_bytes(raw_bytes)
+
+        rec = self.store.add_chat_attachment(
+            attachment_id=att_id,
+            thread_id=thread_id,
+            original_name=safe_name,
+            stored_path=str(dest_path),
+            mime_type=resolved_mime,
+            size_bytes=len(raw_bytes),
+            is_image=is_image,
+        )
+        return _public_attachment(rec)
+
+    def delete_attachment(self, thread_id: str, attachment_id: str) -> bool:
+        rec = self.store.delete_chat_attachment(thread_id, attachment_id)
+        if not rec:
+            return False
+        try:
+            stored = Path(rec["stored_path"]).resolve()
+            root = self._get_attachments_root().resolve()
+            if root in stored.parents and stored.exists():
+                stored.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return True
+
+    def resolve_attachment_file(
+        self, thread_id: str, attachment_id: str
+    ) -> tuple[Path, str, str] | None:
+        rec = self.store.get_chat_attachment(attachment_id)
+        if not rec or rec["thread_id"] != thread_id:
+            return None
+        stored = Path(rec["stored_path"]).resolve()
+        root = self._get_attachments_root().resolve()
+        if root not in stored.parents or not stored.exists():
+            return None
+        return stored, rec["mime_type"], rec["original_name"]
+
+    @staticmethod
+    def _format_attachments_prompt(attachments: list[dict[str, Any]]) -> str:
+        if not attachments:
+            return ""
+        lines = [
+            "[Arquivos anexados pelo usuário — leia-os diretamente pelo caminho absoluto quando precisar inspecionar conteúdo, imagens ou PDFs]:"
+        ]
+        inline_blocks: list[str] = []
+        inline_budget = MAX_INLINE_TOTAL_BYTES
+
+        for att in attachments:
+            p = Path(att["stored_path"])
+            kind_tag = "imagem" if att["is_image"] else att["mime_type"]
+            lines.append(
+                f"- {att['original_name']} ({kind_tag}, {_format_size(att['size_bytes'])}) → `{p}`"
+            )
+            if (
+                not att["is_image"]
+                and att["size_bytes"] <= MAX_INLINE_FILE_BYTES
+                and inline_budget > 0
+                and _is_text_like(p, att["mime_type"])
+                and p.exists()
+            ):
+                try:
+                    raw_text = p.read_text(encoding="utf-8", errors="replace")
+                    if len(raw_text) <= inline_budget:
+                        inline_budget -= len(raw_text)
+                        inline_blocks.append(
+                            f"--- Conteúdo de {att['original_name']} ---\n{raw_text}\n--- Fim de {att['original_name']} ---"
+                        )
+                except Exception:
+                    pass
+
+        block = "\n".join(lines)
+        if inline_blocks:
+            block += "\n\n" + "\n\n".join(inline_blocks)
+        return block
+
+    @staticmethod
+    def _format_capabilities_note(
+        *, allow_web_search: bool, allow_browser: bool, has_attachments: bool
+    ) -> str:
+        caps: list[str] = []
+        if allow_web_search:
+            caps.append("pesquisa na web e consulta de páginas online")
+        if allow_browser:
+            caps.append(
+                "abertura e automação do navegador (browser / Chrome DevTools) e execução de ferramentas"
+            )
+        if has_attachments:
+            caps.append("leitura direta dos arquivos anexados")
+        if not caps:
+            return ""
+        return f"[Permissões ativas nesta sessão: {'; '.join(caps)}.]\n"
 
     def get_snapshot(self, thread_id: str) -> dict[str, Any] | None:
         snap = self.store.get_chat_snapshot(thread_id)
@@ -44,6 +275,8 @@ class ChatService:
         dry_run: bool | None = None,
         plan_mode: bool = False,
         orchestrator_enabled: bool = False,
+        web_search_enabled: bool = True,
+        browser_enabled: bool = True,
     ) -> dict[str, Any]:
         settings = self.engine.get_orchestrator_settings()
         use_dry = settings["dry_run"] if dry_run is None else dry_run
@@ -72,6 +305,8 @@ class ChatService:
             dry_run=use_dry,
             plan_mode=plan_mode,
             orchestrator_enabled=orchestrator_enabled,
+            web_search_enabled=web_search_enabled,
+            browser_enabled=browser_enabled,
         )
         self.engine._emit(
             "chat.created",
@@ -90,16 +325,29 @@ class ChatService:
         thread_id: str,
         *,
         content: str,
+        attachment_ids: list[str] | None = None,
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
         dry_run: bool | None = None,
         plan_mode: bool | None = None,
         orchestrator_enabled: bool | None = None,
+        web_search_enabled: bool | None = None,
+        browser_enabled: bool | None = None,
     ) -> dict[str, Any]:
         thread = self.store.get_chat_thread(thread_id)
         if not thread:
             raise ValueError(f"Conversa '{thread_id}' não encontrada.")
+
+        clean_ids = [aid for aid in (attachment_ids or []) if aid][:MAX_ATTACHMENTS_PER_MESSAGE]
+        attachments = (
+            self.store.list_chat_attachments(thread_id, attachment_ids=clean_ids)
+            if clean_ids
+            else []
+        )
+        clean_content = (content or "").strip()
+        if not clean_content and not attachments:
+            raise ValueError("Envie uma mensagem de texto ou ao menos um arquivo anexo.")
 
         settings = self.engine.get_orchestrator_settings()
         use_orch = (
@@ -108,6 +356,16 @@ class ChatService:
             else orchestrator_enabled
         )
         use_plan = thread["plan_mode"] if plan_mode is None else plan_mode
+        use_web_search = (
+            thread.get("web_search_enabled", True)
+            if web_search_enabled is None
+            else web_search_enabled
+        )
+        use_browser = (
+            thread.get("browser_enabled", True)
+            if browser_enabled is None
+            else browser_enabled
+        )
         use_provider = provider or thread["provider"] or "gemini"
         adapter = self.engine.adapters.get(use_provider)
         if not adapter:
@@ -126,18 +384,38 @@ class ChatService:
             "dry_run": use_dry,
             "plan_mode": use_plan,
             "orchestrator_enabled": use_orch,
+            "web_search_enabled": use_web_search,
+            "browser_enabled": use_browser,
         }
         if not existing_msgs and thread["title"] in {"Nova Conversa", ""}:
-            updates["title"] = content.strip().splitlines()[0][:56]
+            if clean_content:
+                updates["title"] = clean_content.splitlines()[0][:56]
+            elif attachments:
+                updates["title"] = f"Anexo: {attachments[0]['original_name']}"[:56]
         self.store.update_chat_thread(thread_id, **updates)
 
-        self.store.add_chat_message(
+        public_attachments = [_public_attachment(a) for a in attachments]
+        user_meta = {"attachments": public_attachments} if public_attachments else {}
+        user_msg = self.store.add_chat_message(
             thread_id=thread_id,
             role="user",
-            content=content,
+            content=clean_content,
             provider=use_provider,
             model=use_model,
             effort=use_effort,
+            metadata=user_meta,
+        )
+        if attachments:
+            self.store.bind_attachments_to_message(
+                thread_id, [a["id"] for a in attachments], user_msg["id"]
+            )
+
+        attachments_prompt = self._format_attachments_prompt(attachments)
+        effective_user_text = clean_content or "Analise os arquivos anexados pelo usuário."
+        user_payload_with_files = (
+            f"{effective_user_text}\n\n{attachments_prompt}"
+            if attachments_prompt
+            else effective_user_text
         )
 
         effective_project_dir = (
@@ -155,9 +433,9 @@ class ChatService:
                 order = [use_provider] + [p for p in order if p != use_provider]
 
             run = self.store.create_run(
-                goal=content,
+                goal=user_payload_with_files,
                 project_dir=proj,
-                title=content.strip().splitlines()[0][:64],
+                title=effective_user_text.splitlines()[0][:64],
                 mode=settings["mode"],
                 cross_review=bool(settings["cross_review"]),
                 dry_run=bool(use_dry),
@@ -213,13 +491,21 @@ class ChatService:
             if (profile_bits and not prev_session_id and len(existing_msgs) == 0)
             else ""
         )
+        caps_prefix = self._format_capabilities_note(
+            allow_web_search=use_web_search,
+            allow_browser=use_browser,
+            has_attachments=bool(attachments),
+        )
 
         if prev_session_id:
-            # Continuing existing CLI session -> send ONLY the new message (hits prompt cache!)
-            prompt = content
+            # Continuing existing CLI session -> send ONLY the new message + any attachments (hits prompt cache!)
+            prompt = (
+                f"{caps_prefix}{user_payload_with_files}"
+                if (attachments or use_web_search or use_browser)
+                else user_payload_with_files
+            )
         elif is_normal_chat:
-            # Cold normal chat: keep prompt ultra-lean (zero coding/repo bloat)
-            prompt = f"{profile_prefix}{content}"
+            prompt = f"{profile_prefix}{caps_prefix}{user_payload_with_files}"
         else:
             history = self.store.list_chat_messages(thread_id)[-6:]
             ctx_header = (
@@ -229,13 +515,17 @@ class ChatService:
                 else ""
             )
             if len(history) <= 1:
-                prompt = f"{profile_prefix}{ctx_header}{content}"
+                prompt = f"{profile_prefix}{ctx_header}{caps_prefix}{user_payload_with_files}"
             else:
+                prior = history[:-1]
                 transcript = "\n".join(
                     f"{'Usuário' if m['role'] == 'user' else 'Assistente'}: {m['content']}"
-                    for m in history
+                    for m in prior
                 )
-                prompt = f"{profile_prefix}{ctx_header}{transcript}"
+                prompt = (
+                    f"{profile_prefix}{ctx_header}{caps_prefix}"
+                    f"{transcript}\nUsuário: {user_payload_with_files}"
+                )
 
         usage_tokens = {
             "input_tokens": 0,
@@ -250,9 +540,29 @@ class ChatService:
                 else "em conversa direta"
             )
             mode_tag = "Modo Plan · " if use_plan else ""
+            caps_tags: list[str] = []
+            if use_web_search:
+                caps_tags.append("Pesquisa Web")
+            if use_browser:
+                caps_tags.append("Navegador")
+            caps_line = (
+                f"- Capacidades ativas: {', '.join(caps_tags)}.\n" if caps_tags else ""
+            )
+            files_line = (
+                "- Anexos recebidos: "
+                + ", ".join(
+                    f"`{a['original_name']}` ({_format_size(a['size_bytes'])})"
+                    for a in attachments
+                )
+                + ".\n"
+                if attachments
+                else ""
+            )
             reply_text = (
                 f"[Simulação · {mode_tag}{adapter.config.get('display_name', use_provider)} · {use_model} · {use_effort}]\n\n"
-                f"Recebi sua mensagem {scope}:\n> {content[:240]}\n\n"
+                f"Recebi sua mensagem {scope}:\n> {effective_user_text[:240]}\n\n"
+                + files_line
+                + caps_line
                 + (
                     "- Modo Plan ativo: resposta em modo somente leitura para planejamento antes de editar arquivos.\n"
                     if use_plan
@@ -260,7 +570,12 @@ class ChatService:
                 )
                 + "- Para enviar ao CLI autenticado via assinatura OAuth, alterne Simulação → OAuth Real."
             )
-            reply_meta = {"dry_run": True, "plan_mode": use_plan}
+            reply_meta = {
+                "dry_run": True,
+                "plan_mode": use_plan,
+                "web_search_enabled": use_web_search,
+                "browser_enabled": use_browser,
+            }
         else:
             work_dir = (
                 self._get_lightweight_chat_cwd()
@@ -271,6 +586,15 @@ class ChatService:
                     else get_repo_root()
                 )
             )
+            extra_dirs: list[Path] = []
+            image_paths: list[Path] = []
+            if attachments:
+                extra_dirs.append(self._get_thread_attachments_dir(thread_id))
+                for att in attachments:
+                    if att["is_image"]:
+                        p = Path(att["stored_path"])
+                        if p.exists():
+                            image_paths.append(p)
             cli_stage = "plan" if use_plan else "chat"
             res = adapter.invoke(
                 stage=cli_stage,
@@ -283,7 +607,11 @@ class ChatService:
                 effort_override=use_effort,
                 session_id="" if use_plan else prev_session_id,
                 lightweight_chat=is_normal_chat and not use_plan,
-                timeout=180,
+                allow_web_search=use_web_search,
+                allow_browser=use_browser,
+                extra_dirs=extra_dirs or None,
+                image_paths=image_paths or None,
+                timeout=240 if (use_browser or use_web_search) else 180,
             )
             usage_tokens = res.usage or usage_tokens
             if res.session_id:
@@ -340,7 +668,7 @@ class ChatService:
             raise ValueError(f"Conversa '{thread_id}' não encontrada.")
 
         msgs = self.store.list_chat_messages(thread_id)
-        user_prompts = [m["content"] for m in msgs if m["role"] == "user"]
+        user_prompts = [m["content"] for m in msgs if m["role"] == "user" and m["content"].strip()]
         goal = "\n".join(user_prompts[-3:]).strip() or thread["title"]
         project_dir = thread["project_dir"] or str(get_repo_root())
         order = self.engine.get_provider_order()

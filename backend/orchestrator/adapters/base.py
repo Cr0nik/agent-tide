@@ -211,6 +211,10 @@ class BaseCLIAdapter(ABC):
         prompt: str = "",
         session_id: str = "",
         lightweight_chat: bool = False,
+        allow_web_search: bool = False,
+        allow_browser: bool = False,
+        extra_dirs: list[Path] | None = None,
+        image_paths: list[Path] | None = None,
     ) -> list[str]:
         """Build argument list for subprocess.run(..., shell=False)."""
 
@@ -324,6 +328,10 @@ class BaseCLIAdapter(ABC):
         effort_override: str = "",
         session_id: str = "",
         lightweight_chat: bool = False,
+        allow_web_search: bool = False,
+        allow_browser: bool = False,
+        extra_dirs: list[Path] | None = None,
+        image_paths: list[Path] | None = None,
     ) -> AdapterResult:
         exe = self.resolve_binary()
         model = model_override or self.get_model(model_tier)
@@ -347,6 +355,10 @@ class BaseCLIAdapter(ABC):
             prompt=prompt,
             session_id=session_id,
             lightweight_chat=lightweight_chat,
+            allow_web_search=allow_web_search,
+            allow_browser=allow_browser,
+            extra_dirs=extra_dirs,
+            image_paths=image_paths,
         )
         env = build_sanitized_env(run_id=run_id, db_path=db_path)
         stdin_payload = prompt if self.uses_stdin_prompt(exe) else None

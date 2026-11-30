@@ -54,20 +54,45 @@ class CodexCLIAdapter(BaseCLIAdapter):
         prompt: str = "",
         session_id: str = "",
         lightweight_chat: bool = False,
+        allow_web_search: bool = False,
+        allow_browser: bool = False,
+        extra_dirs: list[Path] | None = None,
+        image_paths: list[Path] | None = None,
     ) -> list[str]:
-        # Verified via `codex exec --help` and `~/.codex/config.toml`:
-        # `codex exec -m <MODEL> -c model_reasoning_effort="<effort>" --json -C <DIR> -s <SANDBOX> --ephemeral -`
-        sandbox = "read-only" if stage in {"plan", "cross_review", "chat"} else "workspace-write"
-        cmd = [
-            executable,
-            "exec",
-            "--json",
-            "-C",
-            str(project_dir),
-            "-s",
-            sandbox,
-            "--ephemeral",
-        ]
+        # Verified via `codex --help`, `codex exec --help`, and `codex --search exec --help`:
+        # - Top-level `--search` enables native Responses `web_search` (no per-call approval).
+        # - `-s danger-full-access` unlocks outbound network + browser launch/automation in chat.
+        # - `--add-dir <DIR>` grants access to uploaded session attachments.
+        # - `-i <FILE>` attaches uploaded images natively for multimodal vision.
+        if stage in {"plan", "cross_review"}:
+            sandbox = "read-only"
+        elif stage == "chat":
+            sandbox = "danger-full-access" if allow_browser else "read-only"
+        else:
+            sandbox = "danger-full-access" if allow_browser else "workspace-write"
+
+        cmd = [executable]
+        if allow_web_search:
+            cmd.append("--search")
+        cmd.extend(
+            [
+                "exec",
+                "--json",
+                "-C",
+                str(project_dir),
+                "-s",
+                sandbox,
+                "--ephemeral",
+            ]
+        )
+        if stage == "chat":
+            cmd.append("--skip-git-repo-check")
+        for d in (extra_dirs or []):
+            if d:
+                cmd.extend(["--add-dir", str(d)])
+        for img in (image_paths or []):
+            if img:
+                cmd.extend(["-i", str(img)])
         if model:
             cmd.extend(["-m", model])
         if effort in {"low", "medium", "high", "xhigh", "max", "ultra"}:
@@ -112,6 +137,10 @@ class CodexCLIAdapter(BaseCLIAdapter):
         effort_override: str = "",
         session_id: str = "",
         lightweight_chat: bool = False,
+        allow_web_search: bool = False,
+        allow_browser: bool = False,
+        extra_dirs: list[Path] | None = None,
+        image_paths: list[Path] | None = None,
     ) -> AdapterResult:
         res = super().invoke(
             stage=stage,
@@ -126,6 +155,10 @@ class CodexCLIAdapter(BaseCLIAdapter):
             effort_override=effort_override,
             session_id=session_id,
             lightweight_chat=lightweight_chat,
+            allow_web_search=allow_web_search,
+            allow_browser=allow_browser,
+            extra_dirs=extra_dirs,
+            image_paths=image_paths,
         )
         exe = self.resolve_binary()
         if not check_codex_hooks_support(exe):

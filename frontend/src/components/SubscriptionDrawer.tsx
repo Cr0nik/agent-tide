@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertCircle,
@@ -245,7 +245,7 @@ function QuotaWindowCard({
   );
 }
 
-export function SubscriptionDrawer({
+export const SubscriptionDrawer = memo(function SubscriptionDrawer({
   provider,
   activeMode,
   onClose,
@@ -300,7 +300,7 @@ export function SubscriptionDrawer({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          className="fixed inset-0 z-50 flex justify-end bg-abyss/75 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex justify-end bg-abyss/80"
           onClick={onClose}
         >
           <motion.aside
@@ -619,4 +619,4 @@ export function SubscriptionDrawer({
       )}
     </AnimatePresence>
   );
-}
+});

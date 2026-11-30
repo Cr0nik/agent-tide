@@ -18,6 +18,7 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/backups/
+data/attachments/
 data/chat_sandbox/
 data/tools/
 data/rail_order.json
