@@ -7,7 +7,7 @@ from typing import Any
 
 from backend.orchestrator.customizations import inspect_git_branches
 from backend.orchestrator.engine import OrchestratorEngine
-from backend.paths import get_repo_root
+from backend.paths import get_data_dir, get_repo_root
 
 
 class ChatService:
@@ -16,6 +16,11 @@ class ChatService:
     def __init__(self, engine: OrchestratorEngine) -> None:
         self.engine = engine
         self.store = engine.store
+
+    def _get_lightweight_chat_cwd(self) -> Path:
+        sandbox = get_data_dir() / "chat_sandbox"
+        sandbox.mkdir(parents=True, exist_ok=True)
+        return sandbox
 
     def get_snapshot(self, thread_id: str) -> dict[str, Any] | None:
         snap = self.store.get_chat_snapshot(thread_id)
@@ -42,7 +47,11 @@ class ChatService:
         use_dry = settings["dry_run"] if dry_run is None else dry_run
 
         adapter = self.engine.adapters.get(provider) or self.engine.adapters["gemini"]
-        default_model, default_effort = adapter.resolve_profile(settings["mode"], "planner")
+        # Use lighter executor tier by default for casual normal chats (saves thinking tokens);
+        # Orchestrator mode uses the configured planner/executor profile automatically.
+        default_role = "planner" if (orchestrator_enabled or kind == "project_branch") else "executor"
+        default_mode = settings["mode"] if (orchestrator_enabled or kind == "project_branch") else "eco"
+        default_model, default_effort = adapter.resolve_profile(default_mode, default_role)
         resolved_model = model or default_model
         resolved_effort = effort or default_effort
 
@@ -176,26 +185,39 @@ class ChatService:
             )
             return self.get_snapshot(thread_id)  # type: ignore[return-value]
 
-        # ---- Branch B: Direct Conversation Mode ----
-        history = self.store.list_chat_messages(thread_id)[-8:]
-        ctx_header = ""
-        if thread["kind"] == "project_branch" and thread["project_dir"]:
+        # ---- Branch B: Direct Conversation Mode (NO /plan mode; reuse CLI session for prompt cache) ----
+        is_normal_chat = thread["kind"] == "normal"
+        prev_session_id = (thread.get("cli_session_id") or "") if thread["provider"] == use_provider else ""
+
+        if prev_session_id:
+            # Continuing existing CLI session -> send ONLY the new message (hits prompt cache!)
+            prompt = content
+        elif is_normal_chat:
+            # Cold normal chat: keep prompt ultra-lean (zero coding/repo bloat)
+            prompt = content
+        else:
+            history = self.store.list_chat_messages(thread_id)[-6:]
             ctx_header = (
                 f"[Projeto: {Path(thread['project_dir']).name} | "
                 f"Branch: {thread['branch_name'] or 'main'}]\n"
+                if thread["project_dir"]
+                else ""
             )
-        transcript = "\n".join(
-            f"{'Usuário' if m['role'] == 'user' else 'Assistente'}: {m['content']}"
-            for m in history
-        )
-        prompt = (
-            f"{ctx_header}"
-            "Responda de forma concisa, crítica e sem inventar fatos ou símbolos não verificados "
-            "(marque com `[NÃO VERIFICADO]` o que não foi inspecionado).\n\n"
-            f"{transcript}\n\nAssistente:"
-        )
+            if len(history) <= 1:
+                prompt = f"{ctx_header}{content}"
+            else:
+                transcript = "\n".join(
+                    f"{'Usuário' if m['role'] == 'user' else 'Assistente'}: {m['content']}"
+                    for m in history
+                )
+                prompt = f"{ctx_header}{transcript}"
 
-        usage_tokens = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        usage_tokens = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "total_tokens": 0,
+        }
         if use_dry:
             scope = (
                 f"na branch `{thread['branch_name'] or 'main'}` de `{Path(thread['project_dir']).name}`"
@@ -203,44 +225,53 @@ class ChatService:
                 else "em conversa direta"
             )
             reply_text = (
-                f"**[Simulação · {adapter.config.get('display_name', use_provider)} · `{use_model}` · `{use_effort}`]**\n\n"
+                f"[Simulação · {adapter.config.get('display_name', use_provider)} · {use_model} · {use_effort}]\n\n"
                 f"Recebi sua mensagem {scope}:\n> {content[:240]}\n\n"
-                "- Para tarefas multi-etapas com **Crítica & Premissas**, **Checkpoints** e **Failover automático**, "
-                "basta ativar o switch **Orquestrador** na barra de mensagem abaixo.\n"
-                "- Para enviar ao CLI autenticado via assinatura OAuth, clique em **Simulação → OAuth Real** na barra abaixo."
+                "- Para tarefas multi-etapas com Crítica & Premissas, Checkpoints e Failover automático, "
+                "ative o switch Orquestrador na barra abaixo.\n"
+                "- Para enviar ao CLI autenticado via assinatura OAuth, alterne Simulação → OAuth Real."
             )
             reply_meta = {"dry_run": True}
         else:
             work_dir = (
-                Path(thread["project_dir"])
-                if thread["project_dir"] and Path(thread["project_dir"]).exists()
-                else get_repo_root()
+                self._get_lightweight_chat_cwd()
+                if is_normal_chat
+                else (
+                    Path(thread["project_dir"])
+                    if thread["project_dir"] and Path(thread["project_dir"]).exists()
+                    else get_repo_root()
+                )
             )
             res = adapter.invoke(
                 stage="chat",
                 prompt=prompt,
-                model_tier="planner",
+                model_tier="executor_eco" if is_normal_chat else "planner",
                 project_dir=work_dir,
                 run_id=thread_id,
                 db_path=self.store.db_path,
                 model_override=use_model,
                 effort_override=use_effort,
+                session_id=prev_session_id,
+                lightweight_chat=is_normal_chat,
                 timeout=180,
             )
             usage_tokens = res.usage or usage_tokens
+            if res.session_id:
+                self.store.update_chat_thread(thread_id, cli_session_id=res.session_id)
+
             if res.rate_limited:
                 self.engine.cooldown.trigger_cooldown(use_provider, res.rate_limit_reason)
                 reply_text = (
-                    f"⚠️ **Limite de cota atingido em `{use_provider}` (`{use_model}`):** {res.rate_limit_reason}\n\n"
+                    f"⚠️ Limite de cota atingido em {use_provider} ({use_model}): {res.rate_limit_reason}\n\n"
                     "Assinatura colocada em cooldown de 5h. Troque o provedor na barra abaixo para continuar sem perder o histórico."
                 )
                 reply_meta = {"rate_limited": True}
             elif not res.ok:
-                reply_text = f"⚠️ **Erro ao executar `{use_provider}` (`{use_model}` / `{use_effort}`):**\n```\n{res.error_summary}\n```"
+                reply_text = f"⚠️ Erro ao executar {use_provider} ({use_model} / {use_effort}):\n{res.error_summary}"
                 reply_meta = {"error": True}
             else:
                 reply_text = res.output_text or "(sem saída textual)"
-                reply_meta = {"dry_run": False, "exit_code": res.exit_code}
+                reply_meta = {"dry_run": False, "exit_code": res.exit_code, "usage": usage_tokens}
 
         self.store.record_usage(
             provider=use_provider,
@@ -249,6 +280,7 @@ class ChatService:
             kind="chat",
             input_tokens=usage_tokens.get("input_tokens", 0),
             output_tokens=usage_tokens.get("output_tokens", 0),
+            cache_read_tokens=usage_tokens.get("cache_read_tokens", 0),
             total_tokens=usage_tokens.get("total_tokens", 0),
             dry_run=bool(use_dry),
         )

@@ -103,21 +103,31 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         project_dir: Path,
         effort: str = "",
         prompt: str = "",
+        session_id: str = "",
+        lightweight_chat: bool = False,
     ) -> list[str]:
         mapped_model = self._map_model_for_binary(executable, model)
 
         if self._is_agy_binary(executable):
-            # Verified via `agy.exe --help` & `agy.exe models`:
-            # --model <id>, --effort <low|medium|high|xhigh|max>, --mode <plan|accept-edits|auto>,
-            # --output-format json, --print=<prompt>
-            ag_mode = "plan" if stage in {"plan", "cross_review", "chat"} else "accept-edits"
+            # Verified via `agy.exe --help` & live tests:
+            # - ONLY pass `--mode plan` during Orchestrator `plan` / `cross_review` stages!
+            # - For normal `chat`, omit `--mode plan` and pass `--disable-slash-commands` so it
+            #   behaves as a normal chat (never forcing `/plan` workflow) and reuse `--conversation`
+            #   across turns for ~70-85% prompt cache reuse.
             cmd = [
                 executable,
                 "--output-format",
                 "json",
-                "--mode",
-                ag_mode,
             ]
+            if stage in {"plan", "cross_review"}:
+                cmd.extend(["--mode", "plan"])
+            elif stage == "execute":
+                cmd.extend(["--mode", "accept-edits"])
+            else:
+                # Normal direct chat: never force /plan mode
+                cmd.append("--disable-slash-commands")
+                if session_id:
+                    cmd.extend(["--conversation", session_id])
             if mapped_model:
                 cmd.extend(["--model", mapped_model])
             if effort in {"low", "medium", "high", "xhigh", "max"}:
@@ -127,7 +137,11 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             return cmd
 
         # Fallback: `@google/gemini-cli` (`gemini.cmd`) using stdin prompt
-        approval = "plan" if stage in {"plan", "cross_review", "chat"} else "auto_edit"
+        approval = (
+            "plan"
+            if stage in {"plan", "cross_review"}
+            else ("auto_edit" if stage == "execute" else "default")
+        )
         cmd = [
             executable,
             "-p",

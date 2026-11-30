@@ -62,6 +62,18 @@ class StateStore:
                 conn.execute(
                     "ALTER TABLE chat_threads ADD COLUMN orchestrator_enabled INTEGER NOT NULL DEFAULT 0"
                 )
+            if "cli_session_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN cli_session_id TEXT DEFAULT ''"
+                )
+            ucols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(usage_logs)").fetchall()
+            }
+            if "cache_read_tokens" not in ucols:
+                conn.execute(
+                    "ALTER TABLE usage_logs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0"
+                )
 
     def get_journal_mode(self) -> str:
         with self.connect() as conn:
@@ -542,6 +554,7 @@ class StateStore:
             "effort",
             "dry_run",
             "orchestrator_enabled",
+            "cli_session_id",
             "linked_run_id",
             "pinned",
         }
@@ -645,6 +658,7 @@ class StateStore:
         kind: str = "chat",
         input_tokens: int = 0,
         output_tokens: int = 0,
+        cache_read_tokens: int = 0,
         total_tokens: int = 0,
         dry_run: bool = False,
     ) -> dict[str, Any]:
@@ -655,8 +669,8 @@ class StateStore:
                 """
                 INSERT INTO usage_logs (
                     provider, model, effort, kind, input_tokens, output_tokens,
-                    total_tokens, dry_run, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cache_read_tokens, total_tokens, dry_run, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     provider,
@@ -665,6 +679,7 @@ class StateStore:
                     kind,
                     int(input_tokens),
                     int(output_tokens),
+                    int(cache_read_tokens),
                     int(tot),
                     1 if dry_run else 0,
                     now,
@@ -682,7 +697,9 @@ class StateStore:
         with self.connect() as conn:
             r5 = conn.execute(
                 """
-                SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tokens
+                SELECT COUNT(*) AS calls,
+                       COALESCE(SUM(total_tokens), 0) AS tokens,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cache_tokens
                 FROM usage_logs
                 WHERE provider = ? AND dry_run = 0 AND created_at >= ?
                 """,
@@ -690,7 +707,9 @@ class StateStore:
             ).fetchone()
             r7 = conn.execute(
                 """
-                SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tokens
+                SELECT COUNT(*) AS calls,
+                       COALESCE(SUM(total_tokens), 0) AS tokens,
+                       COALESCE(SUM(cache_read_tokens), 0) AS cache_tokens
                 FROM usage_logs
                 WHERE provider = ? AND dry_run = 0 AND created_at >= ?
                 """,
@@ -712,8 +731,10 @@ class StateStore:
         return {
             "window_5h_calls": int(r5["calls"]) if r5 else 0,
             "window_5h_tokens": int(r5["tokens"]) if r5 else 0,
+            "window_5h_cache_tokens": int(r5["cache_tokens"]) if r5 else 0,
             "window_7d_calls": int(r7["calls"]) if r7 else 0,
             "window_7d_tokens": int(r7["tokens"]) if r7 else 0,
+            "window_7d_cache_tokens": int(r7["cache_tokens"]) if r7 else 0,
             "window_5h_sim_calls": int(sim5["calls"]) if sim5 else 0,
             "last_model": last_row["model"] if last_row else "",
             "last_used_at": last_row["created_at"] if last_row else None,

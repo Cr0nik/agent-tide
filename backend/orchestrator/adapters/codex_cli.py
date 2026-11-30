@@ -52,6 +52,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
         project_dir: Path,
         effort: str = "",
         prompt: str = "",
+        session_id: str = "",
+        lightweight_chat: bool = False,
     ) -> list[str]:
         # Verified via `codex exec --help` and `~/.codex/config.toml`:
         # `codex exec -m <MODEL> -c model_reasoning_effort="<effort>" --json -C <DIR> -s <SANDBOX> --ephemeral -`
@@ -108,6 +110,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
         timeout: int = 300,
         model_override: str = "",
         effort_override: str = "",
+        session_id: str = "",
+        lightweight_chat: bool = False,
     ) -> AdapterResult:
         res = super().invoke(
             stage=stage,
@@ -120,6 +124,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
             timeout=timeout,
             model_override=model_override,
             effort_override=effort_override,
+            session_id=session_id,
+            lightweight_chat=lightweight_chat,
         )
         exe = self.resolve_binary()
         if not check_codex_hooks_support(exe):

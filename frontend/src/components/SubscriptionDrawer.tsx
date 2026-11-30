@@ -156,7 +156,12 @@ export function SubscriptionDrawer({
                     <span className="text-xs font-normal text-slate-400">chamadas</span>
                   </div>
                   <div className="font-mono text-[10px] text-tide-light mt-0.5">
-                    {formatTokens(provider.usage?.window_5h_tokens ?? 0)} tokens reais
+                    {formatTokens(provider.usage?.window_5h_tokens ?? 0)} tokens
+                    {(provider.usage?.window_5h_cache_tokens ?? 0) > 0 && (
+                      <span className="text-tide-ready">
+                        {" "}· {formatTokens(provider.usage?.window_5h_cache_tokens ?? 0)} cache
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="rounded-xl bg-abyss/80 border border-tide-light/10 p-3">
@@ -168,14 +173,20 @@ export function SubscriptionDrawer({
                     <span className="text-xs font-normal text-slate-400">chamadas</span>
                   </div>
                   <div className="font-mono text-[10px] text-slate-400 mt-0.5">
-                    {formatTokens(provider.usage?.window_7d_tokens ?? 0)} tokens reais
+                    {formatTokens(provider.usage?.window_7d_tokens ?? 0)} tokens
+                    {(provider.usage?.window_7d_cache_tokens ?? 0) > 0 && (
+                      <span className="text-tide-ready">
+                        {" "}· {formatTokens(provider.usage?.window_7d_cache_tokens ?? 0)} cache
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
 
               <p className="text-[10px] text-slate-500 leading-relaxed">
-                CLIs consumer não expõem % oficial da assinatura via API. O Agent Tide contabiliza
-                chamadas/tokens reais locais e controla automaticamente a janela de 5h ao receber 429.
+                CLIs agênticos (como `agy`) carregam ~11k tokens fixos de prompt/MCP no 1º turno;
+                nos turnos seguintes da mesma conversa o Agent Tide reutiliza a sessão para aproveitar
+                cache de prompt (~70–85% reaproveitado).
               </p>
             </div>
 

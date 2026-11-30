@@ -422,6 +422,7 @@ class OrchestratorEngine:
                 kind="plan",
                 input_tokens=res.usage.get("input_tokens", 0),
                 output_tokens=res.usage.get("output_tokens", 0),
+                cache_read_tokens=res.usage.get("cache_read_tokens", 0),
                 total_tokens=res.usage.get("total_tokens", 0),
                 dry_run=dry_run,
             )
@@ -902,6 +903,7 @@ class OrchestratorEngine:
                 kind="checkpoint",
                 input_tokens=res.usage.get("input_tokens", 0),
                 output_tokens=res.usage.get("output_tokens", 0),
+                cache_read_tokens=res.usage.get("cache_read_tokens", 0),
                 total_tokens=res.usage.get("total_tokens", 0),
                 dry_run=dry_run,
             )

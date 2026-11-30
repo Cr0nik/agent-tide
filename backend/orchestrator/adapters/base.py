@@ -153,6 +153,7 @@ class AdapterResult:
     files_changed: list[str] = field(default_factory=list)
     dirty_partial_file: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
+    session_id: str = ""
 
 
 class BaseCLIAdapter(ABC):
@@ -208,6 +209,8 @@ class BaseCLIAdapter(ABC):
         project_dir: Path,
         effort: str = "",
         prompt: str = "",
+        session_id: str = "",
+        lightweight_chat: bool = False,
     ) -> list[str]:
         """Build argument list for subprocess.run(..., shell=False)."""
 
@@ -217,8 +220,26 @@ class BaseCLIAdapter(ABC):
     def parse_output(self, stdout: str, stderr: str) -> str:
         return stdout.strip() or stderr.strip()
 
+    def extract_session_id(self, stdout: str) -> str:
+        import json as _json
+
+        raw = (stdout or "").strip()
+        for line in reversed(raw.splitlines()):
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                data = _json.loads(s)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                sid = data.get("conversation_id") or data.get("session_id") or ""
+                if sid:
+                    return str(sid)
+        return ""
+
     def extract_usage(self, stdout: str) -> dict[str, int]:
-        """Parse real token usage from CLI JSON output when reported (0 if absent)."""
+        """Parse real token usage (including prompt cache hits) from CLI JSON output."""
         import json as _json
 
         raw = (stdout or "").strip()
@@ -238,9 +259,15 @@ class BaseCLIAdapter(ABC):
             if isinstance(u, dict):
                 inp = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
                 out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
+                cache = int(u.get("cache_read_tokens") or u.get("cache_read_input_tokens") or 0)
                 tot = int(u.get("total_tokens") or (inp + out))
                 if tot > 0 or inp > 0 or out > 0:
-                    return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
+                    return {
+                        "input_tokens": inp,
+                        "output_tokens": out,
+                        "cache_read_tokens": cache,
+                        "total_tokens": tot,
+                    }
         return {}
 
     def economy_checklist(self) -> dict[str, str]:
@@ -295,6 +322,8 @@ class BaseCLIAdapter(ABC):
         timeout: int = 300,
         model_override: str = "",
         effort_override: str = "",
+        session_id: str = "",
+        lightweight_chat: bool = False,
     ) -> AdapterResult:
         exe = self.resolve_binary()
         model = model_override or self.get_model(model_tier)
@@ -316,6 +345,8 @@ class BaseCLIAdapter(ABC):
             project_dir=project_dir,
             effort=effort,
             prompt=prompt,
+            session_id=session_id,
+            lightweight_chat=lightweight_chat,
         )
         env = build_sanitized_env(run_id=run_id, db_path=db_path)
         stdin_payload = prompt if self.uses_stdin_prompt(exe) else None
@@ -385,4 +416,5 @@ class BaseCLIAdapter(ABC):
             exit_code=proc.returncode,
             error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {proc.returncode}"),
             usage=self.extract_usage(raw_out),
+            session_id=self.extract_session_id(raw_out),
         )

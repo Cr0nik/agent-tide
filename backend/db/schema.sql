@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     effort TEXT NOT NULL DEFAULT '',
     dry_run INTEGER NOT NULL DEFAULT 1,
     orchestrator_enabled INTEGER NOT NULL DEFAULT 0,
+    cli_session_id TEXT DEFAULT '',
     linked_run_id TEXT DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     kind TEXT NOT NULL DEFAULT 'chat',            -- chat | plan | cross_review | checkpoint
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     total_tokens INTEGER NOT NULL DEFAULT 0,
     dry_run INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL

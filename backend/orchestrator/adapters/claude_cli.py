@@ -51,21 +51,28 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         project_dir: Path,
         effort: str = "",
         prompt: str = "",
+        session_id: str = "",
+        lightweight_chat: bool = False,
     ) -> list[str]:
         # Verified via `claude --help`:
-        # -p, --model <fable|opus|sonnet|haiku>, --effort <low|medium|high|xhigh|max>,
-        # --output-format json, --permission-mode, --no-session-persistence.
-        # Prompt is fed through stdin to avoid Windows 8191-char .cmd limit.
-        perm_mode = "plan" if stage in {"plan", "cross_review", "chat"} else "acceptEdits"
+        # - ONLY use `--permission-mode plan` for Orchestrator `plan`/`cross_review`!
+        # - For normal non-project chat (`lightweight_chat=True`), pass `--tools ""` to avoid
+        #   loading heavy coding-tool schemas on casual conversation turns.
         cmd = [
             executable,
             "-p",
             "--output-format",
             "json",
-            "--permission-mode",
-            perm_mode,
-            "--no-session-persistence",
         ]
+        if stage in {"plan", "cross_review"}:
+            cmd.extend(["--permission-mode", "plan", "--no-session-persistence"])
+        elif stage == "execute":
+            cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
+        else:
+            if lightweight_chat:
+                cmd.extend(["--tools", "", "--disable-slash-commands"])
+            if session_id:
+                cmd.extend(["--resume", session_id])
         if model:
             cmd.extend(["--model", model])
         if effort in {"low", "medium", "high", "xhigh", "max"}:

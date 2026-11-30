@@ -54,6 +54,34 @@ def test_verified_power_profiles_and_effort_flags(tmp_path: Path) -> None:
     assert "--model" in cl_cmd and "opus" in cl_cmd
     assert "--effort" in cl_cmd and "high" in cl_cmd
 
+    # Verify normal chat NEVER forces `--mode plan` / `--permission-mode plan`
+    agy_chat_cmd = engine.adapters["gemini"].build_command(
+        executable="agy.exe",
+        stage="chat",
+        model="gemini-3.8-flash-medium",
+        effort="medium",
+        project_dir=tmp_path,
+        prompt="oi",
+        session_id="conv-abc",
+        lightweight_chat=True,
+    )
+    assert "--mode" not in agy_chat_cmd
+    assert "--disable-slash-commands" in agy_chat_cmd
+    assert "--conversation" in agy_chat_cmd and "conv-abc" in agy_chat_cmd
+
+    cl_chat_cmd = engine.adapters["claude"].build_command(
+        executable="claude.cmd",
+        stage="chat",
+        model="sonnet",
+        effort="medium",
+        project_dir=tmp_path,
+        session_id="sess-123",
+        lightweight_chat=True,
+    )
+    assert "plan" not in cl_chat_cmd
+    assert "--tools" in cl_chat_cmd and "" in cl_chat_cmd
+    assert "--resume" in cl_chat_cmd and "sess-123" in cl_chat_cmd
+
     # 3. ChatGPT / Codex: GPT-5.6 Terra XHigh planner + GPT-Reserve High executor
     x_plan = engine.adapters["codex"].resolve_profile("power", "planner")
     x_exec = engine.adapters["codex"].resolve_profile("power", "executor")
