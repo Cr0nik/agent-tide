@@ -248,3 +248,12 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     )
     assert pl_msg.status_code == 200
     assert "Modo Plan" in pl_msg.json()["messages"][1]["content"]
+
+    # 6. Jarvis voice presets & speech text sanitizer
+    from backend.orchestrator.voice import clean_text_for_speech
+
+    vp = client.get("/api/voice/presets")
+    assert vp.status_code == 200
+    assert any(p["id"] == "jarvis_pt" for p in vp.json()["presets"])
+    cleaned = clean_text_for_speech("**Jarvis** pronto: `ok` ```print(1)```")
+    assert "**" not in cleaned and "```" not in cleaned and "Jarvis" in cleaned

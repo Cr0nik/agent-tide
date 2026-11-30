@@ -120,6 +120,11 @@ class CreateWorktreeRequest(BaseModel):
     branch_name: str = Field(..., min_length=1)
 
 
+class VoiceTTSRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    preset_id: str = Field(default="jarvis_pt")
+
+
 class OrchestratorSettingsRequest(BaseModel):
     mode: str | None = Field(default=None, pattern="^(eco|standard|power)$")
     cross_review: bool | None = None

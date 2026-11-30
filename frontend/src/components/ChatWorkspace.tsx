@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
+  AudioLines,
   GitBranch,
+  Loader2,
+  Mic,
+  MicOff,
   Send,
   Settings2,
   Sparkles,
   User,
-  Waves,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import type {
   BranchInfo,
@@ -16,8 +21,16 @@ import type {
   ProjectItem,
   ProviderInfo,
 } from "../types";
+import {
+  getSpeechRecognitionCtor,
+  playJarvisSpeech,
+  type SpeechPlaybackHandle,
+  type SpeechRecognitionLike,
+} from "../voice";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
+import { JarvisCallOverlay } from "./JarvisCallOverlay";
+import { JarvisOrbCanvas } from "./JarvisOrbCanvas";
 import { SelectMenu } from "./ui/SelectMenu";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
 import { Tooltip } from "./ui/Tooltip";
@@ -33,7 +46,7 @@ interface ChatWorkspaceProps {
   sseConnected: boolean;
   diffSummary: GitDiffSummary | null;
   busy: boolean;
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string) => Promise<string | null>;
   onUpdateThread: (patch: {
     kind?: "normal" | "project_branch";
     project_dir?: string;
@@ -110,7 +123,19 @@ export function ChatWorkspace({
   onRefreshDiff,
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState("");
+  const [pendingUserText, setPendingUserText] = useState<string | null>(null);
+  const [thinkingElapsed, setThinkingElapsed] = useState(0);
+
+  // Voice & Dictation state
+  const [dictating, setDictating] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
+  const [callOpen, setCallOpen] = useState(false);
+  const [voicePresetId, setVoicePresetId] = useState("jarvis_pt");
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+
   const endRef = useRef<HTMLDivElement | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const playbackRef = useRef<SpeechPlaybackHandle | null>(null);
   const { thread, messages, linked_run } = snapshot;
 
   const currentProvider =
@@ -123,19 +148,122 @@ export function ChatWorkspace({
     "xhigh",
     "max",
   ];
-
   const activeProfile = currentProvider?.profiles?.[orchestratorSettings.mode];
+
+  // Live elapsed counter while Jarvis is processing
+  useEffect(() => {
+    if (!busy && !pendingUserText) {
+      setThinkingElapsed(0);
+      return;
+    }
+    const started = Date.now();
+    const id = setInterval(() => {
+      setThinkingElapsed((Date.now() - started) / 1000);
+    }, 100);
+    return () => clearInterval(id);
+  }, [busy, pendingUserText]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, linked_run?.run.status, linked_run?.checkpoints.length]);
+  }, [messages.length, pendingUserText, busy, linked_run?.run.status, linked_run?.checkpoints.length]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      playbackRef.current?.stop();
+    };
+  }, []);
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = draft.trim();
     if (!text || busy) return;
+    if (dictating) stopDictation();
     setDraft("");
-    await onSendMessage(text);
+    setPendingUserText(text);
+    try {
+      await onSendMessage(text);
+    } finally {
+      setPendingUserText(null);
+    }
+  };
+
+  const stopDictation = () => {
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    setDictating(false);
+  };
+
+  const handleToggleDictation = () => {
+    setDictationError(null);
+    if (dictating) {
+      stopDictation();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setDictationError("Ditado por voz não suportado neste navegador.");
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = voicePresetId === "jarvis_en" ? "en-GB" : "pt-BR";
+    rec.continuous = true;
+    rec.interimResults = true;
+    const baseDraft = draft ? `${draft.trimEnd()} ` : "";
+
+    rec.onresult = (ev) => {
+      let spoken = "";
+      for (let i = 0; i < ev.results.length; i++) {
+        spoken += ev.results[i][0]?.transcript ?? "";
+      }
+      setDraft((baseDraft + spoken).trimStart());
+    };
+    rec.onerror = (ev) => {
+      if (ev.error === "not-allowed") {
+        setDictationError("Permissão de microfone negada no navegador.");
+      }
+      setDictating(false);
+      recognitionRef.current = null;
+    };
+    rec.onend = () => {
+      setDictating(false);
+      recognitionRef.current = null;
+    };
+    recognitionRef.current = rec;
+    setDictating(true);
+    try {
+      rec.start();
+    } catch {
+      setDictating(false);
+    }
+  };
+
+  const handleSpeakMessage = async (msgId: string, content: string) => {
+    if (speakingMsgId === msgId) {
+      playbackRef.current?.stop();
+      playbackRef.current = null;
+      setSpeakingMsgId(null);
+      return;
+    }
+    playbackRef.current?.stop();
+    setSpeakingMsgId(msgId);
+    playbackRef.current = await playJarvisSpeech(content, {
+      presetId: voicePresetId,
+      onEnd: () => {
+        setSpeakingMsgId(null);
+        playbackRef.current = null;
+      },
+    });
   };
 
   const handleProviderChange = async (nextProvId: string) => {
@@ -161,6 +289,14 @@ export function ChatWorkspace({
       plan_mode: next ? false : thread.plan_mode,
     });
   };
+
+  const thinkingLabel = thread.orchestrator_enabled
+    ? "Jarvis está planejando e validando premissas..."
+    : thread.plan_mode
+    ? "Jarvis está analisando em modo Plan..."
+    : "Jarvis está pensando...";
+
+  const showEmptyHero = messages.length === 0 && !linked_run && !pendingUserText;
 
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col">
@@ -218,33 +354,38 @@ export function ChatWorkspace({
       {/* Main Centered Conversation Canvas */}
       <div className="flex-1 overflow-y-auto px-6 py-8">
         <div className="mx-auto max-w-3xl space-y-6">
-          {messages.length === 0 && !linked_run ? (
+          {showEmptyHero ? (
             <motion.div
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               transition={CALM_SPRING}
-              className="pt-12 text-center space-y-7"
+              className="pt-8 text-center space-y-6"
             >
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-tide-action/15 border border-tide-light/20 text-tide-light shadow-tideGlow">
-                <Waves className="h-6 w-6" />
+              <div className="mx-auto flex justify-center">
+                <JarvisOrbCanvas
+                  state="idle"
+                  audioLevel={0.08}
+                  size={112}
+                  onClick={() => setCallOpen(true)}
+                />
               </div>
 
               <div className="space-y-2">
                 <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
                   {thread.orchestrator_enabled
-                    ? "Modo Orquestrador ativo"
+                    ? "Jarvis · Modo Orquestrador"
                     : thread.plan_mode
-                    ? "Modo Plan (somente leitura)"
+                    ? "Jarvis · Modo Plan"
                     : thread.project_dir
-                    ? `Pronto em ${thread.project_dir.split(/[\\/]/).pop()} (${thread.branch_name || "main"})`
-                    : "Como posso ajudar hoje?"}
+                    ? `Jarvis pronto em ${thread.project_dir.split(/[\\/]/).pop()}`
+                    : "Jarvis online. Como posso ajudar?"}
                 </h2>
                 <p className="text-sm text-slate-400">
                   {thread.orchestrator_enabled
                     ? `Perfil ${orchestratorSettings.mode === "power" ? "Máximo" : orchestratorSettings.mode} · Crítica & Premissas, Checkpoints e Failover automático.`
                     : thread.plan_mode
-                    ? "O agente analisa e planeja sem editar arquivos até você decidir executar."
-                    : `Conversa direta com ${currentProvider?.display_name ?? thread.provider} · ${thread.model} (${thread.effort || "medium"}) · Zero API key.`}
+                    ? "Planejamento somente leitura antes de editar arquivos."
+                    : `Toque na esfera acima ou no ícone de ligação para falar em tempo real · ${currentProvider?.display_name ?? thread.provider} (${thread.model}).`}
                 </p>
               </div>
 
@@ -270,6 +411,7 @@ export function ChatWorkspace({
             <>
               {messages.map((m) => {
                 const isUser = m.role === "user";
+                const isSpeakingThis = speakingMsgId === m.id;
                 return (
                   <motion.div
                     key={m.id}
@@ -279,8 +421,8 @@ export function ChatWorkspace({
                     className={`flex gap-3.5 ${isUser ? "justify-end" : "justify-start"}`}
                   >
                     {!isUser && (
-                      <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-tide-action/15 border border-tide-light/20 text-tide-light">
-                        <Waves className="h-4 w-4" />
+                      <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-tide-ready/30 bg-tide-action/10 shadow-[0_0_14px_rgba(94,234,212,0.22)]">
+                        <span className="h-2.5 w-2.5 rounded-full bg-tide-ready shadow-[0_0_8px_#5EEAD4]" />
                       </div>
                     )}
 
@@ -291,14 +433,48 @@ export function ChatWorkspace({
                           : "tide-panel text-slate-200"
                       }`}
                     >
+                      {/* Top: Jarvis Name */}
                       {!isUser && (
-                        <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
-                          <span className="text-tide-light">{m.provider}</span>
-                          {m.model && <span>· {m.model}</span>}
-                          {m.effort && <span>· {m.effort}</span>}
+                        <div className="mb-1.5 flex items-center justify-between gap-3">
+                          <span className="text-xs font-semibold tracking-wide text-tide-glacial">
+                            Jarvis
+                          </span>
                         </div>
                       )}
+
+                      {/* Body */}
                       <div className="whitespace-pre-wrap break-words">{m.content}</div>
+
+                      {/* Bottom Footer: Model & Provider metadata + Replay Jarvis voice */}
+                      {!isUser && (
+                        <div className="mt-2.5 flex items-center justify-between gap-4 border-t border-tide-light/10 pt-2">
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {m.provider}
+                            {m.model ? ` · ${m.model}` : ""}
+                            {m.effort ? ` · ${m.effort}` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleSpeakMessage(m.id, m.content)}
+                            className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] transition-colors ${
+                              isSpeakingThis
+                                ? "bg-tide-ready/15 text-tide-ready"
+                                : "text-slate-500 hover:bg-elevated hover:text-tide-light"
+                            }`}
+                            title={isSpeakingThis ? "Parar leitura" : "Ouvir na voz do Jarvis"}
+                          >
+                            {isSpeakingThis ? (
+                              <>
+                                <VolumeX className="h-3 w-3" /> Parar
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="h-3 w-3" /> Ouvir
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {isUser && (
@@ -309,6 +485,77 @@ export function ChatWorkspace({
                   </motion.div>
                 );
               })}
+
+              {/* Optimistic User Bubble while awaiting response */}
+              <AnimatePresence>
+                {pendingUserText && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0 }}
+                    transition={CALM_SPRING}
+                    className="flex justify-end gap-3.5"
+                  >
+                    <div className="max-w-[84%] rounded-2xl bg-elevated border border-tide-light/18 px-4 py-3 text-[13.5px] leading-relaxed text-slate-100">
+                      <div className="whitespace-pre-wrap break-words">{pendingUserText}</div>
+                    </div>
+                    <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-elevated border border-tide-light/12 text-slate-300">
+                      <User className="h-4 w-4" />
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {/* Alive Fluid Jarvis Loading Indicator (never looks frozen!) */}
+              <AnimatePresence>
+                {(busy || pendingUserText) && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={CALM_SPRING}
+                    className="flex items-start gap-3.5"
+                    aria-live="polite"
+                  >
+                    <div className="shrink-0 -ml-0.5">
+                      <JarvisOrbCanvas state="thinking" audioLevel={0.45} size={38} />
+                    </div>
+                    <div className="tide-panel min-w-[260px] max-w-md rounded-2xl px-4 py-3 space-y-2.5 border-tide-action/25 shadow-tideGlow">
+                      <div className="flex items-center justify-between gap-4">
+                        <span className="text-xs font-semibold tracking-wide text-tide-glacial">
+                          Jarvis
+                        </span>
+                        <span className="font-mono text-[10px] text-tide-light">
+                          {thinkingElapsed.toFixed(1)}s
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs text-slate-300">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-tide-ready" />
+                        <span>{thinkingLabel}</span>
+                      </div>
+                      {/* Smooth fluid shimmer loading wave */}
+                      <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-abyss">
+                        <motion.div
+                          className="absolute inset-y-0 w-1/2 rounded-full"
+                          style={{
+                            background:
+                              "linear-gradient(90deg, transparent, #38BDF8, #5EEAD4, transparent)",
+                          }}
+                          animate={{ x: ["-100%", "220%"] }}
+                          transition={{
+                            duration: 1.4,
+                            repeat: Infinity,
+                            ease: "easeInOut",
+                          }}
+                        />
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-500">
+                        {thread.provider} · {thread.model} · {thread.effort || "medium"}
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               {linked_run && (
                 <InlineOrchestratorCard
@@ -329,12 +576,20 @@ export function ChatWorkspace({
         </div>
       </div>
 
-      {/* Bottom Floating Composer + Project/Branch Bar (Exact Image 3 bottom bar!) */}
+      {/* Bottom Floating Composer + Project/Branch Bar */}
       <div className="px-6 pb-4 pt-2">
+        {dictationError && (
+          <div className="mx-auto mb-2 max-w-3xl text-center text-[11px] text-tide-amber">
+            {dictationError}
+          </div>
+        )}
+
         <form
           onSubmit={(e) => void handleSubmit(e)}
           className={`mx-auto max-w-3xl rounded-2xl border bg-[#0C1523]/95 backdrop-blur-xl shadow-[0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-all ${
-            thread.orchestrator_enabled
+            dictating
+              ? "border-tide-ready/60 shadow-[0_0_28px_-4px_rgba(94,234,212,0.4)]"
+              : thread.orchestrator_enabled
               ? "border-tide-action/45 shadow-tideGlow"
               : thread.plan_mode
               ? "border-tide-amber/40 shadow-amberGlow"
@@ -353,11 +608,13 @@ export function ChatWorkspace({
                 }
               }}
               placeholder={
-                thread.orchestrator_enabled
-                  ? "Descreva a tarefa — o Orquestrador vai planejar com Crítica & Premissas e Checkpoints..."
+                dictating
+                  ? "Ouvindo seu microfone... fale naturalmente e pressione Enter para enviar."
+                  : thread.orchestrator_enabled
+                  ? "Descreva a tarefa — o Jarvis vai planejar com Crítica & Premissas e Checkpoints..."
                   : thread.plan_mode
-                  ? "Descreva o que deseja planejar em modo somente leitura (/plan)..."
-                  : "Envie uma mensagem (Enter envia, Shift+Enter quebra linha)..."
+                  ? "Descreva o que o Jarvis deve planejar em modo somente leitura (/plan)..."
+                  : "Fale ou escreva para o Jarvis (Enter envia, Shift+Enter quebra linha)..."
               }
               className="max-h-40 min-h-[44px] w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
@@ -365,12 +622,12 @@ export function ChatWorkspace({
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-tide-light/10 px-3 py-2.5">
             {/* Left: Provider/Model/Effort + Plan Switch + Orquestrador Switch */}
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <SelectMenu
                 ariaLabel="Selecionar assinatura"
                 compact
                 placement="top"
-                menuWidthClass="min-w-[200px]"
+                menuWidthClass="min-w-[195px]"
                 value={thread.provider}
                 options={providers.map((p) => ({
                   value: p.provider,
@@ -409,7 +666,7 @@ export function ChatWorkspace({
                     ariaLabel="Selecionar nível de esforço"
                     compact
                     placement="top"
-                    menuWidthClass="min-w-[160px]"
+                    menuWidthClass="min-w-[155px]"
                     value={thread.effort || "medium"}
                     options={effortOptions.map((eff) => ({
                       value: eff,
@@ -441,11 +698,8 @@ export function ChatWorkspace({
                 </button>
               )}
 
-              <div className="h-4 w-px bg-tide-light/12 mx-0.5 hidden sm:block" />
-
-              {/* Plan Mode Switch */}
               <Tooltip text="Ativa modo /plan somente leitura para planejar e auditar sem editar arquivos.">
-                <div className="inline-flex items-center gap-2 rounded-xl border border-tide-light/12 bg-abyss/60 px-2.5 py-1.5">
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-tide-light/12 bg-abyss/60 px-2 py-1.5">
                   <ToggleSwitch
                     size="sm"
                     accent="amber"
@@ -463,9 +717,8 @@ export function ChatWorkspace({
                 </div>
               </Tooltip>
 
-              {/* Orchestrator Switch */}
               <Tooltip text="Ativa esteira multi-agentes: Crítica & Premissas, Revisão Cruzada, Checkpoints e Failover automático.">
-                <div className="inline-flex items-center gap-2 rounded-xl border border-tide-light/12 bg-abyss/60 px-2.5 py-1.5">
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-tide-light/12 bg-abyss/60 px-2 py-1.5">
                   <ToggleSwitch
                     size="sm"
                     checked={thread.orchestrator_enabled}
@@ -483,13 +736,13 @@ export function ChatWorkspace({
               </Tooltip>
             </div>
 
-            {/* Right: Simulation / OAuth Real + Primary Send/Plan Button */}
-            <div className="flex items-center gap-2">
+            {/* Right: Mode + Dictation Mic + Live Call Orb + Send */}
+            <div className="flex items-center gap-1.5">
               <Tooltip text="Modo Simulação testa todo o fluxo sem gastar cota real. Clique para alternar para sua assinatura OAuth real.">
                 <button
                   type="button"
                   onClick={() => void onUpdateThread({ dry_run: !thread.dry_run })}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-all ${
+                  className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-all ${
                     thread.dry_run
                       ? "border-tide-amber/35 bg-tide-amber/10 text-tide-amber hover:bg-tide-amber/20"
                       : "border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20"
@@ -500,23 +753,55 @@ export function ChatWorkspace({
                 </button>
               </Tooltip>
 
+              {/* Microphone Dictation Button */}
+              <Tooltip text={dictating ? "Parar ditado por voz" : "Falar o prompt pelo microfone"}>
+                <button
+                  type="button"
+                  onClick={handleToggleDictation}
+                  aria-label={dictating ? "Parar ditado por voz" : "Ditar prompt pelo microfone"}
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-all ${
+                    dictating
+                      ? "border-tide-ready bg-tide-ready/20 text-tide-ready animate-pulse"
+                      : "border-tide-light/15 bg-elevated/70 text-slate-300 hover:border-tide-light/35 hover:text-tide-light"
+                  }`}
+                >
+                  {dictating ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                </button>
+              </Tooltip>
+
+              {/* Real-Time Jarvis Voice Call Mode Button */}
+              <Tooltip text="Modo Ligação: conversa em tempo real por voz com o Jarvis">
+                <button
+                  type="button"
+                  onClick={() => setCallOpen(true)}
+                  aria-label="Abrir modo ligação em tempo real com Jarvis"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20 hover:border-tide-ready/50 transition-all shadow-[0_0_14px_rgba(94,234,212,0.18)]"
+                >
+                  <AudioLines className="h-3.5 w-3.5" />
+                </button>
+              </Tooltip>
+
               <button
                 type="submit"
                 disabled={busy || !draft.trim()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action px-4 py-1.5 text-xs font-semibold text-abyss hover:bg-tide-light transition-colors disabled:opacity-40"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action px-3.5 py-1.5 text-xs font-semibold text-abyss hover:bg-tide-light transition-colors disabled:opacity-40"
               >
-                <Send className="h-3.5 w-3.5" />
-                {busy
-                  ? "Processando..."
-                  : thread.orchestrator_enabled || thread.plan_mode
-                  ? "Planejar"
-                  : "Enviar"}
+                {busy ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Pensando
+                  </>
+                ) : (
+                  <>
+                    <Send className="h-3.5 w-3.5" />
+                    {thread.orchestrator_enabled || thread.plan_mode ? "Planejar" : "Enviar"}
+                  </>
+                )}
               </button>
             </div>
           </div>
         </form>
 
-        {/* Bottom-Left Project & Searchable Branch + Worktree Bar (Exact Image 3) */}
         <BranchPickerPopover
           projects={projects}
           selectedProjectDir={thread.project_dir}
@@ -529,6 +814,17 @@ export function ChatWorkspace({
           onOpenAddProject={onOpenAddProject}
         />
       </div>
+
+      {/* Full-Screen Fluid Holographic Jarvis Call Mode */}
+      <JarvisCallOverlay
+        open={callOpen}
+        providerLabel={currentProvider?.display_name ?? thread.provider}
+        modelLabel={thread.model}
+        voicePresetId={voicePresetId}
+        onVoicePresetChange={setVoicePresetId}
+        onSendVoiceMessage={onSendMessage}
+        onClose={() => setCallOpen(false)}
+      />
     </div>
   );
 }

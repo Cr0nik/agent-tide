@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -45,7 +45,9 @@ from backend.orchestrator.models import (
     SendChatMessageRequest,
     SwitchBranchRequest,
     UpdateChatRequest,
+    VoiceTTSRequest,
 )
+from backend.orchestrator.voice import VOICE_PRESETS, synthesize_speech_mp3
 from backend.paths import get_repo_root
 
 
@@ -392,6 +394,23 @@ def create_app(
         if not detail:
             raise HTTPException(status_code=404, detail="Skill não encontrada ou fora das pastas autorizadas.")
         return detail
+
+    # ---- Jarvis Neural Voice TTS (Zero API Key) ----
+    @app.get("/api/voice/presets")
+    def list_voice_presets() -> dict[str, Any]:
+        return {"presets": list(VOICE_PRESETS.values())}
+
+    @app.post("/api/voice/tts")
+    async def voice_tts(body: VoiceTTSRequest) -> Response:
+        try:
+            mp3_bytes, _ = await synthesize_speech_mp3(body.text, preset_id=body.preset_id)
+            if not mp3_bytes:
+                raise HTTPException(status_code=400, detail="Texto vazio para síntese de voz.")
+            return Response(content=mp3_bytes, media_type="audio/mpeg")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Falha ao sintetizar voz neural: {exc}")
 
     # ---- Real-Time SSE Stream ----
     @app.get("/api/events/stream")

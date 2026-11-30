@@ -382,8 +382,8 @@ export default function App() {
     }
   };
 
-  const handleSendChatMessage = async (content: string) => {
-    if (!activeChat) return;
+  const handleSendChatMessage = async (content: string): Promise<string | null> => {
+    if (!activeChat) return null;
     setBusy(true);
     setErrorBanner(null);
     try {
@@ -398,8 +398,13 @@ export default function App() {
       });
       setActiveChat(updated);
       await Promise.all([refreshChats(), refreshProviders()]);
+      const lastAssistant = [...updated.messages]
+        .reverse()
+        .find((m) => m.role === "assistant");
+      return lastAssistant?.content ?? null;
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
+      return null;
     } finally {
       setBusy(false);
     }
