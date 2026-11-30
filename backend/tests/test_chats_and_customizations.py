@@ -1,0 +1,170 @@
+"""Tests for verified power profiles (Neon/Hydrogen, Fable/Opus, Terra/Reserve),
+direct chats, project-by-branch threads, and local customizations discovery."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.app import create_app
+from backend.db.store import StateStore
+from backend.orchestrator.adapters.mock_cli import MockCLIAdapter
+from backend.orchestrator.engine import OrchestratorEngine
+
+
+def test_verified_power_profiles_and_effort_flags(tmp_path: Path) -> None:
+    store = StateStore(db_path=tmp_path / "profiles.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+
+    # 1. Gemini: Neon XHigh planner + Hydrogen High executor
+    g_plan = engine.adapters["gemini"].resolve_profile("power", "planner")
+    g_exec = engine.adapters["gemini"].resolve_profile("power", "executor")
+    assert g_plan == ("gemini-4-neon-xhigh", "xhigh")
+    assert g_exec == ("gemini-4-hydrogen-high", "high")
+
+    agy_cmd = engine.adapters["gemini"].build_command(
+        executable="agy.exe",
+        stage="plan",
+        model=g_plan[0],
+        effort=g_plan[1],
+        project_dir=tmp_path,
+        prompt="Analise o projeto",
+    )
+    assert "--model" in agy_cmd and "gemini-4-neon-xhigh" in agy_cmd
+    assert "--effort" in agy_cmd and "xhigh" in agy_cmd
+    assert "--mode" in agy_cmd and "plan" in agy_cmd
+
+    # 2. Claude: Fable XHigh planner + Opus High executor
+    c_plan = engine.adapters["claude"].resolve_profile("power", "planner")
+    c_exec = engine.adapters["claude"].resolve_profile("power", "executor")
+    assert c_plan == ("fable", "xhigh")
+    assert c_exec == ("opus", "high")
+
+    cl_cmd = engine.adapters["claude"].build_command(
+        executable="claude.cmd",
+        stage="execute",
+        model=c_exec[0],
+        effort=c_exec[1],
+        project_dir=tmp_path,
+    )
+    assert "--model" in cl_cmd and "opus" in cl_cmd
+    assert "--effort" in cl_cmd and "high" in cl_cmd
+
+    # 3. ChatGPT / Codex: GPT-5.6 Terra XHigh planner + GPT-Reserve High executor
+    x_plan = engine.adapters["codex"].resolve_profile("power", "planner")
+    x_exec = engine.adapters["codex"].resolve_profile("power", "executor")
+    assert x_plan == ("gpt-5.6-terra", "xhigh")
+    assert x_exec == ("gpt-reserve", "high")
+
+    cx_cmd = engine.adapters["codex"].build_command(
+        executable="codex.exe",
+        stage="plan",
+        model=x_plan[0],
+        effort=x_plan[1],
+        project_dir=tmp_path,
+    )
+    assert "-m" in cx_cmd and "gpt-5.6-terra" in cx_cmd
+    assert 'model_reasoning_effort="xhigh"' in cx_cmd
+
+
+def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
+    # Seed isolated fake home with a skill and an MCP config
+    fake_home = tmp_path / "home"
+    skill_dir = fake_home / ".agents" / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Skill de teste isolada\n---\n# Demo\nCorpo da skill.\n",
+        encoding="utf-8",
+    )
+    (fake_home / ".gemini" / "config").mkdir(parents=True)
+    (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"handoff": {"command": "python", "args": ["server.py"]}}}),
+        encoding="utf-8",
+    )
+
+    # Seed isolated git repo with 2 branches
+    repo = tmp_path / "demo_repo"
+    repo.mkdir()
+    git = shutil.which("git") or "git"
+    subprocess.run([git, "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run([git, "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run([git, "config", "user.email", "t@example.com"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run([git, "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run([git, "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    store = StateStore(db_path=tmp_path / "chats.db")
+    engine = OrchestratorEngine(
+        store=store,
+        home_dir=fake_home,
+        mock_adapter=MockCLIAdapter(),
+        dry_run_step_delay_s=0.0,
+    )
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    # 1. Customizations overview discovers skills + MCPs + rules
+    ov = client.get(f"/api/customizations/overview?project_dir={repo}")
+    assert ov.status_code == 200
+    ov_data = ov.json()
+    assert any(s["name"] == "demo-skill" for s in ov_data["skills"])
+    assert any(m["name"] == "handoff" for m in ov_data["mcps"])
+
+    skill_path = next(s["path"] for s in ov_data["skills"] if s["name"] == "demo-skill")
+    sk = client.get("/api/customizations/skill", params={"path": skill_path})
+    assert sk.status_code == 200
+    assert "Corpo da skill." in sk.json()["content"]
+
+    # 2. Branches inspect & create new branch cleanly
+    br = client.get("/api/projects/branches", params={"project_dir": str(repo)})
+    assert br.status_code == 200
+    assert br.json()["current_branch"] == "main"
+
+    sw = client.post(
+        "/api/projects/branches/switch",
+        json={"project_dir": str(repo), "branch_name": "feat/chat-ui", "create_new": True},
+    )
+    assert sw.status_code == 200
+    assert sw.json()["current_branch"] == "feat/chat-ui"
+
+    # 3. Create Normal Chat & Project-by-Branch Chat, send message, promote to Run
+    normal = client.post(
+        "/api/chats",
+        json={"kind": "normal", "provider": "claude", "model": "fable", "effort": "xhigh", "dry_run": True},
+    )
+    assert normal.status_code == 200
+    nid = normal.json()["thread"]["id"]
+
+    msg = client.post(
+        f"/api/chats/{nid}/messages",
+        json={"content": "Revise a arquitetura da fila de eventos."},
+    )
+    assert msg.status_code == 200
+    assert len(msg.json()["messages"]) == 2
+    assert msg.json()["messages"][1]["model"] == "fable"
+    assert msg.json()["messages"][1]["effort"] == "xhigh"
+
+    proj_chat = client.post(
+        "/api/chats",
+        json={
+            "kind": "project_branch",
+            "project_dir": str(repo),
+            "provider": "gemini",
+            "dry_run": True,
+        },
+    )
+    assert proj_chat.status_code == 200
+    assert proj_chat.json()["thread"]["branch_name"] == "feat/chat-ui"
+    pid = proj_chat.json()["thread"]["id"]
+
+    promoted = client.post(
+        f"/api/chats/{pid}/promote",
+        json={"mode": "power", "cross_review": True, "dry_run": True},
+    )
+    assert promoted.status_code == 200
+    assert promoted.json()["run"]["mode"] == "power"
+    assert promoted.json()["run"]["status"] == "awaiting_approval"

@@ -1,22 +1,28 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, Reorder, motion } from "framer-motion";
 import {
+  AlertCircle,
   CheckCircle2,
   Clock,
   Copy,
   FolderOpen,
   GripVertical,
   LockOpen,
+  MinusCircle,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Terminal,
   Waves,
   X,
-  AlertCircle,
-  MinusCircle,
+  Zap,
 } from "lucide-react";
-import type { EconomyItemStatus, ProviderInfo, RunStatus } from "../types";
+import type {
+  EconomyItemStatus,
+  ExecutionMode,
+  ProviderInfo,
+  RunStatus,
+} from "../types";
 import { getWaveStatusLabel } from "./WaveCanvas";
 
 const CALM_SPRING = { type: "spring" as const, stiffness: 120, damping: 24, mass: 0.9 };
@@ -25,11 +31,11 @@ interface TideRailProps {
   providers: ProviderInfo[];
   sseConnected: boolean;
   runStatus: RunStatus;
-  mode: "eco" | "standard";
+  mode: ExecutionMode;
   crossReview: boolean;
   dryRun: boolean;
   projectDir: string;
-  onModeChange: (mode: "eco" | "standard") => void;
+  onModeChange: (mode: ExecutionMode) => void;
   onCrossReviewChange: (v: boolean) => void;
   onDryRunChange: (v: boolean) => void;
   onProjectDirChange: (v: string) => void;
@@ -109,7 +115,7 @@ function EconomyPill({
       <div className="flex items-center justify-between rounded-xl border border-slate-700/50 bg-slate-900/50 px-3.5 py-2.5 text-sm">
         <span className="text-slate-300">{label}</span>
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-tide-cooldown">
-          <MinusCircle className="h-3.5 w-3.5" /> Sem suporte nativo (fallback ativo)
+          <MinusCircle className="h-3.5 w-3.5" /> Fallback ativo
         </span>
       </div>
     );
@@ -122,6 +128,16 @@ function EconomyPill({
       </span>
     </div>
   );
+}
+
+function shortModelLabel(id: string): string {
+  return id
+    .replace("gemini-4-", "")
+    .replace("gemini-3.8-", "3.8-")
+    .replace("-xhigh", "")
+    .replace("-high", "")
+    .replace("-medium", "")
+    .replace("-low", "");
 }
 
 export function TideRail({
@@ -175,20 +191,20 @@ export function TideRail({
   };
 
   return (
-    <header className="relative z-20 mx-auto w-full max-w-[1440px] px-6 pt-6">
-      <div className="tide-panel rounded-2xl p-6 shadow-2xl">
-        {/* Top Row: Identity + Wave Mood + Live SSE */}
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-tide-light/10">
-          <div className="flex items-center gap-3.5">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-tide-action/15 border border-tide-light/20 text-tide-light shadow-tideGlow">
-              <Waves className="h-5 w-5" />
+    <header className="relative z-20 w-full px-6 pt-6">
+      <div className="tide-panel rounded-2xl p-5 shadow-2xl">
+        {/* Top Row: Wave Mood + SSE */}
+        <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-tide-light/10">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-tide-action/15 border border-tide-light/20 text-tide-light shadow-tideGlow">
+              <Waves className="h-4 w-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-lg font-semibold tracking-tight text-slate-50">
-                  Agent Tide
+              <div className="flex items-center gap-2">
+                <h1 className="text-base font-semibold tracking-tight text-slate-50">
+                  Orquestrador Multi-Agentes
                 </h1>
-                <span className="rounded-full border border-tide-light/15 bg-elevated/90 px-2.5 py-0.5 text-[11px] font-medium text-tide-glacial">
+                <span className="rounded-full border border-tide-light/15 bg-elevated/90 px-2 py-0.5 text-[10px] font-medium text-tide-glacial">
                   Subscription-Only · Zero API Key
                 </span>
               </div>
@@ -198,31 +214,29 @@ export function TideRail({
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <span
+            className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
+              sseConnected
+                ? "border-tide-ready/25 bg-tide-ready/10 text-tide-ready"
+                : "border-tide-amber/25 bg-tide-amber/10 text-tide-amber"
+            }`}
+          >
             <span
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
-                sseConnected
-                  ? "border-tide-ready/25 bg-tide-ready/10 text-tide-ready"
-                  : "border-tide-amber/25 bg-tide-amber/10 text-tide-amber"
+              className={`h-2 w-2 rounded-full ${
+                sseConnected ? "bg-tide-ready" : "bg-tide-amber"
               }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  sseConnected ? "bg-tide-ready" : "bg-tide-amber"
-                }`}
-              />
-              {sseConnected ? "SSE conectado" : "Reconectando SSE"}
-            </span>
-          </div>
+            />
+            {sseConnected ? "SSE conectado" : "Reconectando SSE"}
+          </span>
         </div>
 
         {/* Middle Row: Draggable 3-Provider Tide Rail */}
-        <div className="mt-5">
-          <div className="mb-2.5 flex items-center justify-between text-xs text-slate-400">
+        <div className="mt-4">
+          <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
             <span>
-              Esteira de Provedores{" "}
+              Esteira de Failover{" "}
               <span className="text-slate-500">
-                (arraste para definir ordem de failover · clique para inspecionar stack)
+                (arraste para priorizar · clique para ver stack OAuth e modelos)
               </span>
             </span>
             {dryRun && (
@@ -236,7 +250,7 @@ export function TideRail({
             axis="x"
             values={providers.map((p) => p.provider)}
             onReorder={onReorder}
-            className="grid grid-cols-1 gap-3 md:grid-cols-3"
+            className="grid grid-cols-1 gap-3 xl:grid-cols-3"
           >
             {providers.map((p, index) => {
               const liveSec = getLiveSeconds(p);
@@ -244,6 +258,13 @@ export function TideRail({
               const activeCount = Object.values(p.economy).filter(
                 (v) => v === "active"
               ).length;
+              const activeProfile = p.profiles?.[mode];
+              const plannerLabel = activeProfile
+                ? `${shortModelLabel(activeProfile.planner.model)} (${activeProfile.planner.effort})`
+                : p.models.planner;
+              const execLabel = activeProfile
+                ? `${shortModelLabel(activeProfile.executor.model)} (${activeProfile.executor.effort})`
+                : p.models.executor_standard;
 
               return (
                 <Reorder.Item
@@ -262,7 +283,7 @@ export function TideRail({
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") setSelectedId(p.provider);
                     }}
-                    className={`group flex cursor-pointer items-center justify-between rounded-xl px-4 py-3.5 transition-colors ${
+                    className={`group flex cursor-pointer items-center justify-between rounded-xl px-4 py-3 transition-colors ${
                       p.status === "active"
                         ? "bg-elevated border border-tide-action/45 shadow-tideGlow"
                         : "bg-elevated/70 border border-tide-light/10 hover:border-tide-light/25 hover:bg-elevated"
@@ -296,8 +317,11 @@ export function TideRail({
                         <ShieldCheck className="h-3.5 w-3.5 text-tide-light" />
                         <span>{activeCount}/5</span>
                       </div>
-                      <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                        {mode === "eco" ? p.models.executor_eco : p.models.executor_standard}
+                      <div
+                        className="text-[10px] font-mono text-tide-glacial/90 mt-0.5"
+                        title={`Planejador: ${plannerLabel} | Executor: ${execLabel}`}
+                      >
+                        {plannerLabel} → {execLabel}
                       </div>
                     </div>
                   </motion.div>
@@ -307,32 +331,40 @@ export function TideRail({
           </Reorder.Group>
         </div>
 
-        {/* Bottom Controls Strip: Mode, Cross-Review, Dry-Run, Project Dir */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-4 pt-4 border-t border-tide-light/10">
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Eco | Padrão Segmented Control */}
+        {/* Bottom Controls Strip: Eco | Padrão | Máximo, Cross-Review, Dry-Run, Project Dir */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-tide-light/10">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Eco | Padrão | Máximo Segmented Control */}
             <div className="inline-flex rounded-xl border border-tide-light/15 bg-abyss/80 p-1">
-              {(["eco", "standard"] as const).map((m) => (
+              {(
+                [
+                  ["eco", "Eco"],
+                  ["standard", "Padrão"],
+                  ["power", "Máximo"],
+                ] as const
+              ).map(([m, label]) => (
                 <button
                   key={m}
                   type="button"
                   onClick={() => onModeChange(m)}
-                  className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-all ${
                     mode === m
-                      ? "bg-tide-action/20 text-tide-glacial border border-tide-action/40 shadow-tideGlow"
+                      ? m === "power"
+                        ? "bg-tide-action/25 text-tide-glacial border border-tide-action/50 shadow-tideGlow"
+                        : "bg-tide-action/20 text-tide-glacial border border-tide-action/40"
                       : "text-slate-400 hover:text-slate-200 border border-transparent"
                   }`}
                 >
-                  {m === "eco" ? "Eco" : "Padrão"}
+                  {m === "power" && <Zap className="h-3 w-3 text-tide-light" />}
+                  {label}
                 </button>
               ))}
             </div>
 
-            {/* Revisão Cruzada Toggle */}
             <button
               type="button"
               onClick={() => onCrossReviewChange(!crossReview)}
-              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all ${
+              className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-all ${
                 crossReview
                   ? "border-tide-light/30 bg-tide-light/10 text-tide-glacial"
                   : "border-tide-light/10 bg-abyss/60 text-slate-400 hover:text-slate-200"
@@ -346,11 +378,10 @@ export function TideRail({
               Revisão Cruzada
             </button>
 
-            {/* Modo Simulação Toggle */}
             <button
               type="button"
               onClick={() => onDryRunChange(!dryRun)}
-              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-all ${
+              className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-all ${
                 dryRun
                   ? "border-tide-amber/35 bg-tide-amber/10 text-tide-amber"
                   : "border-tide-light/10 bg-abyss/60 text-slate-400 hover:text-slate-200"
@@ -361,8 +392,7 @@ export function TideRail({
             </button>
           </div>
 
-          {/* Project Directory Selector */}
-          <div className="flex items-center gap-2 rounded-xl border border-tide-light/10 bg-abyss/75 px-3 py-1.5 min-w-[280px] flex-1 max-w-md">
+          <div className="flex items-center gap-2 rounded-xl border border-tide-light/10 bg-abyss/75 px-3 py-1.5 min-w-[240px] flex-1 max-w-md">
             <FolderOpen className="h-4 w-4 shrink-0 text-tide-light/70" />
             <input
               type="text"
@@ -376,7 +406,7 @@ export function TideRail({
         </div>
       </div>
 
-      {/* Provider Details Drawer (OAuth Guide + Economy Checklist + Revalidate) */}
+      {/* Provider Details Drawer */}
       <AnimatePresence>
         {selectedProvider && (
           <motion.div
@@ -413,7 +443,6 @@ export function TideRail({
                 </button>
               </div>
 
-              {/* Status + OAuth Guide (ZERO API Key fields!) */}
               <div className="mt-5 space-y-3">
                 <div className="rounded-xl border border-tide-light/10 bg-elevated/70 p-4">
                   <div className="text-xs font-medium text-slate-400">
@@ -483,10 +512,9 @@ export function TideRail({
                 )}
               </div>
 
-              {/* 5-item Economy Protection Checklist */}
               <div className="mt-6">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                  Proteção & Economia Ativa
+                  Proteção &amp; Economia Ativa
                 </h3>
                 <div className="space-y-2">
                   <EconomyPill label="Regras Unificadas" status={selectedProvider.economy.rules} />
@@ -497,46 +525,50 @@ export function TideRail({
                 </div>
               </div>
 
-              {/* Model Tiers */}
-              <div className="mt-6">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                  Faixas de Modelo (providers.yaml)
-                </h3>
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  {(
-                    [
-                      ["Planejador", selectedProvider.models.planner],
-                      ["Padrão", selectedProvider.models.executor_standard],
-                      ["Eco", selectedProvider.models.executor_eco],
-                      ["Escalonamento (2× erro)", selectedProvider.models.escalation],
-                    ] as const
-                  ).map(([label, val]) => (
-                    <div
-                      key={label}
-                      className="rounded-xl border border-tide-light/10 bg-abyss/70 px-3 py-2"
-                    >
-                      <div className="text-[10px] text-slate-500">{label}</div>
-                      <div className="font-mono text-slate-200 mt-0.5 truncate">{val}</div>
-                    </div>
-                  ))}
+              {/* Verified Mode Profiles Matrix */}
+              {selectedProvider.profiles && (
+                <div className="mt-6">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">
+                    Perfis Verificados (Planejador → Executor)
+                  </h3>
+                  <div className="space-y-2 text-xs">
+                    {(
+                      [
+                        ["power", "Máximo (Power)"],
+                        ["standard", "Padrão"],
+                        ["eco", "Eco"],
+                      ] as const
+                    ).map(([key, label]) => {
+                      const prof = selectedProvider.profiles?.[key];
+                      if (!prof) return null;
+                      return (
+                        <div
+                          key={key}
+                          className={`rounded-xl border px-3.5 py-2.5 ${
+                            mode === key
+                              ? "border-tide-action/40 bg-tide-action/10"
+                              : "border-tide-light/10 bg-abyss/70"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-medium text-slate-200">{label}</span>
+                            {mode === key && (
+                              <span className="text-[10px] font-mono text-tide-light">ativo</span>
+                            )}
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] text-slate-400">
+                            Plan: <span className="text-tide-glacial">{prof.planner.model}</span> ({prof.planner.effort})
+                            {" · "}
+                            Exec: <span className="text-tide-ready">{prof.executor.model}</span> ({prof.executor.effort})
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              {/* Actions */}
               <div className="mt-auto pt-6 space-y-2.5">
-                {selectedProvider.provider === "gemini" &&
-                  !selectedProvider.authenticated &&
-                  selectedProvider.reason.includes("gemini-api-key") && (
-                    <button
-                      type="button"
-                      disabled={revalidating}
-                      onClick={() => handleRevalidateClick("gemini", true)}
-                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-tide-amber/35 bg-tide-amber/15 px-4 py-2.5 text-sm font-medium text-tide-amber hover:bg-tide-amber/20 transition-colors"
-                    >
-                      Ativar Google OAuth no Gemini CLI + Propagar
-                    </button>
-                  )}
-
                 {selectedProvider.status === "cooldown" && (
                   <button
                     type="button"

@@ -1,4 +1,4 @@
-"""Claude Code official CLI adapter (subscription OAuth only, stdin prompt, shell=False)."""
+"""Claude Code official CLI adapter (subscription OAuth only, --model + --effort, stdin prompt, shell=False)."""
 
 from __future__ import annotations
 
@@ -49,10 +49,14 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         stage: str,
         model: str,
         project_dir: Path,
+        effort: str = "",
+        prompt: str = "",
     ) -> list[str]:
-        # Verified flags via `claude --help`: -p, --model, --output-format json, --permission-mode, --no-session-persistence
-        # Prompt is passed via stdin to avoid Windows 8191-char .cmd command line limit.
-        perm_mode = "plan" if stage in {"plan", "cross_review"} else "acceptEdits"
+        # Verified via `claude --help`:
+        # -p, --model <fable|opus|sonnet|haiku>, --effort <low|medium|high|xhigh|max>,
+        # --output-format json, --permission-mode, --no-session-persistence.
+        # Prompt is fed through stdin to avoid Windows 8191-char .cmd limit.
+        perm_mode = "plan" if stage in {"plan", "cross_review", "chat"} else "acceptEdits"
         cmd = [
             executable,
             "-p",
@@ -64,6 +68,8 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         ]
         if model:
             cmd.extend(["--model", model])
+        if effort in {"low", "medium", "high", "xhigh", "max"}:
+            cmd.extend(["--effort", effort])
         return cmd
 
     def parse_output(self, stdout: str, stderr: str) -> str:

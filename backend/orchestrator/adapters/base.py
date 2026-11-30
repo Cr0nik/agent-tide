@@ -1,5 +1,5 @@
 """Base CLI adapter: strict env sanitization (zero paid API keys), Windows resolution,
-rate-limit detection, stdout compression, and economy preflight."""
+profile/effort support, rate-limit detection, stdout compression, and economy preflight."""
 
 from __future__ import annotations
 
@@ -105,6 +105,10 @@ class PreflightResult:
     login_notes: str
     economy: dict[str, str] = field(default_factory=dict)
     models: dict[str, str] = field(default_factory=dict)
+    efforts: dict[str, str] = field(default_factory=dict)
+    profiles: dict[str, Any] = field(default_factory=dict)
+    available_models: list[dict[str, Any]] = field(default_factory=list)
+    supported_efforts: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -122,6 +126,10 @@ class PreflightResult:
             "login_notes": self.login_notes,
             "economy": self.economy,
             "models": self.models,
+            "efforts": self.efforts,
+            "profiles": self.profiles,
+            "available_models": self.available_models,
+            "supported_efforts": self.supported_efforts,
             "extra": self.extra,
         }
 
@@ -131,6 +139,7 @@ class AdapterResult:
     ok: bool
     provider: str
     model: str
+    effort: str = ""
     output_text: str = ""
     raw_stdout: str = ""
     raw_stderr: str = ""
@@ -156,6 +165,30 @@ class BaseCLIAdapter(ABC):
         models = self.config.get("models") or {}
         return str(models.get(tier) or models.get("executor_standard") or "")
 
+    def get_effort(self, tier: str) -> str:
+        efforts = self.config.get("efforts") or {}
+        return str(efforts.get(tier) or "")
+
+    def resolve_profile(self, mode: str, role: str) -> tuple[str, str]:
+        """Resolve `(model, effort)` for a given execution mode (`eco`|`standard`|`power`)
+        and role (`planner`|`executor`|`escalation`)."""
+        profiles = self.config.get("profiles") or {}
+        profile = profiles.get(mode) or profiles.get("standard") or {}
+        spec = profile.get(role)
+        if isinstance(spec, dict) and spec.get("model"):
+            return str(spec["model"]), str(spec.get("effort") or "")
+
+        tier_map = {
+            ("eco", "planner"): "planner",
+            ("eco", "executor"): "executor_eco",
+            ("standard", "planner"): "planner",
+            ("standard", "executor"): "executor_standard",
+            ("power", "planner"): "planner",
+            ("power", "executor"): "executor_power",
+        }
+        tier = "escalation" if role == "escalation" else tier_map.get((mode, role), "executor_standard")
+        return self.get_model(tier), self.get_effort(tier)
+
     @abstractmethod
     def resolve_binary(self) -> str | None:
         """Resolve the CLI executable safely without shell=True."""
@@ -172,8 +205,13 @@ class BaseCLIAdapter(ABC):
         stage: str,
         model: str,
         project_dir: Path,
+        effort: str = "",
+        prompt: str = "",
     ) -> list[str]:
-        """Build argument list for subprocess.run(..., shell=False) with prompt supplied via stdin."""
+        """Build argument list for subprocess.run(..., shell=False)."""
+
+    def uses_stdin_prompt(self, executable: str) -> bool:
+        return True
 
     def parse_output(self, stdout: str, stderr: str) -> str:
         return stdout.strip() or stderr.strip()
@@ -194,6 +232,10 @@ class BaseCLIAdapter(ABC):
             login_notes=self.config.get("login_notes", ""),
             economy=economy,
             models=self.config.get("models", {}),
+            efforts=self.config.get("efforts", {}),
+            profiles=self.config.get("profiles", {}),
+            available_models=self.config.get("available_models", []),
+            supported_efforts=self.config.get("supported_efforts", ["low", "medium", "high", "xhigh"]),
         )
         if not exe:
             return PreflightResult(
@@ -224,27 +266,37 @@ class BaseCLIAdapter(ABC):
         checkpoint_id: str = "",
         db_path: Path | None = None,
         timeout: int = 300,
+        model_override: str = "",
+        effort_override: str = "",
     ) -> AdapterResult:
         exe = self.resolve_binary()
-        model = self.get_model(model_tier)
+        model = model_override or self.get_model(model_tier)
+        effort = effort_override or self.get_effort(model_tier)
         if not exe:
             return AdapterResult(
                 ok=False,
                 provider=self.provider_name,
                 model=model,
+                effort=effort,
                 exit_code=127,
                 error_summary=f"CLI '{self.provider_name}' não instalado.",
             )
 
         cmd = self.build_command(
-            executable=exe, stage=stage, model=model, project_dir=project_dir
+            executable=exe,
+            stage=stage,
+            model=model,
+            project_dir=project_dir,
+            effort=effort,
+            prompt=prompt,
         )
         env = build_sanitized_env(run_id=run_id, db_path=db_path)
+        stdin_payload = prompt if self.uses_stdin_prompt(exe) else None
 
         try:
             proc = subprocess.run(
                 cmd,
-                input=prompt,
+                input=stdin_payload,
                 cwd=str(project_dir),
                 env=env,
                 capture_output=True,
@@ -259,6 +311,7 @@ class BaseCLIAdapter(ABC):
                 ok=False,
                 provider=self.provider_name,
                 model=model,
+                effort=effort,
                 exit_code=124,
                 error_summary=f"Timeout após {timeout}s executando {self.provider_name}.",
                 raw_stderr=str(exc),
@@ -268,6 +321,7 @@ class BaseCLIAdapter(ABC):
                 ok=False,
                 provider=self.provider_name,
                 model=model,
+                effort=effort,
                 exit_code=1,
                 error_summary=f"Erro ao iniciar subprocesso {self.provider_name}: {exc}",
             )
@@ -282,6 +336,7 @@ class BaseCLIAdapter(ABC):
                 ok=False,
                 provider=self.provider_name,
                 model=model,
+                effort=effort,
                 output_text=compress_stdout(parsed),
                 raw_stdout=compress_stdout(raw_out),
                 raw_stderr=compress_stdout(raw_err),
@@ -296,6 +351,7 @@ class BaseCLIAdapter(ABC):
             ok=ok,
             provider=self.provider_name,
             model=model,
+            effort=effort,
             output_text=parsed,
             raw_stdout=compress_stdout(raw_out),
             raw_stderr=compress_stdout(raw_err),

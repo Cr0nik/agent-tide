@@ -1,4 +1,15 @@
-import type { GitDiffSummary, ProviderInfo, Run, RunSnapshot, TideEvent } from "./types";
+import type {
+  BranchInfo,
+  ChatSnapshot,
+  ChatThread,
+  CustomizationsOverview,
+  ExecutionMode,
+  GitDiffSummary,
+  ProviderInfo,
+  Run,
+  RunSnapshot,
+  TideEvent,
+} from "./types";
 
 const API_BASE = "/api";
 
@@ -16,7 +27,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () =>
-    req<{ ok: boolean; wal_mode: string; default_project_dir: string }>("/health"),
+    req<{
+      ok: boolean;
+      wal_mode: string;
+      default_project_dir: string;
+      default_branch: string;
+    }>("/health"),
 
   getProviders: (refresh = false) =>
     req<{ order: string[]; providers: ProviderInfo[] }>(
@@ -47,12 +63,13 @@ export const api = {
       method: "POST",
     }),
 
+  // ---- Orchestrated Runs ----
   listRuns: () => req<{ runs: Run[] }>("/runs"),
 
   createRun: (payload: {
     goal: string;
     project_dir: string;
-    mode: "eco" | "standard";
+    mode: ExecutionMode;
     cross_review: boolean;
     dry_run: boolean;
     provider_order: string[];
@@ -96,6 +113,98 @@ export const api = {
     req<RunSnapshot>(`/runs/${runId}/failover`, { method: "POST" }),
 
   getDiff: (runId: string) => req<GitDiffSummary>(`/runs/${runId}/diff`),
+
+  // ---- Direct Chats & Project-by-Branch ----
+  listChats: () => req<{ threads: ChatThread[] }>("/chats"),
+
+  createChat: (payload: {
+    title?: string;
+    kind: "normal" | "project_branch";
+    project_dir?: string;
+    branch_name?: string;
+    provider?: string;
+    model?: string;
+    effort?: string;
+    dry_run?: boolean;
+  }) =>
+    req<ChatSnapshot>("/chats", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getChat: (threadId: string) => req<ChatSnapshot>(`/chats/${threadId}`),
+
+  updateChat: (
+    threadId: string,
+    payload: {
+      title?: string;
+      provider?: string;
+      model?: string;
+      effort?: string;
+      branch_name?: string;
+      dry_run?: boolean;
+      pinned?: boolean;
+    }
+  ) =>
+    req<ChatSnapshot>(`/chats/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteChat: (threadId: string) =>
+    req<{ ok: boolean }>(`/chats/${threadId}`, { method: "DELETE" }),
+
+  sendChatMessage: (
+    threadId: string,
+    payload: {
+      content: string;
+      provider?: string;
+      model?: string;
+      effort?: string;
+      dry_run?: boolean;
+    }
+  ) =>
+    req<ChatSnapshot>(`/chats/${threadId}/messages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  promoteChat: (
+    threadId: string,
+    payload: { mode: ExecutionMode; cross_review: boolean; dry_run: boolean }
+  ) =>
+    req<RunSnapshot>(`/chats/${threadId}/promote`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // ---- Branches & Customizations ----
+  getBranches: (projectDir: string) =>
+    req<BranchInfo>(`/projects/branches?project_dir=${encodeURIComponent(projectDir)}`),
+
+  switchBranch: (payload: {
+    project_dir: string;
+    branch_name: string;
+    create_new?: boolean;
+  }) =>
+    req<BranchInfo & { ok: boolean }>("/projects/branches/switch", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getCustomizations: (projectDir?: string) =>
+    req<CustomizationsOverview>(
+      projectDir
+        ? `/customizations/overview?project_dir=${encodeURIComponent(projectDir)}`
+        : "/customizations/overview"
+    ),
+
+  getSkillDetail: (path: string, projectDir?: string) =>
+    req<{ name: string; description: string; path: string; content: string }>(
+      `/customizations/skill?path=${encodeURIComponent(path)}${
+        projectDir ? `&project_dir=${encodeURIComponent(projectDir)}` : ""
+      }`
+    ),
 };
 
 export function subscribeTideEvents(
@@ -136,6 +245,8 @@ export function subscribeTideEvents(
     "decision.logged",
     "tide.failover",
     "tide.failover_exhausted",
+    "chat.created",
+    "chat.message_created",
   ];
 
   for (const type of eventTypes) {
@@ -148,7 +259,7 @@ export function subscribeTideEvents(
         const parsed = JSON.parse((msg as MessageEvent).data) as TideEvent;
         onEvent(parsed);
       } catch {
-        // ignore keepalive / non-json
+        // ignore keepalive
       }
     });
   }

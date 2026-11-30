@@ -8,12 +8,26 @@ export type ProviderStatus =
 
 export type EconomyItemStatus = "active" | "pending" | "unsupported_native";
 
+export type ExecutionMode = "eco" | "standard" | "power";
+
 export interface EconomyChecklist {
   rules: EconomyItemStatus;
   handoff_mcp: EconomyItemStatus;
   context_mode: EconomyItemStatus;
   codegraph: EconomyItemStatus;
   rtk: EconomyItemStatus;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  default_effort?: string;
+}
+
+export interface ProfileSpec {
+  planner: { model: string; effort: string };
+  executor: { model: string; effort: string };
+  escalation: { model: string; effort: string };
 }
 
 export interface ProviderInfo {
@@ -31,10 +45,15 @@ export interface ProviderInfo {
   economy: EconomyChecklist;
   models: {
     planner: string;
+    executor_power?: string;
     executor_standard: string;
     executor_eco: string;
     escalation: string;
   };
+  efforts?: Record<string, string>;
+  profiles?: Record<ExecutionMode, ProfileSpec>;
+  available_models?: ModelOption[];
+  supported_efforts?: string[];
   cooldown_until: string | null;
   remaining_seconds: number;
   cooldown_reason: string;
@@ -58,7 +77,7 @@ export interface Run {
   title: string;
   goal: string;
   project_dir: string;
-  mode: "eco" | "standard";
+  mode: ExecutionMode;
   cross_review: boolean;
   dry_run: boolean;
   provider_order: string[];
@@ -144,4 +163,76 @@ export interface GitDiffSummary {
   diff: string;
   truncated?: boolean;
   stashes: string[];
+}
+
+// ---- Direct Chats, Branches & Customizations ----
+export interface ChatThread {
+  id: string;
+  title: string;
+  kind: "normal" | "project_branch";
+  project_dir: string;
+  branch_name: string;
+  provider: string;
+  model: string;
+  effort: string;
+  dry_run: boolean;
+  linked_run_id: string;
+  pinned: boolean;
+  message_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  thread_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  provider: string;
+  model: string;
+  effort: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ChatSnapshot {
+  thread: ChatThread;
+  messages: ChatMessage[];
+}
+
+export interface BranchInfo {
+  is_git_repo: boolean;
+  project_name: string;
+  project_dir?: string;
+  current_branch: string;
+  branches: string[];
+  dirty: boolean;
+}
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  folder: string;
+  source: string;
+  description: string;
+  path: string;
+}
+
+export interface McpItem {
+  name: string;
+  surfaces: string[];
+  command: string;
+  args_preview: string;
+  is_economy_core: boolean;
+}
+
+export interface CustomizationsOverview {
+  skills: SkillItem[];
+  mcps: McpItem[];
+  rules_and_hooks: {
+    master_rules_hash: string;
+    master_rules_markdown: string;
+    targets: Record<string, { path: string; synced: boolean; status: string; hash?: string }>;
+    hooks: Array<{ surface: string; name: string; events: string }>;
+  };
 }

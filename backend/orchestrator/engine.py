@@ -324,7 +324,7 @@ class OrchestratorEngine:
         self._sleep_if_paced()
 
         adapter = self.adapters[planner]
-        model = adapter.get_model("planner")
+        model, planner_effort = adapter.resolve_profile(run["mode"], "planner")
         gate_error = ""
         gate_result: CritiqueGateResult | None = None
         plan_output = ""
@@ -336,7 +336,7 @@ class OrchestratorEngine:
                 res = self.mock_adapter.simulate_plan(
                     run_id=run_id,
                     provider=planner,
-                    model=model,
+                    model=f"{model} ({planner_effort})" if planner_effort else model,
                     goal=run["goal"],
                     feedback=feedback if not gate_error else f"{feedback} | Revisão Critique Gate",
                 )
@@ -349,6 +349,8 @@ class OrchestratorEngine:
                     project_dir=Path(run["project_dir"]),
                     run_id=run_id,
                     db_path=self.store.db_path,
+                    model_override=model,
+                    effort_override=planner_effort,
                 )
 
             if res.rate_limited:
@@ -365,7 +367,7 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 planner = fallback
                 adapter = self.adapters[planner]
-                model = adapter.get_model("planner")
+                model, planner_effort = adapter.resolve_profile(run["mode"], "planner")
                 self.store.update_run(run_id, active_provider=planner)
                 continue
 
@@ -434,14 +436,18 @@ class OrchestratorEngine:
         for d in plan_decisions:
             self.handoff.log_decision(run_id, planner, d["topic"], d["rationale"])
 
-        default_tier = "executor_eco" if run["mode"] == "eco" else "executor_standard"
+        default_tier = (
+            "executor_eco"
+            if run["mode"] == "eco"
+            else ("executor_power" if run["mode"] == "power" else "executor_standard")
+        )
         cps = [
             {**cp, "model_tier": default_tier}
             for cp in gate_result.checkpoints
         ]
         self.store.create_checkpoints(run_id, cps)
 
-        plan_summary = f"Plano aprovado no Critique Gate com {len(cps)} checkpoints ({planner}/{model})."
+        plan_summary = f"Plano aprovado no Critique Gate com {len(cps)} checkpoints ({planner}/{model} · {planner_effort or 'default'})."
         self.store.update_run(
             run_id,
             plan_markdown=plan_output,
@@ -461,7 +467,7 @@ class OrchestratorEngine:
                 )
                 self._sleep_if_paced()
                 rev_adapter = self.adapters[reviewer]
-                rev_model = rev_adapter.get_model("planner")
+                rev_model, rev_effort = rev_adapter.resolve_profile(run["mode"], "planner")
                 if dry_run:
                     rev_res = self.mock_adapter.simulate_cross_review(
                         run_id=run_id,
@@ -478,6 +484,8 @@ class OrchestratorEngine:
                         project_dir=Path(run["project_dir"]),
                         run_id=run_id,
                         db_path=self.store.db_path,
+                        model_override=rev_model,
+                        effort_override=rev_effort,
                     )
 
                 if rev_res.ok:
@@ -666,7 +674,11 @@ class OrchestratorEngine:
         dry_run = bool(run["dry_run"])
         project_dir = Path(run["project_dir"])
         is_git = self.git_guard.is_git_repo(project_dir)
-        base_tier = "executor_eco" if run["mode"] == "eco" else "executor_standard"
+        base_tier = (
+            "executor_eco"
+            if run["mode"] == "eco"
+            else ("executor_power" if run["mode"] == "power" else "executor_standard")
+        )
 
         self.store.update_run(run_id, status="executing", last_error="")
 
@@ -700,17 +712,21 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 self.store.update_run(run_id, active_provider=active)
 
-            # Determine model tier (auto-escalate if checkpoint marked escalated)
-            tier = "escalation" if next_cp["model_tier"] == "escalation" or next_cp["status"] == "escalated" else base_tier
+            # Determine model tier & effort (auto-escalate if checkpoint marked escalated)
+            is_escalated = next_cp["model_tier"] == "escalation" or next_cp["status"] == "escalated"
+            tier = "escalation" if is_escalated else base_tier
             adapter = self.adapters[active]
-            model = adapter.get_model(tier)
+            model, exec_effort = adapter.resolve_profile(
+                run["mode"], "escalation" if is_escalated else "executor"
+            )
+            display_model = f"{model} · {exec_effort}" if exec_effort else model
 
             self.store.update_checkpoint(
                 next_cp["id"],
                 status="running",
                 provider=active,
                 model_tier=tier,
-                model_name=model,
+                model_name=display_model,
                 started_at=next_cp.get("started_at") or utc_now(),
             )
             self._emit(
@@ -723,6 +739,7 @@ class OrchestratorEngine:
                     "title": next_cp["title"],
                     "model_tier": tier,
                     "model": model,
+                    "effort": exec_effort,
                     "attempt": int(next_cp["attempts"]) + 1,
                 },
             )
@@ -737,7 +754,7 @@ class OrchestratorEngine:
                     checkpoint=next_cp,
                     provider=active,
                     model_tier=tier,
-                    model=model,
+                    model=display_model,
                     project_dir=project_dir,
                     active_decisions=handoff_state.get("active_decisions", []),
                     open_unverified=handoff_state.get("open_unverified", []),
@@ -753,6 +770,8 @@ class OrchestratorEngine:
                     run_id=run_id,
                     checkpoint_id=next_cp["id"],
                     db_path=self.store.db_path,
+                    model_override=model,
+                    effort_override=exec_effort,
                 )
 
             # Case A: Premise flaw flagged -> interrupt and pause for human decision

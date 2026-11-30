@@ -1,21 +1,46 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, subscribeTideEvents } from "./api";
+import { ChatWorkspace } from "./components/ChatWorkspace";
 import { CheckpointFlow } from "./components/CheckpointFlow";
 import { CommandBar } from "./components/CommandBar";
 import { CritiqueDrawer } from "./components/CritiqueDrawer";
+import { CustomizationsView } from "./components/CustomizationsView";
+import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { TideRail } from "./components/TideRail";
 import { WaveCanvas } from "./components/WaveCanvas";
-import type { GitDiffSummary, ProviderInfo, RunSnapshot, TideEvent } from "./types";
+import type {
+  BranchInfo,
+  ChatSnapshot,
+  ChatThread,
+  CustomizationsOverview,
+  ExecutionMode,
+  GitDiffSummary,
+  ProviderInfo,
+  Run,
+  RunSnapshot,
+  TideEvent,
+} from "./types";
 
 export default function App() {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeView, setActiveView] = useState<ActiveView>("orchestrator");
+
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
-  const [mode, setMode] = useState<"eco" | "standard">("eco");
+  const [mode, setMode] = useState<ExecutionMode>("power");
   const [crossReview, setCrossReview] = useState(true);
   const [dryRun, setDryRun] = useState(true);
   const [projectDir, setProjectDir] = useState("");
+
+  const [runsList, setRunsList] = useState<Run[]>([]);
   const [snapshot, setSnapshot] = useState<RunSnapshot | null>(null);
   const [diffSummary, setDiffSummary] = useState<GitDiffSummary | null>(null);
+
+  const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [activeChat, setActiveChat] = useState<ChatSnapshot | null>(null);
+  const [branchInfo, setBranchInfo] = useState<BranchInfo | null>(null);
+  const [customizations, setCustomizations] = useState<CustomizationsOverview | null>(null);
+
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [failoverPulseKey, setFailoverPulseKey] = useState(0);
@@ -23,21 +48,41 @@ export default function App() {
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = snapshot?.run.id ?? null;
 
-  const loadInitial = useCallback(async () => {
+  const refreshBranches = useCallback(async (dir: string) => {
+    if (!dir) return;
     try {
-      const [health, prov] = await Promise.all([api.health(), api.getProviders(false)]);
-      setProjectDir((prev) => prev || health.default_project_dir);
-      setProviders(prov.providers);
+      const b = await api.getBranches(dir);
+      setBranchInfo(b);
+    } catch {
+      setBranchInfo(null);
+    }
+  }, []);
 
+  const refreshCustomizations = useCallback(async (dir?: string) => {
+    try {
+      const ov = await api.getCustomizations(dir || undefined);
+      setCustomizations(ov);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshChats = useCallback(async () => {
+    try {
+      const res = await api.listChats();
+      setThreads(res.threads);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshRuns = useCallback(async () => {
+    try {
       const { runs } = await api.listRuns();
-      if (runs.length > 0 && !activeRunIdRef.current) {
-        const latest = await api.getRun(runs[0].id);
-        setSnapshot(latest);
-      }
-    } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : "Falha ao conectar ao backend na porta 8420."
-      );
+      setRunsList(runs);
+      return runs;
+    } catch {
+      return [];
     }
   }, []);
 
@@ -46,7 +91,7 @@ export default function App() {
       const fresh = await api.getRun(runId);
       setSnapshot(fresh);
     } catch {
-      // transient refresh ignore
+      // ignore
     }
   }, []);
 
@@ -59,9 +104,43 @@ export default function App() {
     }
   }, []);
 
+  const loadInitial = useCallback(async () => {
+    try {
+      const [health, prov, chatsRes, runsRes] = await Promise.all([
+        api.health(),
+        api.getProviders(false),
+        api.listChats(),
+        api.listRuns(),
+      ]);
+      const dir = health.default_project_dir;
+      setProjectDir((prev) => prev || dir);
+      setProviders(prov.providers);
+      setThreads(chatsRes.threads);
+      setRunsList(runsRes.runs);
+      if (runsRes.runs.length > 0 && !activeRunIdRef.current) {
+        const latest = await api.getRun(runsRes.runs[0].id);
+        setSnapshot(latest);
+      }
+      void refreshBranches(dir);
+      void refreshCustomizations(dir);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Falha ao conectar ao backend na porta 8420."
+      );
+    }
+  }, [refreshBranches, refreshCustomizations]);
+
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    if (!projectDir) return;
+    const t = setTimeout(() => {
+      void refreshBranches(projectDir);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [projectDir, refreshBranches]);
 
   useEffect(() => {
     const unsub = subscribeTideEvents(
@@ -77,6 +156,12 @@ export default function App() {
         ) {
           void refreshProviders();
         }
+        if (evt.event_type.startsWith("run.")) {
+          void refreshRuns();
+        }
+        if (evt.event_type.startsWith("chat.")) {
+          void refreshChats();
+        }
         const targetId = evt.run_id || activeRunIdRef.current;
         if (targetId && (!activeRunIdRef.current || targetId === activeRunIdRef.current)) {
           void refreshRun(targetId);
@@ -85,8 +170,9 @@ export default function App() {
       (connected) => setSseConnected(connected)
     );
     return unsub;
-  }, [refreshProviders, refreshRun]);
+  }, [refreshChats, refreshProviders, refreshRun, refreshRuns]);
 
+  // ---- Provider actions ----
   const handleReorder = async (nextOrder: string[]) => {
     setProviders((prev) => {
       const map = new Map(prev.map((p) => [p.provider, p]));
@@ -108,6 +194,7 @@ export default function App() {
       fix_gemini_oauth: fixGeminiOAuth,
     });
     setProviders(res.providers);
+    await refreshCustomizations(projectDir);
   };
 
   const handleUnlock = async (provider: string) => {
@@ -115,6 +202,7 @@ export default function App() {
     setProviders(res.providers);
   };
 
+  // ---- Orchestrator Run actions ----
   const handleStartPlan = async (goal: string) => {
     setBusy(true);
     setErrorBanner(null);
@@ -130,7 +218,7 @@ export default function App() {
       setSnapshot(created);
       const planned = await api.planRun(created.run.id);
       setSnapshot(planned);
-      await refreshProviders();
+      await Promise.all([refreshProviders(), refreshRuns()]);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Erro ao planejar tarefa.");
     } finally {
@@ -200,75 +288,235 @@ export default function App() {
     setDiffSummary(diff);
   };
 
+  const handleSelectRun = async (runId: string) => {
+    const snap = await api.getRun(runId);
+    setSnapshot(snap);
+    setActiveView("orchestrator");
+  };
+
+  // ---- Direct Chat & Branch actions ----
+  const handleNewChat = async (kind: "normal" | "project_branch", branchName?: string) => {
+    setErrorBanner(null);
+    const defaultProv = providers[0]?.provider ?? "gemini";
+    const created = await api.createChat({
+      kind,
+      project_dir: kind === "project_branch" ? projectDir : "",
+      branch_name: kind === "project_branch" ? branchName || branchInfo?.current_branch || "main" : "",
+      provider: defaultProv,
+      dry_run: dryRun,
+    });
+    setActiveChat(created);
+    setActiveView("chat");
+    await refreshChats();
+  };
+
+  const handleSelectChat = async (threadId: string) => {
+    const snap = await api.getChat(threadId);
+    setActiveChat(snap);
+    setActiveView("chat");
+  };
+
+  const handleDeleteChat = async (threadId: string) => {
+    await api.deleteChat(threadId);
+    if (activeChat?.thread.id === threadId) {
+      setActiveChat(null);
+      setActiveView("orchestrator");
+    }
+    await refreshChats();
+  };
+
+  const handleTogglePinChat = async (thread: ChatThread) => {
+    await api.updateChat(thread.id, { pinned: !thread.pinned });
+    await refreshChats();
+  };
+
+  const handleSendChatMessage = async (content: string) => {
+    if (!activeChat) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      const updated = await api.sendChatMessage(activeChat.thread.id, {
+        content,
+        provider: activeChat.thread.provider,
+        model: activeChat.thread.model,
+        effort: activeChat.thread.effort,
+        dry_run: activeChat.thread.dry_run,
+      });
+      setActiveChat(updated);
+      await refreshChats();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateChat = async (patch: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+    branch_name?: string;
+    dry_run?: boolean;
+  }) => {
+    if (!activeChat) return;
+    const updated = await api.updateChat(activeChat.thread.id, patch);
+    setActiveChat(updated);
+    await refreshChats();
+  };
+
+  const handlePromoteChat = async () => {
+    if (!activeChat) return;
+    setBusy(true);
+    setErrorBanner(null);
+    try {
+      const runSnap = await api.promoteChat(activeChat.thread.id, {
+        mode,
+        cross_review: crossReview,
+        dry_run: activeChat.thread.dry_run,
+      });
+      setSnapshot(runSnap);
+      setActiveView("orchestrator");
+      await Promise.all([refreshRuns(), refreshProviders()]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao promover conversa para Run.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSwitchBranch = async (branchName: string, createNew = false) => {
+    if (!projectDir) return;
+    setErrorBanner(null);
+    try {
+      const res = await api.switchBranch({
+        project_dir: projectDir,
+        branch_name: branchName,
+        create_new: createNew,
+      });
+      setBranchInfo(res);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Erro ao alternar branch.");
+    }
+  };
+
   const runStatus = snapshot?.run.status ?? "idle";
 
   return (
-    <div className="relative flex min-h-screen flex-col bg-abyss text-slate-100">
+    <div className="relative flex h-screen w-screen overflow-hidden bg-abyss text-slate-100">
       <WaveCanvas status={runStatus} failoverPulseKey={failoverPulseKey} />
 
-      <TideRail
-        providers={providers}
-        sseConnected={sseConnected}
-        runStatus={runStatus}
-        mode={mode}
-        crossReview={crossReview}
-        dryRun={dryRun}
-        projectDir={projectDir}
-        onModeChange={setMode}
-        onCrossReviewChange={setCrossReview}
-        onDryRunChange={setDryRun}
-        onProjectDirChange={setProjectDir}
-        onReorder={handleReorder}
-        onRevalidate={handleRevalidate}
-        onUnlock={handleUnlock}
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        activeView={activeView}
+        activeChatId={activeChat?.thread.id ?? null}
+        activeRunId={snapshot?.run.id ?? null}
+        threads={threads}
+        runs={runsList}
+        branchInfo={branchInfo}
+        skillsCount={customizations?.skills.length ?? 0}
+        mcpsCount={customizations?.mcps.length ?? 0}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onSelectView={setActiveView}
+        onNewNormalChat={() => handleNewChat("normal")}
+        onNewProjectBranchChat={(b) => handleNewChat("project_branch", b)}
+        onSelectChat={handleSelectChat}
+        onDeleteChat={handleDeleteChat}
+        onTogglePinChat={handleTogglePinChat}
+        onSelectRun={handleSelectRun}
+        onSwitchBranch={handleSwitchBranch}
       />
 
-      {errorBanner && (
-        <div className="relative z-20 mx-auto mt-4 w-full max-w-[1440px] px-6">
-          <div className="rounded-xl border border-tide-amber/35 bg-tide-amber/10 px-4 py-3 text-xs text-tide-amber flex items-center justify-between">
-            <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="underline ml-4"
-            >
-              fechar
-            </button>
+      {/* Right Main Area */}
+      <div className="relative z-10 flex flex-1 flex-col overflow-hidden">
+        {errorBanner && (
+          <div className="relative z-30 mx-6 mt-4">
+            <div className="rounded-xl border border-tide-amber/35 bg-tide-amber/10 px-4 py-2.5 text-xs text-tide-amber flex items-center justify-between">
+              <span>{errorBanner}</span>
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                className="underline ml-4"
+              >
+                fechar
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Main 2-column Calm Workspace */}
-      <main className="relative z-10 mx-auto grid w-full max-w-[1440px] flex-1 grid-cols-1 gap-6 px-6 py-6 lg:grid-cols-12">
-        <div className="lg:col-span-5">
-          <CheckpointFlow
-            run={snapshot?.run ?? null}
-            checkpoints={snapshot?.checkpoints ?? []}
-          />
-        </div>
-        <div className="lg:col-span-7">
-          <CritiqueDrawer
-            run={snapshot?.run ?? null}
-            critiques={snapshot?.critiques ?? []}
-            decisions={snapshot?.decisions ?? []}
-            events={snapshot?.events ?? []}
-            diffSummary={diffSummary}
+        {activeView === "orchestrator" && (
+          <div className="flex flex-1 flex-col overflow-y-auto">
+            <TideRail
+              providers={providers}
+              sseConnected={sseConnected}
+              runStatus={runStatus}
+              mode={mode}
+              crossReview={crossReview}
+              dryRun={dryRun}
+              projectDir={projectDir}
+              onModeChange={setMode}
+              onCrossReviewChange={setCrossReview}
+              onDryRunChange={setDryRun}
+              onProjectDirChange={setProjectDir}
+              onReorder={handleReorder}
+              onRevalidate={handleRevalidate}
+              onUnlock={handleUnlock}
+            />
+
+            <main className="mx-auto grid w-full max-w-[1440px] flex-1 grid-cols-1 gap-6 px-6 py-6 lg:grid-cols-12">
+              <div className="lg:col-span-5">
+                <CheckpointFlow
+                  run={snapshot?.run ?? null}
+                  checkpoints={snapshot?.checkpoints ?? []}
+                />
+              </div>
+              <div className="lg:col-span-7">
+                <CritiqueDrawer
+                  run={snapshot?.run ?? null}
+                  critiques={snapshot?.critiques ?? []}
+                  decisions={snapshot?.decisions ?? []}
+                  events={snapshot?.events ?? []}
+                  diffSummary={diffSummary}
+                  busy={busy}
+                  onApprove={handleApprove}
+                  onAdjust={handleAdjust}
+                  onResumeFlaw={handleResumeFlaw}
+                  onRefreshDiff={handleRefreshDiff}
+                />
+              </div>
+            </main>
+
+            <CommandBar
+              run={snapshot?.run ?? null}
+              busy={busy}
+              onStartPlan={handleStartPlan}
+              onPause={handlePause}
+              onFailover={handleFailover}
+            />
+          </div>
+        )}
+
+        {activeView === "chat" && activeChat && (
+          <ChatWorkspace
+            snapshot={activeChat}
+            providers={providers}
+            branchInfo={branchInfo}
+            orchestratorMode={mode}
             busy={busy}
-            onApprove={handleApprove}
-            onAdjust={handleAdjust}
-            onResumeFlaw={handleResumeFlaw}
-            onRefreshDiff={handleRefreshDiff}
+            onSendMessage={handleSendChatMessage}
+            onUpdateThread={handleUpdateChat}
+            onPromoteToRun={handlePromoteChat}
           />
-        </div>
-      </main>
+        )}
 
-      <CommandBar
-        run={snapshot?.run ?? null}
-        busy={busy}
-        onStartPlan={handleStartPlan}
-        onPause={handlePause}
-        onFailover={handleFailover}
-      />
+        {activeView === "customizations" && (
+          <CustomizationsView
+            overview={customizations}
+            projectDir={projectDir}
+            onRefresh={() => refreshCustomizations(projectDir)}
+            onPropagateAll={() => handleRevalidate(undefined, false)}
+          />
+        )}
+      </div>
     </div>
   );
 }

@@ -455,3 +455,178 @@ class StateStore:
             "critiques": self.list_critiques(run_id),
             "events": self.list_events(run_id, limit=200),
         }
+
+    # ---- Chat Threads & Messages (Normal Chats + Project-by-Branch Chats) ----
+    def create_chat_thread(
+        self,
+        *,
+        title: str | None = None,
+        kind: str = "normal",
+        project_dir: str = "",
+        branch_name: str = "",
+        provider: str = "gemini",
+        model: str = "",
+        effort: str = "",
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        tid = f"chat-{uuid.uuid4().hex[:10]}"
+        now = utc_now()
+        default_title = (
+            f"{Path(project_dir).name} ({branch_name})"
+            if kind == "project_branch" and project_dir and branch_name
+            else "Nova Conversa"
+        )
+        clean_title = (title or default_title).strip()[:80] or "Nova Conversa"
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_threads (
+                    id, title, kind, project_dir, branch_name, provider, model, effort,
+                    dry_run, linked_run_id, pinned, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)
+                """,
+                (
+                    tid,
+                    clean_title,
+                    kind,
+                    project_dir,
+                    branch_name,
+                    provider,
+                    model,
+                    effort,
+                    1 if dry_run else 0,
+                    now,
+                    now,
+                ),
+            )
+        return self.get_chat_thread(tid)  # type: ignore[return-value]
+
+    def get_chat_thread(self, thread_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_threads WHERE id = ?", (thread_id,)
+            ).fetchone()
+            return self._row_to_thread(row) if row else None
+
+    def list_chat_threads(self, limit: int = 60) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, (SELECT COUNT(*) FROM chat_messages m WHERE m.thread_id = t.id) AS message_count
+                FROM chat_threads t
+                ORDER BY t.pinned DESC, t.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_thread(r) for r in rows]
+
+    def update_chat_thread(self, thread_id: str, **fields: Any) -> dict[str, Any] | None:
+        allowed = {
+            "title",
+            "project_dir",
+            "branch_name",
+            "provider",
+            "model",
+            "effort",
+            "dry_run",
+            "linked_run_id",
+            "pinned",
+        }
+        updates: list[str] = []
+        values: list[Any] = []
+        for k, v in fields.items():
+            if k not in allowed or v is None:
+                continue
+            if k in {"dry_run", "pinned"}:
+                v = 1 if v else 0
+            updates.append(f"{k} = ?")
+            values.append(v)
+        if not updates:
+            return self.get_chat_thread(thread_id)
+        updates.append("updated_at = ?")
+        values.append(utc_now())
+        values.append(thread_id)
+        with self.connect() as conn:
+            conn.execute(
+                f"UPDATE chat_threads SET {', '.join(updates)} WHERE id = ?", values
+            )
+        return self.get_chat_thread(thread_id)
+
+    def delete_chat_thread(self, thread_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM chat_threads WHERE id = ?", (thread_id,))
+            return cur.rowcount > 0
+
+    def add_chat_message(
+        self,
+        *,
+        thread_id: str,
+        role: str,
+        content: str,
+        provider: str = "",
+        model: str = "",
+        effort: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        mid = f"msg-{uuid.uuid4().hex[:10]}"
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_messages (
+                    id, thread_id, role, content, provider, model, effort, metadata, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    thread_id,
+                    role,
+                    content,
+                    provider,
+                    model,
+                    effort,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now, thread_id)
+            )
+            row = conn.execute(
+                "SELECT * FROM chat_messages WHERE id = ?", (mid,)
+            ).fetchone()
+        return self._row_to_message(row)  # type: ignore[arg-type]
+
+    def list_chat_messages(self, thread_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE thread_id = ? ORDER BY created_at ASC LIMIT ?",
+                (thread_id, limit),
+            ).fetchall()
+            return [self._row_to_message(r) for r in rows]
+
+    def get_chat_snapshot(self, thread_id: str) -> dict[str, Any] | None:
+        thread = self.get_chat_thread(thread_id)
+        if not thread:
+            return None
+        return {
+            "thread": thread,
+            "messages": self.list_chat_messages(thread_id),
+        }
+
+    @staticmethod
+    def _row_to_thread(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["dry_run"] = bool(d["dry_run"])
+        d["pinned"] = bool(d["pinned"])
+        return d
+
+    @staticmethod
+    def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["metadata"] = json.loads(d["metadata"])
+        except Exception:
+            d["metadata"] = {}
+        return d

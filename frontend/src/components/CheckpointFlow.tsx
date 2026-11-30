@@ -25,6 +25,11 @@ function tierBadge(tier: string) {
         label: "Escalado → Topo",
         cls: "border-tide-amber/40 bg-tide-amber/15 text-tide-amber",
       };
+    case "executor_power":
+      return {
+        label: "Máximo",
+        cls: "border-tide-action/35 bg-tide-action/15 text-tide-glacial",
+      };
     case "executor_standard":
       return {
         label: "Padrão",

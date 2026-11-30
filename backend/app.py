@@ -18,14 +18,28 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from backend.db.store import StateStore
+from backend.orchestrator.chat_service import ChatService
+from backend.orchestrator.customizations import (
+    discover_mcps,
+    discover_rules_and_hooks,
+    discover_skills,
+    inspect_git_branches,
+    read_skill_content,
+    switch_git_branch,
+)
 from backend.orchestrator.engine import OrchestratorEngine
 from backend.orchestrator.models import (
     AdjustPlanRequest,
     ApproveRunRequest,
+    CreateChatRequest,
     CreateRunRequest,
+    PromoteChatRequest,
     ProviderOrderRequest,
     ResumeFlawRequest,
     RevalidateRequest,
+    SendChatMessageRequest,
+    SwitchBranchRequest,
+    UpdateChatRequest,
 )
 from backend.paths import get_repo_root
 
@@ -38,8 +52,8 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(
         title="Agent Tide API",
-        version="0.1.0",
-        description="Local subscription-only multi-agent orchestrator (Gemini, Claude, ChatGPT).",
+        version="0.2.0",
+        description="Local subscription-only multi-agent orchestrator, chat workspace & customizations hub.",
     )
     app.add_middleware(
         CORSMiddleware,
@@ -58,15 +72,20 @@ def create_app(
     orch = engine or OrchestratorEngine(
         store=state_store, dry_run_step_delay_s=dry_run_step_delay_s
     )
+    chats = ChatService(orch)
     app.state.store = state_store
     app.state.engine = orch
+    app.state.chats = chats
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        default_dir = str(get_repo_root())
+        branch_info = inspect_git_branches(default_dir)
         return {
             "ok": True,
             "wal_mode": state_store.get_journal_mode(),
-            "default_project_dir": str(get_repo_root()),
+            "default_project_dir": default_dir,
+            "default_branch": branch_info.get("current_branch", ""),
         }
 
     # ---- Providers ----
@@ -100,9 +119,9 @@ def create_app(
         cd = orch.unlock_provider(provider)
         return {"cooldown": cd, "providers": orch.list_providers_status(refresh=False)}
 
-    # ---- Runs ----
+    # ---- Orchestrated Runs ----
     @app.get("/api/runs")
-    def list_runs(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    def list_runs(limit: int = Query(default=25, ge=1, le=100)) -> dict[str, Any]:
         return {"runs": state_store.list_runs(limit=limit)}
 
     @app.post("/api/runs")
@@ -187,6 +206,112 @@ def create_app(
         if not run:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' não encontrada.")
         return orch.git_guard.get_diff_summary(run["project_dir"])
+
+    # ---- Direct Chats & Project-by-Branch Threads ----
+    @app.get("/api/chats")
+    def list_chats(limit: int = Query(default=60, ge=1, le=200)) -> dict[str, Any]:
+        return {"threads": state_store.list_chat_threads(limit=limit)}
+
+    @app.post("/api/chats")
+    def create_chat(body: CreateChatRequest) -> dict[str, Any]:
+        return chats.create_thread(
+            title=body.title,
+            kind=body.kind,
+            project_dir=body.project_dir,
+            branch_name=body.branch_name,
+            provider=body.provider,
+            model=body.model,
+            effort=body.effort,
+            dry_run=body.dry_run,
+        )
+
+    @app.get("/api/chats/{thread_id}")
+    def get_chat(thread_id: str) -> dict[str, Any]:
+        snap = state_store.get_chat_snapshot(thread_id)
+        if not snap:
+            raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
+        return snap
+
+    @app.patch("/api/chats/{thread_id}")
+    def patch_chat(thread_id: str, body: UpdateChatRequest) -> dict[str, Any]:
+        updated = state_store.update_chat_thread(
+            thread_id,
+            title=body.title,
+            provider=body.provider,
+            model=body.model,
+            effort=body.effort,
+            branch_name=body.branch_name,
+            dry_run=body.dry_run,
+            pinned=body.pinned,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
+        return state_store.get_chat_snapshot(thread_id)  # type: ignore[return-value]
+
+    @app.delete("/api/chats/{thread_id}")
+    def delete_chat(thread_id: str) -> dict[str, Any]:
+        ok = state_store.delete_chat_thread(thread_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
+        return {"ok": True}
+
+    @app.post("/api/chats/{thread_id}/messages")
+    def send_chat_message(thread_id: str, body: SendChatMessageRequest) -> dict[str, Any]:
+        try:
+            return chats.send_message(
+                thread_id,
+                content=body.content,
+                provider=body.provider,
+                model=body.model,
+                effort=body.effort,
+                dry_run=body.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/chats/{thread_id}/promote")
+    def promote_chat(thread_id: str, body: PromoteChatRequest) -> dict[str, Any]:
+        try:
+            return chats.promote_to_run(
+                thread_id,
+                mode=body.mode,
+                cross_review=body.cross_review,
+                dry_run=body.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # ---- Project Branches ----
+    @app.get("/api/projects/branches")
+    def get_project_branches(project_dir: str = Query(..., min_length=1)) -> dict[str, Any]:
+        return inspect_git_branches(project_dir)
+
+    @app.post("/api/projects/branches/switch")
+    def post_switch_branch(body: SwitchBranchRequest) -> dict[str, Any]:
+        res = switch_git_branch(
+            body.project_dir, body.branch_name, create_new=body.create_new
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "Erro ao trocar branch."))
+        return res
+
+    # ---- Customizations Discovery (Skills, MCPs, Rules & Hooks) ----
+    @app.get("/api/customizations/overview")
+    def get_customizations_overview(project_dir: str | None = None) -> dict[str, Any]:
+        return {
+            "skills": discover_skills(home_dir=orch.home_dir, project_dir=project_dir),
+            "mcps": discover_mcps(home_dir=orch.home_dir),
+            "rules_and_hooks": discover_rules_and_hooks(
+                home_dir=orch.home_dir, project_dir=project_dir
+            ),
+        }
+
+    @app.get("/api/customizations/skill")
+    def get_skill_detail(path: str = Query(..., min_length=1), project_dir: str | None = None) -> dict[str, Any]:
+        detail = read_skill_content(path, home_dir=orch.home_dir, project_dir=project_dir)
+        if not detail:
+            raise HTTPException(status_code=404, detail="Skill não encontrada ou fora das pastas autorizadas.")
+        return detail
 
     # ---- Real-Time SSE Stream ----
     @app.get("/api/events/stream")

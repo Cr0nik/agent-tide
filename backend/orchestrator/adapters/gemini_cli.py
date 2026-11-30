@@ -1,4 +1,8 @@
-"""Gemini official CLI adapter (Google OAuth only, stdin prompt, --skip-trust, shell=False)."""
+"""Gemini / Antigravity official CLI adapter (Google OAuth only, Neon XHigh + Hydrogen High, shell=False).
+
+Prefers Antigravity CLI (`agy.exe`, which natively supports Gemini 4 Neon / Hydrogen + `--effort`)
+and cleanly falls back to `@google/gemini-cli` (`gemini.cmd`) when `agy` is absent.
+"""
 
 from __future__ import annotations
 
@@ -12,14 +16,41 @@ from backend.scripts.register_stack import resolve_executable
 class GeminiCLIAdapter(BaseCLIAdapter):
     provider_name = "gemini"
 
+    def resolve_agy_binary(self) -> str | None:
+        return resolve_executable(
+            "agy",
+            extra_candidates=[
+                self.home_dir / ".gemini" / "bin" / "agy.exe",
+                self.home_dir / ".gemini" / "bin" / "agy",
+            ],
+        )
+
     def resolve_binary(self) -> str | None:
-        return resolve_executable("gemini")
+        return self.resolve_agy_binary() or resolve_executable("gemini")
+
+    @staticmethod
+    def _is_agy_binary(executable: str) -> bool:
+        return Path(executable).stem.lower() == "agy"
+
+    def uses_stdin_prompt(self, executable: str) -> bool:
+        # `agy.exe` is a native Go binary where `--print=<prompt>` carries the prompt directly
+        # (no 8191-char cmd.exe limit), whereas `gemini.cmd` is a Windows batch shim using stdin.
+        return not self._is_agy_binary(executable)
 
     def check_auth(self, executable: str) -> tuple[bool, str]:
         gemini_dir = self.home_dir / ".gemini"
         settings_path = gemini_dir / "settings.json"
         oauth_creds = gemini_dir / "oauth_creds.json"
         accounts = gemini_dir / "google_accounts.json"
+
+        is_agy = self._is_agy_binary(executable)
+        if is_agy:
+            ag_state = gemini_dir / "antigravity" / "antigravity_state.pbtxt"
+            if ag_state.exists() or oauth_creds.exists() or accounts.exists():
+                return (
+                    True,
+                    "Autenticado via Google OAuth (Antigravity CLI · Neon XHigh / Hydrogen High).",
+                )
 
         selected_type = ""
         if settings_path.exists():
@@ -52,6 +83,17 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             return True, "Autenticado via Google OAuth (assinatura consumer)."
         return False, "Aguardando login Google OAuth: execute `gemini` e selecione 'Login with Google'."
 
+    def _map_model_for_binary(self, executable: str, model: str) -> str:
+        if self._is_agy_binary(executable):
+            return model
+        # Fallback cleanly if running `@google/gemini-cli` without `agy.exe`
+        if any(tag in model.lower() for tag in ("neon", "hydrogen", "3.8-flash", "carbon", "argon")):
+            fb = self.config.get("fallback_models") or {}
+            if "flash" in model.lower():
+                return str(fb.get("executor_eco") or "gemini-3.5-flash")
+            return str(fb.get("planner") or "gemini-3.1-pro-preview")
+        return model
+
     def build_command(
         self,
         *,
@@ -59,10 +101,33 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         stage: str,
         model: str,
         project_dir: Path,
+        effort: str = "",
+        prompt: str = "",
     ) -> list[str]:
-        # Verified via `gemini --help`:
-        # -p appends to stdin input; --skip-trust enables MCP servers in non-interactive runs.
-        approval = "plan" if stage in {"plan", "cross_review"} else "auto_edit"
+        mapped_model = self._map_model_for_binary(executable, model)
+
+        if self._is_agy_binary(executable):
+            # Verified via `agy.exe --help` & `agy.exe models`:
+            # --model <id>, --effort <low|medium|high|xhigh|max>, --mode <plan|accept-edits|auto>,
+            # --output-format json, --print=<prompt>
+            ag_mode = "plan" if stage in {"plan", "cross_review", "chat"} else "accept-edits"
+            cmd = [
+                executable,
+                "--output-format",
+                "json",
+                "--mode",
+                ag_mode,
+            ]
+            if mapped_model:
+                cmd.extend(["--model", mapped_model])
+            if effort in {"low", "medium", "high", "xhigh", "max"}:
+                cmd.extend(["--effort", effort])
+            safe_prompt = prompt if len(prompt) <= 24000 else prompt[:24000]
+            cmd.append(f"--print={safe_prompt}")
+            return cmd
+
+        # Fallback: `@google/gemini-cli` (`gemini.cmd`) using stdin prompt
+        approval = "plan" if stage in {"plan", "cross_review", "chat"} else "auto_edit"
         cmd = [
             executable,
             "-p",
@@ -73,18 +138,24 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             approval,
             "--skip-trust",
         ]
-        if model:
-            cmd.extend(["-m", model])
+        if mapped_model:
+            cmd.extend(["-m", mapped_model])
         return cmd
 
     def parse_output(self, stdout: str, stderr: str) -> str:
         raw = stdout.strip()
         if not raw:
             return stderr.strip()
-        try:
-            data = json.loads(raw)
-            if isinstance(data, dict):
-                return str(data.get("response") or data.get("text") or data.get("result") or raw)
-        except Exception:
-            pass
+        # `agy.exe --output-format json` emits JSON with `response` field
+        for candidate in (raw, raw.splitlines()[-1].strip() if raw.splitlines() else ""):
+            if not candidate.startswith("{"):
+                continue
+            try:
+                data = json.loads(candidate)
+                if isinstance(data, dict):
+                    resp = data.get("response") or data.get("text") or data.get("result")
+                    if resp:
+                        return str(resp)
+            except Exception:
+                continue
         return raw

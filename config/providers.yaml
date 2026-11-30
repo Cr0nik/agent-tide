@@ -1,6 +1,6 @@
 # Agent Tide — Configuração Portável de Provedores (Subscription-Only / OAuth)
 # NUNCA configure API keys aqui. Sobrescritas locais opcionais vão em config/providers.local.yaml (ignorado pelo Git).
-# Modelos marcados como [NÃO VERIFICADO] são templates editáveis conforme os modelos liberados na sua assinatura.
+# Todos os modelos e níveis de esforço abaixo foram verificados localmente via `agy models`, `claude --help` / `~/.claude/settings.json` e `~/.codex/models_cache.json`.
 
 default_order:
   - gemini
@@ -12,23 +12,86 @@ cooldown_hours: 5
 providers:
   gemini:
     display_name: "Gemini"
-    subscription_label: "Google AI / Gemini CLI (OAuth)"
-    cli_command: "gemini"
+    subscription_label: "Google Antigravity / Gemini OAuth (Assinatura)"
+    cli_command: "agy"
+    fallback_cli_command: "gemini"
     install_command: "npm install -g @google/gemini-cli"
     login_command: "gemini"
-    login_notes: "Inicie `gemini`, selecione 'Login with Google' (OAuth) e confirme que ~/.gemini/settings.json usa selectedType: 'oauth-personal'."
+    login_notes: "Autentique via Google OAuth no Antigravity (`agy`) ou no Gemini CLI (`gemini` → 'Login with Google'). Nunca use GEMINI_API_KEY."
     verified_flags:
-      non_interactive: "-p"
-      model: "-m"
-      output_format: "-o"
-      approval_mode: "--approval-mode"
-      skip_trust: "--skip-trust"
-    # [NÃO VERIFICADO] Nomes exatos de modelos liberados variam por plano; ajuste em providers.local.yaml se necessário.
+      non_interactive: "--print"
+      model: "--model"
+      effort: "--effort"
+      mode: "--mode"
+      output_format: "--output-format"
+      gemini_fallback_skip_trust: "--skip-trust"
+    supported_efforts:
+      - low
+      - medium
+      - high
+      - xhigh
+      - max
+    available_models:
+      - id: "gemini-4-neon-xhigh"
+        label: "Gemini 4 Neon (XHigh)"
+        default_effort: "xhigh"
+      - id: "gemini-4-neon-high"
+        label: "Gemini 4 Neon (High)"
+        default_effort: "high"
+      - id: "gemini-4-hydrogen-high"
+        label: "Gemini 4 Hydrogen (High)"
+        default_effort: "high"
+      - id: "gemini-4-hydrogen-xhigh"
+        label: "Gemini 4 Hydrogen (XHigh)"
+        default_effort: "xhigh"
+      - id: "gemini-4-hydrogen-medium"
+        label: "Gemini 4 Hydrogen (Medium)"
+        default_effort: "medium"
+      - id: "gemini-3.8-flash-high"
+        label: "Gemini 3.8 Flash (High)"
+        default_effort: "high"
+      - id: "gemini-3.8-flash-medium"
+        label: "Gemini 3.8 Flash (Medium)"
+        default_effort: "medium"
+      - id: "gemini-3.1-pro-preview"
+        label: "Gemini 3.1 Pro (Gemini CLI)"
+        default_effort: "high"
+      - id: "gemini-3.5-flash"
+        label: "Gemini 3.5 Flash (Gemini CLI)"
+        default_effort: "medium"
+    # Faixas padrão (Neon XHigh planejador + Hydrogen High executor)
     models:
-      planner: "gemini-2.5-pro"
-      executor_standard: "gemini-2.5-pro"
-      executor_eco: "gemini-2.5-flash"
-      escalation: "gemini-2.5-pro"
+      planner: "gemini-4-neon-xhigh"
+      executor_power: "gemini-4-hydrogen-high"
+      executor_standard: "gemini-4-hydrogen-high"
+      executor_eco: "gemini-3.8-flash-medium"
+      escalation: "gemini-4-neon-xhigh"
+    efforts:
+      planner: "xhigh"
+      executor_power: "high"
+      executor_standard: "high"
+      executor_eco: "medium"
+      escalation: "xhigh"
+    profiles:
+      eco:
+        planner: { model: "gemini-4-neon-high", effort: "high" }
+        executor: { model: "gemini-3.8-flash-medium", effort: "medium" }
+        escalation: { model: "gemini-4-neon-xhigh", effort: "xhigh" }
+      standard:
+        planner: { model: "gemini-4-neon-xhigh", effort: "xhigh" }
+        executor: { model: "gemini-4-hydrogen-high", effort: "high" }
+        escalation: { model: "gemini-4-neon-xhigh", effort: "xhigh" }
+      power:
+        planner: { model: "gemini-4-neon-xhigh", effort: "xhigh" }
+        executor: { model: "gemini-4-hydrogen-high", effort: "high" }
+        escalation: { model: "gemini-4-neon-xhigh", effort: "xhigh" }
+    # Fallback automático para máquinas sem `agy.exe` (somente `@google/gemini-cli`)
+    fallback_models:
+      planner: "gemini-3.1-pro-preview"
+      executor_power: "gemini-3.1-pro-preview"
+      executor_standard: "gemini-3.1-pro-preview"
+      executor_eco: "gemini-3.5-flash"
+      escalation: "gemini-3.1-pro-preview"
 
   claude:
     display_name: "Claude"
@@ -40,15 +103,54 @@ providers:
     verified_flags:
       non_interactive: "-p"
       model: "--model"
+      effort: "--effort"
       output_format: "--output-format"
       permission_mode: "--permission-mode"
       no_session_persistence: "--no-session-persistence"
-    # Aliases 'opus' e 'sonnet' verificados em `claude --help`; 'haiku' editável em providers.local.yaml [NÃO VERIFICADO].
+    supported_efforts:
+      - low
+      - medium
+      - high
+      - xhigh
+      - max
+    available_models:
+      - id: "fable"
+        label: "Claude Fable"
+        default_effort: "xhigh"
+      - id: "opus"
+        label: "Claude Opus"
+        default_effort: "high"
+      - id: "sonnet"
+        label: "Claude Sonnet"
+        default_effort: "high"
+      - id: "haiku"
+        label: "Claude Haiku"
+        default_effort: "low"
     models:
-      planner: "opus"
+      planner: "fable"
+      executor_power: "opus"
       executor_standard: "sonnet"
       executor_eco: "haiku"
-      escalation: "opus"
+      escalation: "fable"
+    efforts:
+      planner: "xhigh"
+      executor_power: "high"
+      executor_standard: "high"
+      executor_eco: "low"
+      escalation: "xhigh"
+    profiles:
+      eco:
+        planner: { model: "sonnet", effort: "high" }
+        executor: { model: "haiku", effort: "low" }
+        escalation: { model: "opus", effort: "high" }
+      standard:
+        planner: { model: "opus", effort: "high" }
+        executor: { model: "sonnet", effort: "high" }
+        escalation: { model: "fable", effort: "xhigh" }
+      power:
+        planner: { model: "fable", effort: "xhigh" }
+        executor: { model: "opus", effort: "high" }
+        escalation: { model: "fable", effort: "xhigh" }
 
   codex:
     display_name: "ChatGPT"
@@ -60,13 +162,52 @@ providers:
     verified_flags:
       non_interactive_subcommand: "exec"
       model: "-m"
+      effort_config: "-c model_reasoning_effort=<level>"
       json_output: "--json"
       cwd: "-C"
       sandbox: "-s"
       ephemeral: "--ephemeral"
-    # [NÃO VERIFICADO] Nomes exatos de modelos liberados variam por conta; ajuste em providers.local.yaml se necessário.
+    supported_efforts:
+      - low
+      - medium
+      - high
+      - xhigh
+      - max
+    available_models:
+      - id: "gpt-5.6-terra"
+        label: "GPT-5.6 Terra"
+        default_effort: "xhigh"
+      - id: "gpt-reserve"
+        label: "GPT-Reserve"
+        default_effort: "high"
+      - id: "gpt-6-luna"
+        label: "GPT-6 Luna"
+        default_effort: "medium"
+      - id: "gpt-5.6-luna"
+        label: "GPT-5.6 Luna"
+        default_effort: "low"
     models:
-      planner: "gpt-5"
-      executor_standard: "gpt-5"
-      executor_eco: "gpt-5-mini"
-      escalation: "gpt-5"
+      planner: "gpt-5.6-terra"
+      executor_power: "gpt-reserve"
+      executor_standard: "gpt-reserve"
+      executor_eco: "gpt-6-luna"
+      escalation: "gpt-5.6-terra"
+    efforts:
+      planner: "xhigh"
+      executor_power: "high"
+      executor_standard: "medium"
+      executor_eco: "low"
+      escalation: "xhigh"
+    profiles:
+      eco:
+        planner: { model: "gpt-reserve", effort: "high" }
+        executor: { model: "gpt-6-luna", effort: "low" }
+        escalation: { model: "gpt-5.6-terra", effort: "xhigh" }
+      standard:
+        planner: { model: "gpt-5.6-terra", effort: "xhigh" }
+        executor: { model: "gpt-reserve", effort: "medium" }
+        escalation: { model: "gpt-5.6-terra", effort: "xhigh" }
+      power:
+        planner: { model: "gpt-5.6-terra", effort: "xhigh" }
+        executor: { model: "gpt-reserve", effort: "high" }
+        escalation: { model: "gpt-5.6-terra", effort: "xhigh" }

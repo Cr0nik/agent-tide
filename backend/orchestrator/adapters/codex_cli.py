@@ -1,4 +1,4 @@
-"""Codex official CLI adapter (ChatGPT subscription OAuth only, stdin prompt, fallback stdout truncation)."""
+"""Codex official CLI adapter (ChatGPT subscription OAuth only, -m + model_reasoning_effort, stdin prompt)."""
 
 from __future__ import annotations
 
@@ -50,10 +50,12 @@ class CodexCLIAdapter(BaseCLIAdapter):
         stage: str,
         model: str,
         project_dir: Path,
+        effort: str = "",
+        prompt: str = "",
     ) -> list[str]:
-        # Verified via `codex exec --help`:
-        # `codex exec -m <MODEL> --json -C <DIR> -s <SANDBOX> --ephemeral -` reads full prompt from stdin.
-        sandbox = "read-only" if stage in {"plan", "cross_review"} else "workspace-write"
+        # Verified via `codex exec --help` and `~/.codex/config.toml`:
+        # `codex exec -m <MODEL> -c model_reasoning_effort="<effort>" --json -C <DIR> -s <SANDBOX> --ephemeral -`
+        sandbox = "read-only" if stage in {"plan", "cross_review", "chat"} else "workspace-write"
         cmd = [
             executable,
             "exec",
@@ -66,11 +68,12 @@ class CodexCLIAdapter(BaseCLIAdapter):
         ]
         if model:
             cmd.extend(["-m", model])
+        if effort in {"low", "medium", "high", "xhigh", "max", "ultra"}:
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
         cmd.append("-")
         return cmd
 
     def parse_output(self, stdout: str, stderr: str) -> str:
-        # Codex `--json` emits JSONL events; extract final assistant message if present.
         last_msg = ""
         for line in stdout.splitlines():
             line = line.strip()
@@ -103,6 +106,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
         checkpoint_id: str = "",
         db_path: Path | None = None,
         timeout: int = 300,
+        model_override: str = "",
+        effort_override: str = "",
     ) -> AdapterResult:
         res = super().invoke(
             stage=stage,
@@ -113,8 +118,9 @@ class CodexCLIAdapter(BaseCLIAdapter):
             checkpoint_id=checkpoint_id,
             db_path=db_path,
             timeout=timeout,
+            model_override=model_override,
+            effort_override=effort_override,
         )
-        # Apply intelligent stdout compression when native RTK hook is unavailable
         exe = self.resolve_binary()
         if not check_codex_hooks_support(exe):
             res.output_text = compress_stdout(res.output_text, max_chars=6000)

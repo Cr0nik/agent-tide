@@ -40,7 +40,7 @@ class CreateRunRequest(BaseModel):
     goal: str = Field(..., min_length=3)
     project_dir: str = Field(..., min_length=1)
     title: str | None = None
-    mode: str = Field(default="eco", pattern="^(eco|standard)$")
+    mode: str = Field(default="power", pattern="^(eco|standard|power)$")
     cross_review: bool = True
     dry_run: bool = False
     provider_order: list[str] | None = None
@@ -68,3 +68,45 @@ class RevalidateRequest(BaseModel):
     provider: str | None = None
     workspace_dir: str | None = None
     fix_gemini_oauth: bool = False
+
+
+# ---- Direct Chats & Project-by-Branch Models ----
+class CreateChatRequest(BaseModel):
+    title: str | None = None
+    kind: str = Field(default="normal", pattern="^(normal|project_branch)$")
+    project_dir: str = ""
+    branch_name: str = ""
+    provider: str = "gemini"
+    model: str = ""
+    effort: str = ""
+    dry_run: bool = True
+
+
+class UpdateChatRequest(BaseModel):
+    title: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    branch_name: str | None = None
+    dry_run: bool | None = None
+    pinned: bool | None = None
+
+
+class SendChatMessageRequest(BaseModel):
+    content: str = Field(..., min_length=1)
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    dry_run: bool | None = None
+
+
+class PromoteChatRequest(BaseModel):
+    mode: str = Field(default="power", pattern="^(eco|standard|power)$")
+    cross_review: bool = True
+    dry_run: bool = True
+
+
+class SwitchBranchRequest(BaseModel):
+    project_dir: str = Field(..., min_length=1)
+    branch_name: str = Field(..., min_length=1)
+    create_new: bool = False

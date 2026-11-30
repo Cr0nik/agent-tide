@@ -1,0 +1,297 @@
+"""Local customizations discovery (Skills, MCP servers, Rules & Hooks) and Git branch inspector.
+
+Zero hardcoded user paths: resolves everything dynamically via Path.home() and target project_dir.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import tomlkit
+
+from backend.paths import get_master_rules_path, get_user_home
+from backend.scripts.sync_rules import compute_rules_hash, inspect_rule_file
+
+FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+
+
+def _parse_skill_frontmatter(skill_md: Path) -> tuple[str, str]:
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    name = skill_md.parent.name
+    desc = ""
+    m = FRONTMATTER_RE.match(text)
+    if m:
+        block = m.group(1)
+        for line in block.splitlines():
+            if line.lower().startswith("name:"):
+                name = line.split(":", 1)[1].strip().strip('"\'')
+            elif line.lower().startswith("description:"):
+                desc = line.split(":", 1)[1].strip().strip('"\'')
+    if not desc:
+        for line in text.splitlines():
+            clean = line.strip().lstrip("# ").strip()
+            if clean and not clean.startswith("---"):
+                desc = clean[:180]
+                break
+    return name, desc
+
+
+def _skill_roots(home: Path, project_dir: Path | None = None) -> list[tuple[str, Path]]:
+    roots: list[tuple[str, Path]] = [
+        ("Antigravity Built-in", home / ".gemini" / "antigravity" / "builtin" / "skills"),
+        ("Global Agents", home / ".agents" / "skills"),
+        ("Claude Code", home / ".claude" / "skills"),
+        ("Codex", home / ".codex" / "skills"),
+        ("Gemini", home / ".gemini" / "skills"),
+    ]
+    if project_dir and project_dir.exists():
+        roots.extend(
+            [
+                ("Workspace (.agent)", project_dir / ".agent" / "skills"),
+                ("Workspace (.claude)", project_dir / ".claude" / "skills"),
+            ]
+        )
+    return roots
+
+
+def discover_skills(
+    home_dir: Path | None = None, project_dir: str | Path | None = None
+) -> list[dict[str, Any]]:
+    home = Path(home_dir) if home_dir else get_user_home()
+    proj = Path(project_dir) if project_dir else None
+    skills: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    for source, root in _skill_roots(home, proj):
+        if not root.exists():
+            continue
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            skill_md = child / "SKILL.md"
+            if not skill_md.exists():
+                continue
+            resolved = str(skill_md.resolve())
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            name, desc = _parse_skill_frontmatter(skill_md)
+            skills.append(
+                {
+                    "id": f"{source.lower().replace(' ', '-')}:{child.name}",
+                    "name": name,
+                    "folder": child.name,
+                    "source": source,
+                    "description": desc,
+                    "path": resolved,
+                }
+            )
+    return skills
+
+
+def read_skill_content(
+    skill_path: str,
+    *,
+    home_dir: Path | None = None,
+    project_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Safely read a SKILL.md only if it resides inside an authorized skill root."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    proj = Path(project_dir) if project_dir else None
+    target = Path(skill_path).resolve()
+    if target.name != "SKILL.md" or not target.exists():
+        return None
+    allowed_roots = [r.resolve() for _, r in _skill_roots(home, proj) if r.exists()]
+    if not any(target.is_relative_to(r) for r in allowed_roots):
+        return None
+    name, desc = _parse_skill_frontmatter(target)
+    return {
+        "name": name,
+        "description": desc,
+        "path": str(target),
+        "content": target.read_text(encoding="utf-8", errors="replace"),
+    }
+
+
+def _safe_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+
+
+def discover_mcps(home_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Aggregate real MCP server definitions across Antigravity, Gemini CLI, Claude, and Codex."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    merged: dict[str, dict[str, Any]] = {}
+
+    def _add(name: str, surface: str, command: str, args: list[Any] | None = None) -> None:
+        entry = merged.setdefault(
+            name,
+            {
+                "name": name,
+                "surfaces": [],
+                "command": command,
+                "args_preview": " ".join(str(a) for a in (args or []))[:120],
+                "is_economy_core": name in {"handoff", "codegraph", "context-mode"},
+            },
+        )
+        if surface not in entry["surfaces"]:
+            entry["surfaces"].append(surface)
+
+    # 1. Antigravity
+    ag = (_safe_json(home / ".gemini" / "config" / "mcp_config.json").get("mcpServers") or {})
+    for name, cfg in ag.items():
+        if isinstance(cfg, dict):
+            _add(name, "Antigravity", str(cfg.get("command", "")), cfg.get("args"))
+
+    # 2. Gemini CLI
+    gm = (_safe_json(home / ".gemini" / "settings.json").get("mcpServers") or {})
+    for name, cfg in gm.items():
+        if isinstance(cfg, dict):
+            _add(name, "Gemini CLI", str(cfg.get("command", "")), cfg.get("args"))
+
+    # 3. Claude Code
+    cl = (_safe_json(home / ".claude.json").get("mcpServers") or {})
+    for name, cfg in cl.items():
+        if isinstance(cfg, dict):
+            _add(name, "Claude Code", str(cfg.get("command", "")), cfg.get("args"))
+
+    # 4. Codex CLI
+    codex_toml = home / ".codex" / "config.toml"
+    if codex_toml.exists():
+        try:
+            doc = tomlkit.parse(codex_toml.read_text(encoding="utf-8"))
+            for name, cfg in (doc.get("mcp_servers") or {}).items():
+                if isinstance(cfg, dict):
+                    _add(str(name), "Codex CLI", str(cfg.get("command", "")), list(cfg.get("args") or []))
+        except Exception:
+            pass
+
+    return sorted(merged.values(), key=lambda x: (not x["is_economy_core"], x["name"]))
+
+
+def discover_rules_and_hooks(
+    home_dir: Path | None = None, project_dir: str | Path | None = None
+) -> dict[str, Any]:
+    home = Path(home_dir) if home_dir else get_user_home()
+    rules_path = get_master_rules_path()
+    rules_text = rules_path.read_text(encoding="utf-8") if rules_path.exists() else ""
+    digest = compute_rules_hash(rules_text) if rules_text else ""
+
+    targets = {
+        "gemini": inspect_rule_file(home / ".gemini" / "GEMINI.md", digest),
+        "claude": inspect_rule_file(home / ".claude" / "CLAUDE.md", digest),
+        "codex": inspect_rule_file(home / ".codex" / "AGENTS.md", digest),
+    }
+    if project_dir:
+        targets["workspace"] = inspect_rule_file(Path(project_dir) / "AGENTS.md", digest)
+
+    hooks_list: list[dict[str, str]] = []
+    # Antigravity hooks
+    ag_hooks = _safe_json(home / ".gemini" / "config" / "hooks.json")
+    for k, v in ag_hooks.items():
+        hooks_list.append({"surface": "Antigravity", "name": k, "events": ", ".join(v.keys()) if isinstance(v, dict) else "hook"})
+
+    # Gemini CLI hooks
+    gm_hooks = (_safe_json(home / ".gemini" / "settings.json").get("hooks") or {})
+    for ev, groups in gm_hooks.items():
+        if groups:
+            hooks_list.append({"surface": "Gemini CLI", "name": ev, "events": f"{len(groups)} grupo(s)"})
+
+    # Claude Code hooks
+    cl_hooks = (_safe_json(home / ".claude" / "settings.json").get("hooks") or {})
+    for ev, groups in cl_hooks.items():
+        if groups:
+            hooks_list.append({"surface": "Claude Code", "name": ev, "events": f"{len(groups)} grupo(s)"})
+
+    # Codex hooks
+    cx_hooks = (_safe_json(home / ".codex" / "hooks.json").get("hooks") or {})
+    for ev, groups in cx_hooks.items():
+        if groups:
+            hooks_list.append({"surface": "Codex CLI", "name": ev, "events": f"{len(groups)} grupo(s)"})
+
+    return {
+        "master_rules_hash": digest,
+        "master_rules_markdown": rules_text,
+        "targets": targets,
+        "hooks": hooks_list,
+    }
+
+
+def inspect_git_branches(project_dir: str | Path) -> dict[str, Any]:
+    p = Path(project_dir)
+    if not p.exists():
+        return {"is_git_repo": False, "project_name": p.name, "current_branch": "", "branches": [], "dirty": False}
+
+    git = shutil.which("git") or "git"
+
+    def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [git, *args],
+            cwd=str(p),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            shell=False,
+        )
+
+    check = _run(["rev-parse", "--is-inside-work-tree"])
+    if check.returncode != 0 or check.stdout.strip().lower() != "true":
+        return {"is_git_repo": False, "project_name": p.name, "current_branch": "", "branches": [], "dirty": False}
+
+    cur = _run(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    br_res = _run(["branch", "--format=%(refname:short)"])
+    branches = [b.strip() for b in br_res.stdout.splitlines() if b.strip()]
+    if cur and cur not in branches and cur != "HEAD":
+        branches.insert(0, cur)
+    dirty = bool(_run(["status", "--porcelain"]).stdout.strip())
+    return {
+        "is_git_repo": True,
+        "project_name": p.name,
+        "project_dir": str(p),
+        "current_branch": cur,
+        "branches": branches,
+        "dirty": dirty,
+    }
+
+
+def switch_git_branch(
+    project_dir: str | Path, branch_name: str, *, create_new: bool = False
+) -> dict[str, Any]:
+    info = inspect_git_branches(project_dir)
+    if not info["is_git_repo"]:
+        return {"ok": False, "error": "Diretório não é um repositório Git."}
+    if info["dirty"]:
+        return {
+            "ok": False,
+            "error": "Árvore Git contém alterações pendentes. Faça commit ou stash antes de trocar de branch.",
+        }
+    clean_name = branch_name.strip()
+    if not re.match(r"^[A-Za-z0-9._/-]+$", clean_name):
+        return {"ok": False, "error": "Nome de branch inválido."}
+
+    git = shutil.which("git") or "git"
+    args = ["checkout", "-b", clean_name] if create_new else ["checkout", clean_name]
+    res = subprocess.run(
+        [git, *args],
+        cwd=str(project_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        shell=False,
+    )
+    if res.returncode != 0:
+        return {"ok": False, "error": (res.stderr or res.stdout).strip()}
+    return {"ok": True, **inspect_git_branches(project_dir)}

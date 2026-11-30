@@ -1,6 +1,6 @@
 # Agent Tide
 
-Orquestrador local multi-agentes (**Gemini**, **Claude**, **ChatGPT/Codex**) projetado para operar **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, economia de tokens unificada nos 3 agentes, Critique Gate anti-alucinação, Handoff MCP via SQLite WAL e failover com `git stash` + cooldown de 5h.
+Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude Code**, **ChatGPT / Codex**) operando **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, economia de tokens unificada nos 3 agentes, Critique Gate anti-alucinação, Handoff MCP via SQLite WAL, failover com `git stash` + cooldown de 5h, **Conversas Normais**, **Projetos por Branch** e **Central de Customizações (Skills · MCPs · Regras & Hooks)**.
 
 ---
 
@@ -19,27 +19,35 @@ cd agent-tide
 
 ---
 
+## Perfis de Modelos & Esforço (Verificados localmente)
+
+Todos os perfis abaixo podem ser alternados na interface (`Eco | Padrão | Máximo`) ou sobrescritos em `config/providers.local.yaml` (ignorado pelo Git):
+
+| Provedor | CLI | Modo **Máximo (Power)** | Modo **Padrão** | Modo **Eco** |
+|---|---|---|---|---|
+| **Gemini / Antigravity** | `agy` (fallback `gemini`) | Plan: `gemini-4-neon-xhigh` (`xhigh`) · Exec: `gemini-4-hydrogen-high` (`high`) | Plan: `gemini-4-neon-xhigh` (`xhigh`) · Exec: `gemini-4-hydrogen-high` (`high`) | Plan: `gemini-4-neon-high` (`high`) · Exec: `gemini-3.8-flash-medium` (`medium`) |
+| **Claude Code** | `claude` (`--model`, `--effort`) | Plan: `fable` (`xhigh`) · Exec: `opus` (`high`) | Plan: `opus` (`high`) · Exec: `sonnet` (`high`) | Plan: `sonnet` (`high`) · Exec: `haiku` (`low`) |
+| **ChatGPT / Codex** | `codex` (`-m`, `model_reasoning_effort`) | Plan: `gpt-5.6-terra` (`xhigh`) · Exec: `gpt-reserve` (`high`) | Plan: `gpt-5.6-terra` (`xhigh`) · Exec: `gpt-reserve` (`medium`) | Plan: `gpt-reserve` (`high`) · Exec: `gpt-6-luna` (`low`) |
+
+---
+
 ## Conectar as 3 Assinaturas (OAuth — Zero API Key)
 
 O Agent Tide **nunca** solicita ou usa API keys pagas e remove qualquer `*_API_KEY` do ambiente de cada subprocesso. Você pode usar com apenas 1 assinatura ativa ou testar tudo no **Modo Simulação (Dry-Run)**; quando ativar novas assinaturas, faça login no terminal e clique em **Revalidar & Propagar agora** no painel do provedor.
 
 | Provedor | Instalação (se ausente) | Login OAuth da Assinatura |
 |---|---|---|
-| **Gemini** | `npm install -g @google/gemini-cli` | `gemini` → selecione *Login with Google* (garanta `oauth-personal` em `~/.gemini/settings.json` ou use `.\setup.ps1 -FixGeminiOAuth`) |
+| **Gemini / Antigravity** | `npm install -g @google/gemini-cli` (ou Antigravity CLI `agy`) | `gemini` → *Login with Google* (`oauth-personal`, ou `.\setup.ps1 -FixGeminiOAuth`) |
 | **Claude** | `npm install -g @anthropic-ai/claude-code` | `claude auth login` |
 | **ChatGPT (Codex)** | `npm install -g @openai/codex` | `codex login` (ou `codex login --device-auth`) |
 
 ---
 
-## Arquitetura & Protocolos
+## Funcionalidades do Workspace
 
-- **SQLite WAL (`data/agent_tide.db`):** tabelas `runs`, `checkpoints`, `decisions`, `critiques`, `provider_cooldowns` e `events` (ignoradas no Git).
-- **Servidor Handoff MCP (`backend/mcp_handoff/server.py`):** expõe `read_state`, `save_checkpoint`, `log_decision`, `record_failure` e `flag_premise_flaw`.
-- **Critique Gate estrutural (`backend/orchestrator/critique_gate.py`):** bloqueia aprovação de planos sem `## Crítica & Premissas` (Riscos, Trade-offs e itens `[NÃO VERIFICADO]`).
-- **Revisão Cruzada Adversarial:** aciona o próximo provedor da esteira para contestar premissas e checar itens `[NÃO VERIFICADO]`.
-- **Escalonamento & Failover:** 2 falhas idênticas em faixa Eco escalam automaticamente para o modelo topo (`escalation`); erro 429/cota dispara `git stash`, cooldown de 5h e failover preservando decisões e itens `[NÃO VERIFICADO]` no SQLite.
-- **Economia Unificada:** `sync_rules.py` sincroniza `config/MASTER_RULES.md` por hash (sem `mklink`) e `register_stack.py` propaga `handoff`, `codegraph`, `context-mode` e hooks `rtk` com backup automático.
-- **Customização local sem sujar o Git:** crie `config/providers.local.yaml` (ignorado pelo `.gitignore`) para sobrescrever nomes de modelos por faixa.
+- **Orquestrador Multi-Agentes:** Esteira arrastável com failover 429 + `git stash` + cooldown 5h, Critique Gate (`## Crítica & Premissas`), Revisão Cruzada Adversarial, Escalonamento automático após 2 falhas idênticas e pausa humana via `flag_premise_flaw`.
+- **Conversas Normais & Projetos por Branch:** Sidebar estilo Gemini/Antigravity com conversas livres, chats vinculados a repositório + branch Git (com seletor e criador de branch seguro), seletor inline de provedor/modelo/esforço e promoção 1-clique para Run Orquestrada.
+- **Central de Customizações:** Descoberta dinâmica de **Skills** (`SKILL.md` de Antigravity, `~/.agents/skills`, Claude, Codex e workspace), **Servidores MCP** unificados e **Regras & Hooks** (`MASTER_RULES.md`, `RTK`, `CodeGraph`, `Context Mode`).
 
 ---
 
