@@ -60,8 +60,9 @@ export const api = {
     provider?: string;
     workspace_dir?: string;
     fix_gemini_oauth?: boolean;
+    install_missing?: boolean;
   }) =>
-    req<{ providers: ProviderInfo[]; rules: unknown; stack: unknown }>(
+    req<{ providers: ProviderInfo[]; rules: unknown; skills?: unknown; stack: unknown; tools?: unknown }>(
       "/providers/revalidate",
       {
         method: "POST",

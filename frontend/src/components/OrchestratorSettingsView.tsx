@@ -155,7 +155,7 @@ export function OrchestratorSettingsView({
                       </span>
                       <span className="inline-flex items-center gap-1 text-slate-400">
                         <ShieldCheck className="h-3.5 w-3.5 text-tide-light" />
-                        {ecoActive}/5
+                        {ecoActive}/{Object.keys(p.economy).length}
                       </span>
                     </div>
                     {p.usage?.quota?.primary_percent_remaining != null && (

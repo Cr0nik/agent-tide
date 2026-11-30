@@ -73,5 +73,17 @@ def get_backup_dir() -> Path:
     return backup_dir
 
 
+def get_bundled_skills_dir() -> Path:
+    """Canonical git-tracked token/context economy skills bundled inside the repo."""
+    return get_repo_root() / ".agents" / "skills"
+
+
+def get_tools_dir() -> Path:
+    """Local fallback install directory for auto-bootstrapped CLI tools (git-ignored)."""
+    tools_dir = get_data_dir() / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    return tools_dir
+
+
 def get_user_home() -> Path:
     return Path.home()

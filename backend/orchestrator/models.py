@@ -68,6 +68,7 @@ class RevalidateRequest(BaseModel):
     provider: str | None = None
     workspace_dir: str | None = None
     fix_gemini_oauth: bool = False
+    install_missing: bool = False
 
 
 # ---- Direct Chats & Project-by-Branch Models ----

@@ -1,6 +1,6 @@
 # Agent Tide — Contrato Unificado (Multi-Provedor)
 
-> Quando executado em uma run do Agent Tide (`run_id` ativo), este protocolo tem precedência sobre regras interativas pessoais.
+> As seções **1** e **2** (Rigor Epistêmico e Economia de Tokens/Contexto) são **sempre ativas em todas as sessões** (chats diretos, projetos/branches, runs orquestradas e CLIs/IDEs standalone). Quando `run_id` estiver ativo, a seção **3** também se aplica com precedência sobre regras interativas pessoais.
 
 ## 1. Senso Crítico & Rigor Epistêmico
 - Questione premissas falhas, contradições e trade-offs ocultos **antes** de codar.
@@ -8,12 +8,13 @@
 - **Planejador:** toda proposta de plano DEVE conter o bloco estruturado `## Crítica & Premissas` listando **Riscos**, **Trade-offs** e itens **`[NÃO VERIFICADO]`**.
 - **Executor:** se encontrar contradição real no código ou premissa quebrada do plano, **não improvise gambiarra** — chame `flag_premise_flaw(run_id, checkpoint_id, finding, unverified_items)` e interrompa imediatamente.
 
-## 2. Economia de Tokens (Caveman + Ferramentas)
-- Estilo ultra-conciso: elimine saudações, preenchimentos e narração óbvia. Preserve integralmente código, comandos exatos, erros e alertas de segurança.
-- Use **CodeGraph** (`codegraph_explore`) ou busca direcionada antes de ler arquivos inteiros; carregue apenas os trechos necessários.
-- Comprima/filtre outputs grandes com **RTK** (shell) e **Context Mode** (`ctx_execute`, `ctx_search`). Produza diffs mínimos e cirúrgicos.
+## 2. Economia de Tokens & Contexto (Always-On · Todas as Sessões)
+- **Estilo conciso (Caveman · skill `caveman-economy`):** elimine saudações, preenchimentos, narração óbvia e resumos finais redundantes. Preserve integralmente blocos de código, comandos exatos, stack traces, erros e alertas de segurança/breaking changes.
+- **Leitura por grafo (CodeGraph · skill `codegraph-economy`):** priorize `codegraph_explore` antes de ler arquivos inteiros ou rodar loops de grep/leitura; carregue apenas os trechos necessários.
+- **Outputs grandes (Context Mode · skill `context-mode-economy` & RTK · skill `rtk-shell-economy`):** nunca despeje logs extensos, dumps ou arquivos gerados no contexto; use **RTK** (hooks de shell / flags compactas) e **Context Mode** (`ctx_execute`, `ctx_batch`, `ctx_index`, `ctx_search`).
+- **Edições cirúrgicas:** mostre apenas o trecho alterado/diff mínimo, nunca o arquivo inteiro.
 
-## 3. Disciplina Multi-Provedor (Handoff MCP)
+## 3. Disciplina Multi-Provedor (Handoff MCP — quando `run_id` ativo)
 - Inicie toda etapa com `read_state(run_id)`.
 - Respeite `active_decisions` registradas por provedores anteriores; registre novas decisões relevantes com `log_decision`.
 - Feche um checkpoint por vez via `save_checkpoint`; ao falhar, reporte honestamente com `record_failure` sem mascarar erros.

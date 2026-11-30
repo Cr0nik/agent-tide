@@ -57,7 +57,8 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
         # Verified via `claude --help`:
         # - ONLY use `--permission-mode plan` for Orchestrator `plan`/`cross_review`!
         # - For normal non-project chat (`lightweight_chat=True`), pass `--tools ""` to avoid
-        #   loading heavy coding-tool schemas on casual conversation turns.
+        #   loading heavy coding-tool schemas on casual conversation turns, while NEVER passing
+        #   `--disable-slash-commands` (which disables all skills).
         cmd = [
             executable,
             "-p",
@@ -70,7 +71,7 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
             cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
         else:
             if lightweight_chat:
-                cmd.extend(["--tools", "", "--disable-slash-commands"])
+                cmd.extend(["--tools", ""])
             if session_id:
                 cmd.extend(["--resume", session_id])
         if model:

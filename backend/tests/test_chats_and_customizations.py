@@ -55,6 +55,7 @@ def test_verified_power_profiles_and_effort_flags(tmp_path: Path) -> None:
     assert "--effort" in cl_cmd and "high" in cl_cmd
 
     # Verify normal chat NEVER forces `--mode plan` / `--permission-mode plan`
+    # AND NEVER passes `--disable-slash-commands` (so token-economy skills stay valid in every session)
     agy_chat_cmd = engine.adapters["gemini"].build_command(
         executable="agy.exe",
         stage="chat",
@@ -66,7 +67,7 @@ def test_verified_power_profiles_and_effort_flags(tmp_path: Path) -> None:
         lightweight_chat=True,
     )
     assert "--mode" not in agy_chat_cmd
-    assert "--disable-slash-commands" in agy_chat_cmd
+    assert "--disable-slash-commands" not in agy_chat_cmd
     assert "--conversation" in agy_chat_cmd and "conv-abc" in agy_chat_cmd
 
     cl_chat_cmd = engine.adapters["claude"].build_command(
@@ -79,6 +80,7 @@ def test_verified_power_profiles_and_effort_flags(tmp_path: Path) -> None:
         lightweight_chat=True,
     )
     assert "plan" not in cl_chat_cmd
+    assert "--disable-slash-commands" not in cl_chat_cmd
     assert "--tools" in cl_chat_cmd and "" in cl_chat_cmd
     assert "--resume" in cl_chat_cmd and "sess-123" in cl_chat_cmd
 

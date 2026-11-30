@@ -19,14 +19,23 @@ Guia prático para configurar, operar e extrair o máximo das suas **3 assinatur
 
 ## 1. Instalação e Primeiros Passos
 
-### Subindo o workspace localmente
+### Subindo o workspace localmente (Clone & Run autoconfigurável)
 
 ```powershell
+# Windows (ou clique duplo em start.bat)
 git clone https://github.com/Cr0nik/agent-tide.git
 cd agent-tide
-.\setup.ps1
 .\start.ps1
 ```
+
+```bash
+# macOS / Linux
+git clone https://github.com/Cr0nik/agent-tide.git
+cd agent-tide
+./start.sh
+```
+
+No 1º uso o `start.ps1`/`start.sh` executa automaticamente o setup completo: cria `.venv`, instala dependências, baixa automaticamente `@colbymchenry/codegraph`, `context-mode` e `rtk`, propaga todas as skills de economia (`.agents/skills/`) + `MASTER_RULES.md` + MCPs/hooks em todos os CLIs e inicializa o índice `.codegraph/`.
 
 - **Interface Web:** `http://127.0.0.1:5173`
 - **API Backend (FastAPI + SSE):** `http://127.0.0.1:8420`
@@ -94,7 +103,7 @@ Clique em qualquer um dos 3 provedores no rodapé da barra lateral (ou na pílul
 | **Runway (`No ritmo até o reset` / `Esgota em ~Xm` / `Esgotada agora`)** | Projeção linear baseada no consumo atual desde o início do ciclo até o horário oficial de reset. |
 | **Marca branca na barra (`\|`)** | Indica exatamente quanto tempo falta para a janela resetar. **Barra à direita da marca** = você tem folga (`+pp`); **barra à esquerda da marca** = ritmo acima da média linear (`-pp`, multiplicador `> 1.0x`). |
 | **Outras Janelas & Limites por Modelo** | Mostra pools separados sem poluir o saldo principal — por exemplo, `Claude/GPT (AGY)` no Antigravity, limites específicos de modelo (`Fable`, `Opus`, `GPT-5.6`) ou `Uso extra` / créditos em Claude e Codex. |
-| **Economia & Proteção (`5/5`)** | Verifica se os 5 pilares de economia de tokens estão ativos para aquele provedor (**Regras Unificadas**, **Handoff MCP**, **Context Mode**, **CodeGraph** e **RTK**). |
+| **Economia & Proteção (`6/6`)** | Verifica se os 6 pilares de economia de tokens estão ativos para aquele provedor (**Regras Unificadas**, **Skills de Economia Globais**, **Handoff MCP**, **Context Mode**, **CodeGraph** e **RTK**). |
 
 ### Ações no painel
 
@@ -113,7 +122,7 @@ Define **uma única vez** a estratégia global de failover e qualidade usada sem
 ### 1. Ordem de Failover das Assinaturas
 
 - **Arraste os cards** (`01`, `02`, `03`) para escolher qual assinatura lidera a fila.
-- Cada card exibe o **% livre real** (com barra colorida) e o placar de economia (`5/5`), facilitando colocar a assinatura com maior folga em 1º lugar.
+- Cada card exibe o **% livre real** (com barra colorida) e o placar de economia (`6/6`), facilitando colocar a assinatura com maior folga em 1º lugar.
 - **Failover automático em 429:** se a assinatura ativa atingir limite, o Agent Tide salva o progresso atual via `git stash`, coloca a assinatura em cooldown de 5h e retoma no próximo provedor preservando contexto via **Handoff MCP (SQLite WAL)**.
 
 ### 2. Perfil de Modelos (Planejador → Executor)
@@ -186,7 +195,7 @@ Personaliza sua experiência local. **Tudo nesta aba é salvo apenas no SQLite l
 
 1. **Olhe a marca branca da barra antes de rodar tarefas pesadas:** se a janela `5h` estiver à esquerda da marca com `runway` curto (`Esgota em ~Xm`), troque o provedor da conversa ou arraste outro plano para o topo em **Orquestrador**.
 2. **Combine os perfis de esforço com o tamanho do problema:** reserve **Máximo (`xhigh`)** para design/debugging crítico; use **Padrão** ou **Eco** para tarefas repetitivas, testes simples e documentação.
-3. **Mantenha `Economia & Proteção` em `5/5`:** CodeGraph + Context Mode + RTK + Regras Unificadas reduzem drasticamente o volume de tokens enviados em repositórios grandes.
+3. **Mantenha `Economia & Proteção` em `6/6`:** Regras Unificadas + Skills Globais (`.agents/skills/`) + CodeGraph + Context Mode + RTK + Handoff MCP reduzem drasticamente o volume de tokens enviados em todas as sessões.
 4. **Organize conversas paralelas por cor e pin:** fixe no topo as threads ativas da sprint e use cores por contexto (ex.: violeta para arquitetura, água-marinha para segurança/revisão, azul para exploração).
 5. **Valide novos fluxos em `Dry-Run` primeiro:** ao alterar ordem de failover ou testar pipelines orquestrados, rode uma vez em **Simulação** (zero consumo de cota).
 
@@ -209,4 +218,4 @@ Personaliza sua experiência local. **Tudo nesta aba é salvo apenas no SQLite l
 | Claude mostra **`Renovar OAuth`** | Access token expirou localmente, mas há sessão renovável | Execute `claude doctor` (ou abra o Claude Code) para o próprio CLI rotacionar o token, depois clique em `↻` |
 | Provedor mostra badge **`cache`** | Rate limit temporário (`429`) ou erro de rede na API de cota | Aguarde o reset/retry-after e clique em `↻`; o último snapshot válido continua visível |
 | Gemini mostra aviso de `gemini-api-key` | `~/.gemini/settings.json` fixado em API key | Execute `.\setup.ps1 -FixGeminiOAuth` ou clique em **Revalidar & Propagar agora** |
-| Economia abaixo de `5/5` | Regras ou MCP ainda não propagados para algum CLI | Abra **Customizações** e clique em **Revalidar & Propagar Stack** |
+| Economia abaixo de `6/6` | Regras, skills ou MCP/binários ainda não propagados para algum CLI | Abra **Customizações** e clique em **Revalidar & Propagar Stack** (auto-instala binários ausentes e propaga tudo) |

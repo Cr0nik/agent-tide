@@ -156,6 +156,8 @@ export function CustomizationsView({
                     className={`rounded-2xl border p-4 text-left transition-colors ${
                       selectedSkill?.path === s.path
                         ? "border-tide-action/45 bg-elevated shadow-tideGlow"
+                        : s.is_economy_core
+                        ? "border-tide-ready/25 bg-tide-ready/5 hover:border-tide-ready/45"
                         : "border-tide-light/10 bg-surface/80 hover:border-tide-light/25 hover:bg-elevated/70"
                     }`}
                   >
@@ -163,13 +165,31 @@ export function CustomizationsView({
                       <span className="text-sm font-semibold text-slate-100 truncate">
                         {s.name}
                       </span>
-                      <span className="shrink-0 rounded-full border border-tide-light/15 bg-abyss px-2 py-0.5 text-[10px] text-tide-light">
-                        {s.source}
-                      </span>
+                      {s.is_economy_core ? (
+                        <span className="shrink-0 rounded-full border border-tide-ready/30 bg-tide-ready/10 px-2 py-0.5 text-[10px] font-medium text-tide-ready">
+                          Core Economia
+                        </span>
+                      ) : (
+                        <span className="shrink-0 rounded-full border border-tide-light/15 bg-abyss px-2 py-0.5 text-[10px] text-tide-light">
+                          {s.source}
+                        </span>
+                      )}
                     </div>
                     <p className="mt-2 line-clamp-3 text-xs text-slate-400 leading-relaxed">
                       {s.description || "Sem descrição no frontmatter."}
                     </p>
+                    {s.surfaces && s.surfaces.length > 1 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1">
+                        {s.surfaces.map((sf) => (
+                          <span
+                            key={sf}
+                            className="rounded-md border border-tide-light/12 bg-abyss/80 px-1.5 py-0.5 text-[9.5px] text-slate-400"
+                          >
+                            {sf}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </motion.button>
                 ))}
               </div>

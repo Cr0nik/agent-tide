@@ -36,7 +36,7 @@ def test_api_health_providers_and_dry_run_endpoints(tmp_path: Path) -> None:
     assert len(provs) == 3
     for item in provs:
         assert item["status"] in {"ready", "needs_login", "not_installed", "cooldown", "disabled"}
-        assert set(item["economy"].keys()) == {"rules", "handoff_mcp", "context_mode", "codegraph", "rtk"}
+        assert set(item["economy"].keys()) == {"rules", "skills", "handoff_mcp", "context_mode", "codegraph", "rtk"}
 
     # 3. Reorder providers rail
     ro = client.put("/api/providers/order", json={"order": ["claude", "gemini", "codex"]})

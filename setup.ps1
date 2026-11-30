@@ -1,26 +1,29 @@
 ﻿<#
 .SYNOPSIS
-    Agent Tide — Bootstrap portátil para Windows (clone-ready, zero caminhos hardcoded).
+    Agent Tide — Bootstrap 100% autoconfigurável para Windows (clone-ready, zero download manual).
 .DESCRIPTION
-    Cria .venv, instala dependências Python e Node, inicializa SQLite WAL, verifica/oferece
-    instalar RTK, Context Mode e CodeGraph, sincroniza regras e registra MCPs/hooks nos CLIs detectados.
+    Cria .venv, instala dependências Python e Node, inicializa SQLite WAL, auto-instala
+    @colbymchenry/codegraph, context-mode e rtk (via winget ou GitHub Release), propaga
+    MASTER_RULES.md + todas as skills de economia (.agents/skills/) + MCPs/hooks em todos os CLIs
+    e inicializa o índice .codegraph automaticamente.
 #>
 param(
     [switch]$NonInteractive,
-    [switch]$FixGeminiOAuth
+    [switch]$FixGeminiOAuth,
+    [switch]$SkipToolInstall
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
 Set-Location $RepoRoot
 
-Write-Host "`n=== Agent Tide — Setup Portátil ===" -ForegroundColor Cyan
+Write-Host "`n=== Agent Tide — Setup Portátil Autoconfigurável ===" -ForegroundColor Cyan
 Write-Host "Diretório: $RepoRoot" -ForegroundColor DarkGray
 
-# 1. Pré-requisitos
+# 1. Pré-requisitos base
 foreach ($tool in @("python", "node", "npm")) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        throw "Pré-requisito ausente no PATH: $tool. Instale antes de continuar."
+        throw "Pré-requisito ausente no PATH: $tool. Instale Python 3.11+ e Node.js 20+ antes de continuar."
     }
 }
 
@@ -58,50 +61,32 @@ try {
 Write-Host "`n[4/5] Inicializando banco SQLite WAL (data/agent_tide.db)..." -ForegroundColor Cyan
 & $VenvPython -c "from backend.db.store import StateStore; s = StateStore(); print('SQLite pronto | journal_mode =', s.get_journal_mode())"
 
-# 5. Checar ferramentas opcionais de economia de tokens (RTK, CodeGraph, Context Mode)
-Write-Host "`n[5/5] Verificando stack de economia de tokens..." -ForegroundColor Cyan
-$OptionalNpm = @(
-    @{ Name = "codegraph"; Pkg = "@codegraph/cli" },
-    @{ Name = "context-mode"; Pkg = "context-mode" }
+# 5. Auto-instalar e propagar stack completa de economia de tokens/contexto
+#    (@colbymchenry/codegraph, context-mode, rtk, MASTER_RULES, .agents/skills, MCPs, hooks, .codegraph)
+Write-Host "`n[5/5] Autoconfigurando stack de economia (CodeGraph, Context Mode, RTK, Skills, Regras e MCPs)..." -ForegroundColor Cyan
+$BootArgs = @(
+    (Join-Path $RepoRoot "backend\scripts\bootstrap_economy.py"),
+    "--workspace",
+    $RepoRoot
 )
-foreach ($item in $OptionalNpm) {
-    if (Get-Command $item.Name -ErrorAction SilentlyContinue) {
-        Write-Host "  [OK] $($item.Name) encontrado." -ForegroundColor Green
-    } else {
-        Write-Host "  [AUSENTE] $($item.Name) não encontrado no PATH." -ForegroundColor Yellow
-        if (-not $NonInteractive) {
-            $ans = Read-Host "  Deseja instalar '$($item.Pkg)' globalmente via npm? (s/N)"
-            if ($ans -match "^[sSyY]") {
-                npm install -g $item.Pkg
-            }
-        }
-    }
-}
-
-if (Get-Command rtk -ErrorAction SilentlyContinue) {
-    Write-Host "  [OK] rtk encontrado." -ForegroundColor Green
-} else {
-    Write-Host "  [AUSENTE] rtk não encontrado no PATH. Instale via https://github.com/rtk-ai/rtk (ou winget/cargo)." -ForegroundColor Yellow
-}
-
-# Propagar MASTER_RULES + MCPs + Hooks com backup prévio
-Write-Host "`nSincronizando regras e registrando MCPs/hooks nos CLIs detectados..." -ForegroundColor Cyan
-& $VenvPython (Join-Path $RepoRoot "backend\scripts\sync_rules.py") --workspace $RepoRoot
-
-$StackArgs = @((Join-Path $RepoRoot "backend\scripts\register_stack.py"))
 if ($FixGeminiOAuth) {
-    $StackArgs += "--fix-gemini-oauth"
+    $BootArgs += "--fix-gemini-oauth"
 }
-& $VenvPython @StackArgs
+if ($SkipToolInstall) {
+    $BootArgs += "--no-install"
+}
+& $VenvPython @BootArgs
 
 # Diagnóstico final
 Write-Host "`n=== Diagnóstico Final de Provedores ===" -ForegroundColor Cyan
 & $VenvPython -c "
 from backend.orchestrator.engine import OrchestratorEngine
 eng = OrchestratorEngine()
-for p in eng.list_providers_status(refresh=True):
+for p in eng.list_providers_status(refresh=True, include_quota=False):
     eco = ', '.join(f'{k}={v}' for k, v in p['economy'].items())
-    print(f\"- {p['display_name']:8s} | status={p['status']:13s} | {eco}\")
+    active = sum(1 for v in p['economy'].values() if v == 'active')
+    total = len(p['economy'])
+    print(f\"- {p['display_name']:8s} | status={p['status']:13s} | eco={active}/{total} ({eco})\")
 "
 
 Write-Host "`nSetup concluído! Execute .\start.ps1 (ou clique em start.bat) para abrir o Agent Tide." -ForegroundColor Green

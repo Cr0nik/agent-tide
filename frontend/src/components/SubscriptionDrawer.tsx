@@ -554,13 +554,15 @@ export function SubscriptionDrawer({
               </div>
             )}
 
-            {/* 5/5 Economy Protection */}
+            {/* 6/6 Economy Protection */}
             <div className="mt-5 space-y-2">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                 Economia &amp; Proteção (
-                {Object.values(provider.economy).filter((v) => v === "active").length}/5)
+                {Object.values(provider.economy).filter((v) => v === "active").length}/
+                {Object.keys(provider.economy).length})
               </div>
               <EconomyRow label="Regras Unificadas" status={provider.economy.rules} />
+              <EconomyRow label="Skills de Economia (Global)" status={provider.economy.skills} />
               <EconomyRow label="Handoff MCP" status={provider.economy.handoff_mcp} />
               <EconomyRow label="Context Mode" status={provider.economy.context_mode} />
               <EconomyRow label="CodeGraph" status={provider.economy.codegraph} />

@@ -28,10 +28,12 @@ from backend.paths import (
     get_backup_dir,
     get_handoff_server_path,
     get_master_rules_path,
+    get_tools_dir,
     get_user_home,
     get_venv_python,
 )
 from backend.scripts.sync_rules import compute_rules_hash, inspect_rule_file
+from backend.scripts.sync_skills import inspect_provider_skills
 
 
 def resolve_executable(name: str, extra_candidates: list[Path] | None = None) -> str | None:
@@ -65,6 +67,124 @@ def resolve_codex_executable(home_dir: Path | None = None) -> str | None:
     )
 
 
+def resolve_rtk_executable(
+    home_dir: Path | None = None,
+    tools_dir: Path | None = None,
+) -> str | None:
+    """Resolve RTK binary across PATH, ~/.local/bin, WinGet Links, cargo, homebrew, and local tools dir."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    tdir = Path(tools_dir) if tools_dir else get_tools_dir()
+    is_win = platform.system().lower() == "windows"
+    candidates: list[Path] = []
+    if is_win:
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        candidates.extend(
+            [
+                home / ".local" / "bin" / "rtk.exe",
+                tdir / "bin" / "rtk.exe",
+                home / ".cargo" / "bin" / "rtk.exe",
+            ]
+        )
+        if local_appdata:
+            candidates.append(Path(local_appdata) / "Microsoft" / "WinGet" / "Links" / "rtk.exe")
+            candidates.append(Path(local_appdata) / "Programs" / "rtk" / "rtk.exe")
+    else:
+        candidates.extend(
+            [
+                home / ".local" / "bin" / "rtk",
+                tdir / "bin" / "rtk",
+                home / ".cargo" / "bin" / "rtk",
+                Path("/opt/homebrew/bin/rtk"),
+                Path("/usr/local/bin/rtk"),
+            ]
+        )
+    return resolve_executable("rtk", extra_candidates=candidates)
+
+
+def resolve_npm_tool_executable(
+    name: str,
+    *,
+    home_dir: Path | None = None,
+    tools_dir: Path | None = None,
+) -> str | None:
+    """Resolve a global or repo-local npm CLI binary (e.g. codegraph, context-mode)."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    tdir = Path(tools_dir) if tools_dir else get_tools_dir()
+    is_win = platform.system().lower() == "windows"
+    candidates: list[Path] = []
+    if is_win:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "npm" / f"{name}.cmd")
+        candidates.extend(
+            [
+                home / "AppData" / "Roaming" / "npm" / f"{name}.cmd",
+                tdir / "node_modules" / ".bin" / f"{name}.cmd",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                tdir / "node_modules" / ".bin" / name,
+                home / ".npm-global" / "bin" / name,
+                Path("/opt/homebrew/bin") / name,
+                Path("/usr/local/bin") / name,
+            ]
+        )
+    return resolve_executable(name, extra_candidates=candidates)
+
+
+def _rtk_hook_command(rtk_bin: str, agent: str) -> str:
+    """Use short `rtk hook <agent>` when on PATH, or absolute POSIX-safe path if installed outside PATH."""
+    if shutil.which("rtk") or shutil.which("rtk.exe"):
+        return f"rtk hook {agent}"
+    norm = Path(rtk_bin).as_posix()
+    if " " in norm:
+        return f'"{norm}" hook {agent}'
+    return f"{norm} hook {agent}"
+
+
+def _is_tokless_entry(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    cmd = str(entry.get("command", "")).lower()
+    args = " ".join(str(a) for a in (entry.get("args") or [])).lower()
+    return "tokless" in cmd or "tokless" in args
+
+
+def _should_update_mcp_entry(name: str, existing: Any, desired: dict[str, Any]) -> bool:
+    """Safely decide whether an MCP entry should be created or repaired without touching healthy/tokless entries."""
+    if not isinstance(existing, dict):
+        return True
+    if _is_tokless_entry(existing):
+        return False
+
+    ex_cmd = str(existing.get("command", "")).strip()
+    ex_args = [str(a) for a in (existing.get("args") or [])]
+    des_cmd = str(desired.get("command", "")).strip()
+    des_args = [str(a) for a in (desired.get("args") or [])]
+
+    if not ex_cmd:
+        return True
+
+    if name == "handoff":
+        des_script = Path(des_args[0]) if des_args else None
+        ex_script = Path(ex_args[0]) if ex_args else None
+        ex_py = Path(ex_cmd)
+        # Only repair if the desired handoff server really exists on disk while the existing one is missing/broken
+        if des_script and des_script.exists():
+            if not ex_script or not ex_script.exists() or (ex_py.is_absolute() and not ex_py.exists()):
+                return True
+        return False
+
+    # For codegraph / context-mode: repair bare unresolved commands once a real binary path is available
+    is_bare_existing = ex_cmd.lower() in {name.lower(), f"{name.lower()}.cmd", f"{name.lower()}.exe"}
+    des_is_resolved = des_cmd.lower() == "cmd" or Path(des_cmd).is_absolute()
+    if is_bare_existing and des_is_resolved:
+        return True
+    return False
+
+
 def _backup_file(target: Path, backup_dir: Path) -> str | None:
     if not target.exists():
         return None
@@ -96,14 +216,16 @@ def build_mcp_entries(
     *,
     python_exe: Path | None = None,
     handoff_script: Path | None = None,
+    home_dir: Path | None = None,
+    tools_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build portable stdio MCP definitions for handoff, codegraph, and context-mode."""
     py = str(python_exe or get_venv_python())
     handoff = str(handoff_script or get_handoff_server_path())
     is_win = platform.system().lower() == "windows"
 
-    codegraph_bin = resolve_executable("codegraph")
-    context_mode_bin = resolve_executable("context-mode")
+    codegraph_bin = resolve_npm_tool_executable("codegraph", home_dir=home_dir, tools_dir=tools_dir)
+    context_mode_bin = resolve_npm_tool_executable("context-mode", home_dir=home_dir, tools_dir=tools_dir)
 
     def _cmd_spec(bin_path: str | None, fallback_name: str, extra_args: list[str]) -> dict[str, Any]:
         resolved = bin_path or fallback_name
@@ -194,12 +316,12 @@ def _register_antigravity(
     changes: list[str] = []
     backups: list[str] = []
 
-    # Safe merge into mcp_config.json: NEVER overwrite existing entries (e.g., tokless wrappers)
+    # Safe merge into mcp_config.json: NEVER overwrite healthy/tokless entries; only add or repair broken ones
     mcp_data = _read_json(mcp_path)
     servers = mcp_data.setdefault("mcpServers", {})
     mcp_dirty = False
     for name, spec in mcp_entries.items():
-        if name not in servers:
+        if _should_update_mcp_entry(name, servers.get(name), spec):
             servers[name] = {**spec, "trust": True} if name == "handoff" else dict(spec)
             changes.append(f"mcp:{name}")
             mcp_dirty = True
@@ -218,7 +340,7 @@ def _register_antigravity(
             "PreToolUse": [
                 {
                     "matcher": "run_command",
-                    "hooks": [{"type": "command", "command": "rtk hook antigravity"}],
+                    "hooks": [{"type": "command", "command": _rtk_hook_command(rtk_bin, "antigravity")}],
                 }
             ]
         }
@@ -249,14 +371,14 @@ def _register_gemini_cli(
 
     servers = data.setdefault("mcpServers", {})
     for name, spec in mcp_entries.items():
-        if name not in servers:
+        if _should_update_mcp_entry(name, servers.get(name), spec):
             servers[name] = {"type": "stdio", **spec}
             changes.append(f"mcp:{name}")
             dirty = True
 
     if rtk_bin:
         hooks = data.setdefault("hooks", {})
-        if _merge_hook_group(hooks, "BeforeTool", "run_shell_command", "rtk hook gemini"):
+        if _merge_hook_group(hooks, "BeforeTool", "run_shell_command", _rtk_hook_command(rtk_bin, "gemini")):
             changes.append("hook:rtk(BeforeTool)")
             dirty = True
 
@@ -299,7 +421,7 @@ def _register_claude_cli(
         cjson_data["mcpServers"] = servers
     mcp_dirty = False
     for name, spec in mcp_entries.items():
-        if name not in servers:
+        if _should_update_mcp_entry(name, servers.get(name), spec):
             servers[name] = {"type": "stdio", **spec}
             changes.append(f"mcp:{name}")
             mcp_dirty = True
@@ -313,7 +435,7 @@ def _register_claude_cli(
         settings_path = claude_dir / "settings.json"
         sdata = _read_json(settings_path)
         hooks = sdata.setdefault("hooks", {})
-        if _merge_hook_group(hooks, "PreToolUse", "Bash", "rtk hook claude"):
+        if _merge_hook_group(hooks, "PreToolUse", "Bash", _rtk_hook_command(rtk_bin, "claude")):
             bak = _write_json(settings_path, sdata, backup_dir)
             if bak:
                 backups.append(bak)
@@ -351,7 +473,8 @@ def _register_codex_cli(
     mcp_table = doc["mcp_servers"]
     toml_dirty = False
     for name, spec in mcp_entries.items():
-        if name not in mcp_table:
+        existing_entry = dict(mcp_table[name]) if name in mcp_table else None
+        if _should_update_mcp_entry(name, existing_entry, spec):
             entry = tomlkit.table()
             entry["command"] = spec["command"]
             entry["args"] = spec["args"]
@@ -375,7 +498,7 @@ def _register_codex_cli(
         hooks_path = codex_dir / "hooks.json"
         hdata = _read_json(hooks_path)
         hooks = hdata.setdefault("hooks", {})
-        if _merge_hook_group(hooks, "PreToolUse", "Bash", "rtk hook codex"):
+        if _merge_hook_group(hooks, "PreToolUse", "Bash", _rtk_hook_command(rtk_bin, "codex")):
             bak = _write_json(hooks_path, hdata, backup_dir)
             if bak:
                 backups.append(bak)
@@ -397,18 +520,23 @@ def register_all_stacks(
     backup_dir: Path | None = None,
     python_exe: Path | None = None,
     handoff_script: Path | None = None,
+    tools_dir: Path | None = None,
     fix_gemini_oauth: bool = False,
     codex_hooks_supported: bool | None = None,
 ) -> dict[str, Any]:
     home = Path(home_dir) if home_dir else get_user_home()
     bdir = Path(backup_dir) if backup_dir else get_backup_dir() / "stack"
     mcp_entries = build_mcp_entries(
-        python_exe=python_exe, handoff_script=handoff_script
+        python_exe=python_exe,
+        handoff_script=handoff_script,
+        home_dir=home,
+        tools_dir=tools_dir,
     )
-    rtk_bin = resolve_executable("rtk")
+    rtk_bin = resolve_rtk_executable(home_dir=home, tools_dir=tools_dir)
 
     return {
         "rtk_detected": bool(rtk_bin),
+        "rtk_binary": rtk_bin,
         "mcp_entries": list(mcp_entries.keys()),
         "antigravity": _register_antigravity(home, mcp_entries, rtk_bin, bdir),
         "gemini": _register_gemini_cli(
@@ -440,6 +568,7 @@ def inspect_provider_economy(
     home = Path(home_dir) if home_dir else get_user_home()
     rpath = Path(rules_path) if rules_path else get_master_rules_path()
     expected_hash = compute_rules_hash(rpath.read_text(encoding="utf-8")) if rpath.exists() else ""
+    skills_status = inspect_provider_skills(provider, home_dir=home)
 
     if provider == "gemini":
         rule_ok = inspect_rule_file(home / ".gemini" / "GEMINI.md", expected_hash)["synced"]
@@ -453,9 +582,10 @@ def inspect_provider_economy(
         ag_exists = (home / ".gemini" / "config").exists()
         return {
             "rules": "active" if rule_ok else "pending",
+            "skills": skills_status,
             "handoff_mcp": "active" if ("handoff" in servers and (not ag_exists or "handoff" in ag_mcp)) else "pending",
-            "context_mode": "active" if "context-mode" in servers else "pending",
-            "codegraph": "active" if "codegraph" in servers else "pending",
+            "context_mode": "active" if ("context-mode" in servers or "context-mode" in ag_mcp) else "pending",
+            "codegraph": "active" if ("codegraph" in servers or "codegraph" in ag_mcp) else "pending",
             "rtk": "active" if (rtk_cli_ok or rtk_ag_ok) else "pending",
         }
 
@@ -467,6 +597,7 @@ def inspect_provider_economy(
         rtk_ok = _has_rtk_hook_in_entries((settings.get("hooks") or {}).get("PreToolUse"))
         return {
             "rules": "active" if rule_ok else "pending",
+            "skills": skills_status,
             "handoff_mcp": "active" if "handoff" in servers else "pending",
             "context_mode": "active" if "context-mode" in servers else "pending",
             "codegraph": "active" if "codegraph" in servers else "pending",
@@ -497,6 +628,7 @@ def inspect_provider_economy(
             rtk_status = "active" if rtk_ok else "pending"
         return {
             "rules": "active" if rule_ok else "pending",
+            "skills": skills_status,
             "handoff_mcp": "active" if "handoff" in servers else "pending",
             "context_mode": "active" if "context-mode" in servers else "pending",
             "codegraph": "active" if "codegraph" in servers else "pending",
@@ -505,6 +637,7 @@ def inspect_provider_economy(
 
     return {
         "rules": "pending",
+        "skills": "pending",
         "handoff_mcp": "pending",
         "context_mode": "pending",
         "codegraph": "pending",

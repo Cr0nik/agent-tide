@@ -12,6 +12,7 @@ export type ExecutionMode = "eco" | "standard" | "power";
 
 export interface EconomyChecklist {
   rules: EconomyItemStatus;
+  skills: EconomyItemStatus;
   handoff_mcp: EconomyItemStatus;
   context_mode: EconomyItemStatus;
   codegraph: EconomyItemStatus;
@@ -347,6 +348,8 @@ export interface SkillItem {
   name: string;
   folder: string;
   source: string;
+  surfaces?: string[];
+  is_economy_core?: boolean;
   description: string;
   path: string;
 }

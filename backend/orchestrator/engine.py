@@ -23,8 +23,10 @@ from backend.orchestrator.git_guard import GitGuard
 from backend.orchestrator.models import load_providers_config
 from backend.orchestrator.quota_service import QuotaService
 from backend.paths import get_data_dir, get_master_rules_path, get_user_home
+from backend.scripts.bootstrap_economy import bootstrap_economy
 from backend.scripts.register_stack import register_all_stacks
 from backend.scripts.sync_rules import sync_all_rules
+from backend.scripts.sync_skills import sync_all_skills
 
 
 class EventBus:
@@ -230,24 +232,47 @@ class OrchestratorEngine:
         provider: str | None = None,
         workspace_dir: str | None = None,
         fix_gemini_oauth: bool = False,
+        install_missing: bool = False,
     ) -> dict[str, Any]:
-        rules_report = sync_all_rules(
-            home_dir=self.home_dir,
-            workspace_dir=Path(workspace_dir) if workspace_dir else None,
-        )
-        stack_report = register_all_stacks(
-            home_dir=self.home_dir,
-            fix_gemini_oauth=fix_gemini_oauth,
-        )
+        if install_missing:
+            boot = bootstrap_economy(
+                home_dir=None if self.home_dir == get_user_home() else self.home_dir,
+                workspace_dir=Path(workspace_dir) if workspace_dir else None,
+                install_missing=True,
+                fix_gemini_oauth=fix_gemini_oauth,
+                index_workspace=True,
+            )
+            rules_report = boot["rules"]
+            skills_report = boot["skills"]
+            stack_report = boot["stack"]
+            tools_report = boot["tools"]
+        else:
+            rules_report = sync_all_rules(
+                home_dir=self.home_dir,
+                workspace_dir=Path(workspace_dir) if workspace_dir else None,
+            )
+            skills_report = sync_all_skills(home_dir=self.home_dir)
+            stack_report = register_all_stacks(
+                home_dir=self.home_dir,
+                fix_gemini_oauth=fix_gemini_oauth,
+            )
+            tools_report = None
+
         providers = self.list_providers_status(refresh=True)
         self._emit(
             "providers.revalidated",
             provider=provider or "",
-            payload={"rules_hash": rules_report["hash"], "providers": [p["provider"] for p in providers]},
+            payload={
+                "rules_hash": rules_report["hash"],
+                "skills_count": skills_report.get("bundled_count", 0),
+                "providers": [p["provider"] for p in providers],
+            },
         )
         return {
             "rules": rules_report,
+            "skills": skills_report,
             "stack": stack_report,
+            "tools": tools_report,
             "providers": providers,
         }
 
@@ -337,6 +362,7 @@ class OrchestratorEngine:
     def _build_cross_review_prompt(self, run: dict[str, Any], plan_markdown: str, planner_provider: str) -> str:
         return (
             f"Você é o Revisor Adversarial do Agent Tide (run_id={run['id']}).\n"
+            "Economia always-on: estilo Caveman, `codegraph_explore` antes de ler arquivos, Context Mode/RTK para logs.\n"
             f"O provedor `{planner_provider}` propôs o plano abaixo. Sua função é:\n"
             "1. Contestar premissas frágeis e pontos cegos.\n"
             "2. Checar itens `[NÃO VERIFICADO]` nos arquivos reais do projeto (use CodeGraph / busca direcionada).\n"
@@ -352,6 +378,7 @@ class OrchestratorEngine:
     ) -> str:
         return (
             f"Agent Tide Executor — run_id={run['id']} | checkpoint_id={checkpoint['id']} (#{checkpoint['seq']})\n"
+            "Economia always-on: estilo Caveman, `codegraph_explore` antes de ler arquivos inteiros, Context Mode/RTK para outputs longos, diffs cirúrgicos.\n"
             "1. Chame `read_state(run_id)` do MCP `handoff` para confirmar o estado atual.\n"
             "2. Respeite todas as `active_decisions` abaixo; NÃO desfaça escolhas anteriores.\n"
             "3. Se encontrar contradição real no código ou premissa quebrada do plano, NÃO improvise gambiarra: "

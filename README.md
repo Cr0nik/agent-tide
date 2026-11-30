@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude Code**, **ChatGPT / Codex**) operando **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, **leitura de cota real (5h/7d, ritmo e runway) nos 3 planos**, economia de tokens unificada (`5/5`), Critique Gate anti-alucinação, Handoff MCP via SQLite WAL, failover com `git stash` + cooldown de 5h, **Conversas Normais**, **Projetos por Branch/Worktree**, **Voz J.A.R.V.I.S** e **Central de Customizações**.
+Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude Code**, **ChatGPT / Codex**) operando **exclusivamente com assinaturas consumer (OAuth via CLIs oficiais)** — com bloqueio estrito de variáveis `*_API_KEY`, **leitura de cota real (5h/7d, ritmo e runway) nos 3 planos**, economia de tokens unificada (`6/6`, com skills canônicas versionadas no Git e auto-instalação de CodeGraph/Context Mode/RTK), Critique Gate anti-alucinação, Handoff MCP via SQLite WAL, failover com `git stash` + cooldown de 5h, **Conversas Normais**, **Projetos por Branch/Worktree**, **Voz J.A.R.V.I.S** e **Central de Customizações**.
 
 > **Novo por aqui?** Leia o **[Manual Completo com Prints (`docs/MANUAL.md`)](docs/MANUAL.md)** explicando cada aba, como ler a cota real dos 3 planos e as melhores práticas de uso.
 
@@ -10,18 +10,27 @@ Workspace e orquestrador local multi-agentes (**Gemini / Antigravity**, **Claude
 
 ---
 
-## Rodar em outro computador (3 passos)
+## Rodar em outro computador (Clone & Run — Autoconfigurável)
+
+Basta clonar e iniciar — no 1º uso o Agent Tide cria `.venv`, instala dependências, baixa automaticamente **`@colbymchenry/codegraph`**, **`context-mode`** e **`rtk`**, propaga todas as **skills de economia (`.agents/skills/`)** e `MASTER_RULES.md` para todas as sessões (Antigravity, Gemini CLI, Claude Code e Codex), registra MCPs/hooks e inicializa `.codegraph/`:
 
 ```powershell
+# Windows (PowerShell ou 1 clique em start.bat)
 git clone https://github.com/Cr0nik/agent-tide.git
 cd agent-tide
-.\setup.ps1
 .\start.ps1
 ```
 
-- **Backend FastAPI + SSE:** `http://127.0.0.1:8420`
+```bash
+# macOS / Linux
+git clone https://github.com/Cr0nik/agent-tide.git
+cd agent-tide
+./start.sh
+```
+
+- **Backend FastAPI + SSE:** `http://127.0.0.1:8420` (revalida e ressincroniza skills/regras/MCPs automaticamente ao iniciar)
 - **Interface "Calma e Ondas":** `http://127.0.0.1:5173`
-- Alternativa de 1 clique no Windows: execute `start.bat`.
+- **Setup explícito sem abrir servidor:** `.\setup.ps1` (Windows) ou `./setup.sh` (macOS/Linux).
 
 ---
 

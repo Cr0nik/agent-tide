@@ -285,6 +285,7 @@ export default function App() {
       provider,
       workspace_dir: settings.default_project_dir || undefined,
       fix_gemini_oauth: fixGeminiOAuth,
+      install_missing: true,
     });
     setProviders(res.providers);
     await refreshCustomizations(settings.default_project_dir);

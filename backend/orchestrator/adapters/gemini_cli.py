@@ -111,9 +111,9 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         if self._is_agy_binary(executable):
             # Verified via `agy.exe --help` & live tests:
             # - ONLY pass `--mode plan` during Orchestrator `plan` / `cross_review` stages!
-            # - For normal `chat`, omit `--mode plan` and pass `--disable-slash-commands` so it
-            #   behaves as a normal chat (never forcing `/plan` workflow) and reuse `--conversation`
-            #   across turns for ~70-85% prompt cache reuse.
+            # - NEVER pass `--disable-slash-commands`: in `agy`, it disables skill expansion,
+            #   which would deactivate bundled token-economy skills during chat sessions.
+            # - Reuse `--conversation` across turns for ~70-85% prompt cache reuse.
             cmd = [
                 executable,
                 "--output-format",
@@ -124,8 +124,6 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             elif stage == "execute":
                 cmd.extend(["--mode", "accept-edits"])
             else:
-                # Normal direct chat: never force /plan mode
-                cmd.append("--disable-slash-commands")
                 if session_id:
                     cmd.extend(["--conversation", session_id])
             if mapped_model:

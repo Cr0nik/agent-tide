@@ -14,8 +14,9 @@ from typing import Any
 
 import tomlkit
 
-from backend.paths import get_master_rules_path, get_user_home
+from backend.paths import get_bundled_skills_dir, get_master_rules_path, get_user_home
 from backend.scripts.sync_rules import compute_rules_hash, inspect_rule_file
+from backend.scripts.sync_skills import compute_skill_hash, list_bundled_skills
 
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
@@ -43,16 +44,20 @@ def _parse_skill_frontmatter(skill_md: Path) -> tuple[str, str]:
 
 def _skill_roots(home: Path, project_dir: Path | None = None) -> list[tuple[str, Path]]:
     roots: list[tuple[str, Path]] = [
-        ("Antigravity Built-in", home / ".gemini" / "antigravity" / "builtin" / "skills"),
+        ("Agent Tide (Git)", get_bundled_skills_dir()),
         ("Global Agents", home / ".agents" / "skills"),
+        ("Antigravity Global", home / ".gemini" / "config" / "skills"),
+        ("Gemini", home / ".gemini" / "skills"),
         ("Claude Code", home / ".claude" / "skills"),
         ("Codex", home / ".codex" / "skills"),
-        ("Gemini", home / ".gemini" / "skills"),
+        ("Antigravity Built-in", home / ".gemini" / "antigravity" / "builtin" / "skills"),
     ]
     if project_dir and project_dir.exists():
         roots.extend(
             [
+                ("Workspace (.agents)", project_dir / ".agents" / "skills"),
                 ("Workspace (.agent)", project_dir / ".agent" / "skills"),
+                ("Workspace (.gemini)", project_dir / ".gemini" / "skills"),
                 ("Workspace (.claude)", project_dir / ".claude" / "skills"),
             ]
         )
@@ -64,7 +69,8 @@ def discover_skills(
 ) -> list[dict[str, Any]]:
     home = Path(home_dir) if home_dir else get_user_home()
     proj = Path(project_dir) if project_dir else None
-    skills: list[dict[str, Any]] = []
+    bundled_folders = {b["folder"] for b in list_bundled_skills()}
+    skills_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     seen_paths: set[str] = set()
 
     for source, root in _skill_roots(home, proj):
@@ -80,18 +86,30 @@ def discover_skills(
             if resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
+            text = skill_md.read_text(encoding="utf-8", errors="replace")
+            content_hash = compute_skill_hash(text)
             name, desc = _parse_skill_frontmatter(skill_md)
-            skills.append(
-                {
-                    "id": f"{source.lower().replace(' ', '-')}:{child.name}",
-                    "name": name,
-                    "folder": child.name,
-                    "source": source,
-                    "description": desc,
-                    "path": resolved,
-                }
-            )
-    return skills
+            dedup_key = (name.lower(), content_hash)
+            if dedup_key in skills_by_key:
+                entry = skills_by_key[dedup_key]
+                if source not in entry["surfaces"]:
+                    entry["surfaces"].append(source)
+                continue
+            skills_by_key[dedup_key] = {
+                "id": f"{source.lower().replace(' ', '-')}:{child.name}",
+                "name": name,
+                "folder": child.name,
+                "source": source,
+                "surfaces": [source],
+                "is_economy_core": child.name in bundled_folders,
+                "description": desc,
+                "path": resolved,
+            }
+
+    return sorted(
+        skills_by_key.values(),
+        key=lambda x: (not x["is_economy_core"], x["name"].lower()),
+    )
 
 
 def read_skill_content(

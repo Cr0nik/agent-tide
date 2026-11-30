@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import queue
 import sys
 from pathlib import Path
@@ -62,7 +63,8 @@ from backend.orchestrator.voice import (
     transcribe_audio_bytes,
     warmup_voice_engine,
 )
-from backend.paths import get_repo_root
+from backend.paths import get_repo_root, get_user_home
+from backend.scripts.bootstrap_economy import bootstrap_economy
 
 
 def create_app(
@@ -71,6 +73,7 @@ def create_app(
     engine: OrchestratorEngine | None = None,
     dry_run_step_delay_s: float = 0.45,
     warmup_voice: bool = False,
+    auto_sync_economy: bool = False,
 ) -> FastAPI:
     app = FastAPI(
         title="Agent Tide API",
@@ -136,6 +139,7 @@ def create_app(
             provider=body.provider,
             workspace_dir=body.workspace_dir,
             fix_gemini_oauth=body.fix_gemini_oauth,
+            install_missing=body.install_missing,
         )
 
     @app.post("/api/providers/{provider}/unlock")
@@ -675,6 +679,23 @@ def create_app(
             },
         )
 
+    if auto_sync_economy:
+        import threading as _eco_th
+
+        def _sync_economy_bg() -> None:
+            try:
+                bootstrap_economy(
+                    home_dir=None if orch.home_dir == get_user_home() else orch.home_dir,
+                    workspace_dir=get_repo_root(),
+                    install_missing=True,
+                    index_workspace=True,
+                )
+                orch.list_providers_status(refresh=True, include_quota=False)
+            except Exception:
+                pass
+
+        _eco_th.Thread(target=_sync_economy_bg, daemon=True, name="economy-bootstrap").start()
+
     if warmup_voice:
         import threading as _bg_th
 
@@ -704,7 +725,11 @@ def create_app(
     return app
 
 
-app = create_app(warmup_voice=True)
+_IN_TEST = "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+app = create_app(
+    warmup_voice=not _IN_TEST,
+    auto_sync_economy=(not _IN_TEST) and (os.environ.get("AGENT_TIDE_NO_AUTO_SYNC") != "1"),
+)
 
 if __name__ == "__main__":
     import uvicorn

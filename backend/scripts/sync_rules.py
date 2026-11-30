@@ -158,13 +158,24 @@ def sync_all_rules(
 
     results: dict[str, Any] = {}
 
+    is_real_home = home_dir is None
+
+    def _has_cli(name: str, extra: list[Path] | None = None) -> bool:
+        if not is_real_home:
+            return False
+        if shutil.which(name) or shutil.which(f"{name}.cmd") or shutil.which(f"{name}.exe"):
+            return True
+        return any(p.exists() for p in (extra or []))
+
     # 1. Gemini / Antigravity (~/.gemini/GEMINI.md)
     gemini_dir = home / ".gemini"
     results["gemini"] = sync_single_file(
         gemini_dir / "GEMINI.md",
         rules_text,
         backup_dir=bdir,
-        create_if_missing=gemini_dir.exists(),
+        create_if_missing=gemini_dir.exists()
+        or _has_cli("gemini")
+        or _has_cli("agy", [gemini_dir / "bin" / "agy.exe", gemini_dir / "bin" / "agy"]),
     )
 
     # 2. Claude Code (~/.claude/CLAUDE.md)
@@ -173,7 +184,9 @@ def sync_all_rules(
         claude_dir / "CLAUDE.md",
         rules_text,
         backup_dir=bdir,
-        create_if_missing=claude_dir.exists(),
+        create_if_missing=claude_dir.exists()
+        or (home / ".claude.json").exists()
+        or _has_cli("claude"),
     )
 
     # 3. Codex (~/.codex/AGENTS.md)
@@ -182,7 +195,8 @@ def sync_all_rules(
         codex_dir / "AGENTS.md",
         rules_text,
         backup_dir=bdir,
-        create_if_missing=codex_dir.exists(),
+        create_if_missing=codex_dir.exists()
+        or _has_cli("codex", [codex_dir / ".sandbox-bin" / "codex.exe"]),
     )
 
     # 4. Target Workspace AGENTS.md (optional)

@@ -1,23 +1,30 @@
 ﻿<#
 .SYNOPSIS
-    Agent Tide — Inicia backend FastAPI (8420) + frontend Vite (5173) usando o .venv local.
+    Agent Tide — Autoconfigura no 1º uso e inicia backend FastAPI (8420) + frontend Vite (5173).
 #>
 param(
     [int]$BackendPort = 8420,
     [int]$FrontendPort = 5173,
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$SkipAutoSetup
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
 $VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 $FrontendDir = Join-Path $RepoRoot "frontend"
+$NodeModules = Join-Path $FrontendDir "node_modules"
+
+if (-not $SkipAutoSetup -and ((-not (Test-Path $VenvPython)) -or (-not (Test-Path $NodeModules)))) {
+    Write-Host "Primeiro uso detectado — executando autoconfiguração completa (setup.ps1)..." -ForegroundColor Cyan
+    & (Join-Path $RepoRoot "setup.ps1") -NonInteractive
+}
 
 if (-not (Test-Path $VenvPython)) {
     Write-Error "Ambiente .venv não encontrado. Execute .\setup.ps1 primeiro."
     exit 1
 }
-if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
+if (-not (Test-Path $NodeModules)) {
     Write-Error "frontend/node_modules não encontrado. Execute .\setup.ps1 primeiro."
     exit 1
 }

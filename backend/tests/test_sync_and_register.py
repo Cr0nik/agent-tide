@@ -7,8 +7,24 @@ from pathlib import Path
 
 import tomlkit
 
-from backend.scripts.register_stack import inspect_provider_economy, register_all_stacks
+from backend.scripts.bootstrap_economy import (
+    CODEGRAPH_NPM_PACKAGE,
+    CONTEXT_MODE_NPM_PACKAGE,
+    _select_rtk_release_asset,
+    bootstrap_economy,
+    ensure_npm_tool,
+)
+from backend.scripts.register_stack import (
+    _should_update_mcp_entry,
+    inspect_provider_economy,
+    register_all_stacks,
+)
 from backend.scripts.sync_rules import sync_all_rules
+from backend.scripts.sync_skills import (
+    inspect_provider_skills,
+    list_bundled_skills,
+    sync_all_skills,
+)
 
 
 def test_sync_rules_preserves_personal_rules_and_is_idempotent(tmp_path: Path) -> None:
@@ -147,6 +163,137 @@ def test_register_stack_safe_merge_preserves_antigravity_tokless_and_codex_toml(
     assert rep2["codex"]["changes"] == []
 
     # Verify fallback status when Codex has no native hooks
+    sync_all_skills(home_dir=home, backup_dir=backups)
     eco_no_hooks = inspect_provider_economy("codex", home_dir=home, codex_hooks_supported=False)
     assert eco_no_hooks["rtk"] == "unsupported_native"
     assert eco_no_hooks["handoff_mcp"] == "active"
+    assert eco_no_hooks["skills"] == "active"
+
+
+def test_sync_skills_propagates_bundled_skills_preserves_custom_and_is_idempotent(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    backups = tmp_path / "backups"
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (home / ".claude" / "skills" / "my-custom-skill").mkdir(parents=True)
+    (home / ".codex").mkdir(parents=True)
+
+    # User custom skill must remain completely untouched
+    custom_skill = home / ".claude" / "skills" / "my-custom-skill" / "SKILL.md"
+    custom_skill.write_text("---\nname: my-custom-skill\ndescription: Custom\n---\n# Custom\n", encoding="utf-8")
+
+    bundled = list_bundled_skills()
+    bundled_names = {b["folder"] for b in bundled}
+    assert {
+        "caveman-economy",
+        "codegraph-economy",
+        "context-mode-economy",
+        "rtk-shell-economy",
+        "token-economy-orchestrator",
+    }.issubset(bundled_names)
+
+    # Pre-seed an outdated copy to verify timestamped backup before update
+    stale = home / ".agents" / "skills" / "caveman-economy" / "SKILL.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("# outdated version\n", encoding="utf-8")
+
+    # 1st sync propagates to global_agents (~/.agents/skills for Antigravity/Gemini/Codex), Claude & Codex
+    r1 = sync_all_skills(home_dir=home, backup_dir=backups)
+    assert r1["bundled_count"] >= 5
+    assert r1["targets"]["global_agents"]["skills"]["caveman-economy"]["action"] == "updated"
+    assert r1["targets"]["global_agents"]["skills"]["caveman-economy"]["backup"] is not None
+    assert r1["targets"]["claude"]["changed"] == len(bundled)
+    assert r1["targets"]["codex"]["changed"] == len(bundled)
+    assert custom_skill.read_text(encoding="utf-8").startswith("---\nname: my-custom-skill")
+
+    # All 3 providers report skills='active'
+    assert inspect_provider_skills("gemini", home_dir=home) == "active"
+    assert inspect_provider_skills("claude", home_dir=home) == "active"
+    assert inspect_provider_skills("codex", home_dir=home) == "active"
+
+    # 2nd sync is 100% idempotent
+    r2 = sync_all_skills(home_dir=home, backup_dir=backups)
+    for target_name, info in r2["targets"].items():
+        assert info["status"] == "unchanged", f"{target_name} was not idempotent"
+
+
+def test_bootstrap_economy_end_to_end_and_mcp_repair_preserves_tokless(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "repo"
+    backups = tmp_path / "backups"
+    tools_dir = tmp_path / "tools"
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (home / ".claude").mkdir(parents=True)
+    (home / ".codex").mkdir(parents=True)
+    ws.mkdir(parents=True)
+
+    # Verify canonical verified npm package names (never broken @codegraph/cli)
+    assert CODEGRAPH_NPM_PACKAGE == "@colbymchenry/codegraph"
+    assert CONTEXT_MODE_NPM_PACKAGE == "context-mode"
+
+    # Verify RTK GitHub release matcher selects official archive
+    sample_assets = [
+        {"name": "rtk-x86_64-pc-windows-msvc.zip", "browser_download_url": "https://example/win.zip"},
+        {"name": "rtk-aarch64-apple-darwin.tar.gz", "browser_download_url": "https://example/mac-arm.tar.gz"},
+        {"name": "rtk-x86_64-apple-darwin.tar.gz", "browser_download_url": "https://example/mac-x64.tar.gz"},
+        {"name": "rtk-x86_64-unknown-linux-musl.tar.gz", "browser_download_url": "https://example/lin-x64.tar.gz"},
+        {"name": "rtk-aarch64-unknown-linux-musl.tar.gz", "browser_download_url": "https://example/lin-arm.tar.gz"},
+    ]
+    assert _select_rtk_release_asset(sample_assets) is not None
+
+    # Verify _should_update_mcp_entry repairs bare command while preserving tokless
+    assert _should_update_mcp_entry(
+        "codegraph",
+        {"command": "codegraph", "args": ["serve", "--mcp"]},
+        {"command": "cmd", "args": ["/c", "C:\\npm\\codegraph.cmd", "serve", "--mcp"]},
+    ) is True
+    assert _should_update_mcp_entry(
+        "codegraph",
+        {"command": "C:\\tokless\\tokless.exe", "args": ["run-mcp", "codegraph"]},
+        {"command": "cmd", "args": ["/c", "C:\\npm\\codegraph.cmd", "serve", "--mcp"]},
+    ) is False
+
+    # Verify bootstrap_economy --no-install wires rules + skills + MCPs cleanly in isolated home
+    report = bootstrap_economy(
+        home_dir=home,
+        workspace_dir=ws,
+        backup_dir=backups,
+        tools_dir=tools_dir,
+        install_missing=False,
+        index_workspace=False,
+    )
+    assert report["rules"]["results"]["workspace"]["action"] == "created"
+    assert report["skills"]["bundled_count"] >= 5
+    assert inspect_provider_skills("gemini", home_dir=home) == "active"
+    assert inspect_provider_skills("claude", home_dir=home) == "active"
+    assert inspect_provider_skills("codex", home_dir=home) == "active"
+
+    # Verify local npm fallback path triggers if global npm install fails
+    calls: list[list[str]] = []
+
+    def fake_resolve(name: str, *, home_dir=None, tools_dir=None):
+        marker = Path(tools_dir) / "node_modules" / ".bin" / f"{name}.cmd"
+        return str(marker) if marker.exists() else None
+
+    def fake_run(cmd: list[str], *, timeout: int = 180, cwd=None):
+        calls.append(cmd)
+        if "-g" in cmd:
+            return type("P", (), {"returncode": 1, "stdout": "", "stderr": "EACCES"})()
+        bin_dir = tools_dir / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (bin_dir / "codegraph.cmd").write_text("@echo off\n", encoding="utf-8")
+        return type("P", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.setattr("backend.scripts.bootstrap_economy.resolve_npm_tool_executable", fake_resolve)
+    monkeypatch.setattr("backend.scripts.bootstrap_economy.resolve_executable", lambda name: "npm.cmd")
+    monkeypatch.setattr("backend.scripts.bootstrap_economy._run_cmd", fake_run)
+
+    res = ensure_npm_tool(
+        "codegraph",
+        CODEGRAPH_NPM_PACKAGE,
+        home_dir=home,
+        tools_dir=tools_dir,
+        allow_install=True,
+    )
+    assert res["status"] == "installed_local"
+    assert len(calls) == 2
+    assert CODEGRAPH_NPM_PACKAGE in calls[0] and CODEGRAPH_NPM_PACKAGE in calls[1]
