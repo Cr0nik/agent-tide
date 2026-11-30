@@ -5,6 +5,7 @@ import type {
   CustomizationsOverview,
   ExecutionMode,
   GitDiffSummary,
+  OrchestratorSettings,
   ProviderInfo,
   Run,
   RunSnapshot,
@@ -61,6 +62,15 @@ export const api = {
   unlockProvider: (provider: string) =>
     req<{ providers: ProviderInfo[] }>(`/providers/${provider}/unlock`, {
       method: "POST",
+    }),
+
+  getOrchestratorSettings: () =>
+    req<OrchestratorSettings>("/settings/orchestrator"),
+
+  updateOrchestratorSettings: (payload: Partial<OrchestratorSettings>) =>
+    req<OrchestratorSettings>("/settings/orchestrator", {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
 
   // ---- Orchestrated Runs ----
@@ -126,6 +136,7 @@ export const api = {
     model?: string;
     effort?: string;
     dry_run?: boolean;
+    orchestrator_enabled?: boolean;
   }) =>
     req<ChatSnapshot>("/chats", {
       method: "POST",
@@ -143,6 +154,7 @@ export const api = {
       effort?: string;
       branch_name?: string;
       dry_run?: boolean;
+      orchestrator_enabled?: boolean;
       pinned?: boolean;
     }
   ) =>
@@ -162,6 +174,7 @@ export const api = {
       model?: string;
       effort?: string;
       dry_run?: boolean;
+      orchestrator_enabled?: boolean;
     }
   ) =>
     req<ChatSnapshot>(`/chats/${threadId}/messages`, {

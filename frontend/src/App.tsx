@@ -1,52 +1,51 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, subscribeTideEvents } from "./api";
 import { ChatWorkspace } from "./components/ChatWorkspace";
-import { CheckpointFlow } from "./components/CheckpointFlow";
-import { CommandBar } from "./components/CommandBar";
-import { CritiqueDrawer } from "./components/CritiqueDrawer";
 import { CustomizationsView } from "./components/CustomizationsView";
+import { OrchestratorSettingsView } from "./components/OrchestratorSettingsView";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
-import { TideRail } from "./components/TideRail";
+import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
 import type {
   BranchInfo,
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
-  ExecutionMode,
   GitDiffSummary,
+  OrchestratorSettings,
   ProviderInfo,
-  Run,
-  RunSnapshot,
   TideEvent,
 } from "./types";
 
+const DEFAULT_SETTINGS: OrchestratorSettings = {
+  mode: "power",
+  cross_review: true,
+  dry_run: true,
+  default_project_dir: "",
+  provider_order: ["gemini", "claude", "codex"],
+};
+
 export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activeView, setActiveView] = useState<ActiveView>("orchestrator");
+  const [activeView, setActiveView] = useState<ActiveView>("chat");
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [settings, setSettings] = useState<OrchestratorSettings>(DEFAULT_SETTINGS);
   const [sseConnected, setSseConnected] = useState(false);
-  const [mode, setMode] = useState<ExecutionMode>("power");
-  const [crossReview, setCrossReview] = useState(true);
-  const [dryRun, setDryRun] = useState(true);
-  const [projectDir, setProjectDir] = useState("");
-
-  const [runsList, setRunsList] = useState<Run[]>([]);
-  const [snapshot, setSnapshot] = useState<RunSnapshot | null>(null);
-  const [diffSummary, setDiffSummary] = useState<GitDiffSummary | null>(null);
 
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [activeChat, setActiveChat] = useState<ChatSnapshot | null>(null);
+  const [diffSummary, setDiffSummary] = useState<GitDiffSummary | null>(null);
   const [branchInfo, setBranchInfo] = useState<BranchInfo | null>(null);
   const [customizations, setCustomizations] = useState<CustomizationsOverview | null>(null);
+  const [inspectedProviderId, setInspectedProviderId] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [failoverPulseKey, setFailoverPulseKey] = useState(0);
 
-  const activeRunIdRef = useRef<string | null>(null);
-  activeRunIdRef.current = snapshot?.run.id ?? null;
+  const activeChatIdRef = useRef<string | null>(null);
+  activeChatIdRef.current = activeChat?.thread.id ?? null;
 
   const refreshBranches = useCallback(async (dir: string) => {
     if (!dir) return;
@@ -76,20 +75,10 @@ export default function App() {
     }
   }, []);
 
-  const refreshRuns = useCallback(async () => {
+  const refreshActiveChat = useCallback(async (threadId: string) => {
     try {
-      const { runs } = await api.listRuns();
-      setRunsList(runs);
-      return runs;
-    } catch {
-      return [];
-    }
-  }, []);
-
-  const refreshRun = useCallback(async (runId: string) => {
-    try {
-      const fresh = await api.getRun(runId);
-      setSnapshot(fresh);
+      const snap = await api.getChat(threadId);
+      setActiveChat(snap);
     } catch {
       // ignore
     }
@@ -106,21 +95,31 @@ export default function App() {
 
   const loadInitial = useCallback(async () => {
     try {
-      const [health, prov, chatsRes, runsRes] = await Promise.all([
+      const [health, prov, orchCfg, chatsRes] = await Promise.all([
         api.health(),
         api.getProviders(false),
+        api.getOrchestratorSettings(),
         api.listChats(),
-        api.listRuns(),
       ]);
-      const dir = health.default_project_dir;
-      setProjectDir((prev) => prev || dir);
+      const dir = orchCfg.default_project_dir || health.default_project_dir;
       setProviders(prov.providers);
+      setSettings({ ...orchCfg, default_project_dir: dir });
       setThreads(chatsRes.threads);
-      setRunsList(runsRes.runs);
-      if (runsRes.runs.length > 0 && !activeRunIdRef.current) {
-        const latest = await api.getRun(runsRes.runs[0].id);
-        setSnapshot(latest);
+
+      if (chatsRes.threads.length > 0) {
+        const first = await api.getChat(chatsRes.threads[0].id);
+        setActiveChat(first);
+      } else {
+        const created = await api.createChat({
+          kind: "normal",
+          provider: prov.providers[0]?.provider ?? "gemini",
+          dry_run: orchCfg.dry_run,
+          orchestrator_enabled: false,
+        });
+        setActiveChat(created);
+        setThreads([created.thread]);
       }
+
       void refreshBranches(dir);
       void refreshCustomizations(dir);
     } catch (err) {
@@ -135,14 +134,6 @@ export default function App() {
   }, [loadInitial]);
 
   useEffect(() => {
-    if (!projectDir) return;
-    const t = setTimeout(() => {
-      void refreshBranches(projectDir);
-    }, 350);
-    return () => clearTimeout(t);
-  }, [projectDir, refreshBranches]);
-
-  useEffect(() => {
     const unsub = subscribeTideEvents(
       (evt: TideEvent) => {
         if (evt.event_type === "tide.failover") {
@@ -151,50 +142,52 @@ export default function App() {
         }
         if (
           evt.event_type.startsWith("provider") ||
+          evt.event_type.startsWith("checkpoint.") ||
+          evt.event_type.startsWith("chat.") ||
           evt.event_type === "run.completed" ||
           evt.event_type === "run.approved"
         ) {
           void refreshProviders();
         }
-        if (evt.event_type.startsWith("run.")) {
-          void refreshRuns();
-        }
         if (evt.event_type.startsWith("chat.")) {
           void refreshChats();
         }
-        const targetId = evt.run_id || activeRunIdRef.current;
-        if (targetId && (!activeRunIdRef.current || targetId === activeRunIdRef.current)) {
-          void refreshRun(targetId);
+        if (activeChatIdRef.current) {
+          void refreshActiveChat(activeChatIdRef.current);
         }
       },
       (connected) => setSseConnected(connected)
     );
     return unsub;
-  }, [refreshChats, refreshProviders, refreshRun, refreshRuns]);
+  }, [refreshActiveChat, refreshChats, refreshProviders]);
 
-  // ---- Provider actions ----
+  // ---- Global Orchestrator Settings & Providers ----
+  const handleUpdateSettings = async (patch: Partial<OrchestratorSettings>) => {
+    const updated = await api.updateOrchestratorSettings(patch);
+    setSettings(updated);
+    if (patch.default_project_dir) {
+      void refreshBranches(patch.default_project_dir);
+    }
+  };
+
   const handleReorder = async (nextOrder: string[]) => {
     setProviders((prev) => {
       const map = new Map(prev.map((p) => [p.provider, p]));
       return nextOrder.map((id) => map.get(id)).filter(Boolean) as ProviderInfo[];
     });
-    try {
-      const res = await api.setProviderOrder(nextOrder);
-      setProviders(res.providers);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao reordenar provedores");
-    }
+    const res = await api.setProviderOrder(nextOrder);
+    setProviders(res.providers);
   };
 
   const handleRevalidate = async (provider?: string, fixGeminiOAuth = false) => {
     setErrorBanner(null);
     const res = await api.revalidateProviders({
       provider,
-      workspace_dir: projectDir || undefined,
+      workspace_dir: settings.default_project_dir || undefined,
       fix_gemini_oauth: fixGeminiOAuth,
     });
     setProviders(res.providers);
-    await refreshCustomizations(projectDir);
+    await refreshCustomizations(settings.default_project_dir);
   };
 
   const handleUnlock = async (provider: string) => {
@@ -202,108 +195,17 @@ export default function App() {
     setProviders(res.providers);
   };
 
-  // ---- Orchestrator Run actions ----
-  const handleStartPlan = async (goal: string) => {
-    setBusy(true);
-    setErrorBanner(null);
-    try {
-      const created = await api.createRun({
-        goal,
-        project_dir: projectDir || ".",
-        mode,
-        cross_review: crossReview,
-        dry_run: dryRun,
-        provider_order: providers.map((p) => p.provider),
-      });
-      setSnapshot(created);
-      const planned = await api.planRun(created.run.id);
-      setSnapshot(planned);
-      await Promise.all([refreshProviders(), refreshRuns()]);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao planejar tarefa.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleApprove = async (note: string) => {
-    if (!snapshot) return;
-    setBusy(true);
-    setErrorBanner(null);
-    try {
-      const updated = await api.approveRun(snapshot.run.id, note);
-      setSnapshot(updated);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao iniciar execução.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAdjust = async (feedback: string) => {
-    if (!snapshot) return;
-    setBusy(true);
-    setErrorBanner(null);
-    try {
-      const updated = await api.adjustPlan(snapshot.run.id, feedback);
-      setSnapshot(updated);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao ajustar plano.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResumeFlaw = async (note: string, action: "continue" | "replan") => {
-    if (!snapshot) return;
-    setBusy(true);
-    setErrorBanner(null);
-    try {
-      const updated = await api.resumeFlaw(snapshot.run.id, note, action);
-      setSnapshot(updated);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao retomar após objeção.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePause = async () => {
-    if (!snapshot) return;
-    const updated = await api.pauseRun(snapshot.run.id);
-    setSnapshot(updated);
-  };
-
-  const handleFailover = async () => {
-    if (!snapshot) return;
-    const updated = await api.forceFailover(snapshot.run.id);
-    setSnapshot(updated);
-    setFailoverPulseKey((k) => k + 1);
-    await refreshProviders();
-  };
-
-  const handleRefreshDiff = async () => {
-    if (!snapshot) return;
-    const diff = await api.getDiff(snapshot.run.id);
-    setDiffSummary(diff);
-  };
-
-  const handleSelectRun = async (runId: string) => {
-    const snap = await api.getRun(runId);
-    setSnapshot(snap);
-    setActiveView("orchestrator");
-  };
-
-  // ---- Direct Chat & Branch actions ----
+  // ---- Chat & Branch Actions ----
   const handleNewChat = async (kind: "normal" | "project_branch", branchName?: string) => {
     setErrorBanner(null);
-    const defaultProv = providers[0]?.provider ?? "gemini";
     const created = await api.createChat({
       kind,
-      project_dir: kind === "project_branch" ? projectDir : "",
-      branch_name: kind === "project_branch" ? branchName || branchInfo?.current_branch || "main" : "",
-      provider: defaultProv,
-      dry_run: dryRun,
+      project_dir: kind === "project_branch" ? settings.default_project_dir : "",
+      branch_name:
+        kind === "project_branch" ? branchName || branchInfo?.current_branch || "main" : "",
+      provider: providers[0]?.provider ?? "gemini",
+      dry_run: settings.dry_run,
+      orchestrator_enabled: false,
     });
     setActiveChat(created);
     setActiveView("chat");
@@ -318,15 +220,34 @@ export default function App() {
 
   const handleDeleteChat = async (threadId: string) => {
     await api.deleteChat(threadId);
+    const nextList = threads.filter((t) => t.id !== threadId);
+    setThreads(nextList);
     if (activeChat?.thread.id === threadId) {
-      setActiveChat(null);
-      setActiveView("orchestrator");
+      if (nextList.length > 0) {
+        const nextSnap = await api.getChat(nextList[0].id);
+        setActiveChat(nextSnap);
+      } else {
+        await handleNewChat("normal");
+      }
     }
-    await refreshChats();
   };
 
   const handleTogglePinChat = async (thread: ChatThread) => {
     await api.updateChat(thread.id, { pinned: !thread.pinned });
+    await refreshChats();
+  };
+
+  const handleUpdateChat = async (patch: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+    branch_name?: string;
+    dry_run?: boolean;
+    orchestrator_enabled?: boolean;
+  }) => {
+    if (!activeChat) return;
+    const updated = await api.updateChat(activeChat.thread.id, patch);
+    setActiveChat(updated);
     await refreshChats();
   };
 
@@ -341,9 +262,10 @@ export default function App() {
         model: activeChat.thread.model,
         effort: activeChat.thread.effort,
         dry_run: activeChat.thread.dry_run,
+        orchestrator_enabled: activeChat.thread.orchestrator_enabled,
       });
       setActiveChat(updated);
-      await refreshChats();
+      await Promise.all([refreshChats(), refreshProviders()]);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Erro ao enviar mensagem.");
     } finally {
@@ -351,45 +273,12 @@ export default function App() {
     }
   };
 
-  const handleUpdateChat = async (patch: {
-    provider?: string;
-    model?: string;
-    effort?: string;
-    branch_name?: string;
-    dry_run?: boolean;
-  }) => {
-    if (!activeChat) return;
-    const updated = await api.updateChat(activeChat.thread.id, patch);
-    setActiveChat(updated);
-    await refreshChats();
-  };
-
-  const handlePromoteChat = async () => {
-    if (!activeChat) return;
-    setBusy(true);
-    setErrorBanner(null);
-    try {
-      const runSnap = await api.promoteChat(activeChat.thread.id, {
-        mode,
-        cross_review: crossReview,
-        dry_run: activeChat.thread.dry_run,
-      });
-      setSnapshot(runSnap);
-      setActiveView("orchestrator");
-      await Promise.all([refreshRuns(), refreshProviders()]);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Erro ao promover conversa para Run.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleSwitchBranch = async (branchName: string, createNew = false) => {
-    if (!projectDir) return;
+    if (!settings.default_project_dir) return;
     setErrorBanner(null);
     try {
       const res = await api.switchBranch({
-        project_dir: projectDir,
+        project_dir: settings.default_project_dir,
         branch_name: branchName,
         create_new: createNew,
       });
@@ -399,19 +288,75 @@ export default function App() {
     }
   };
 
-  const runStatus = snapshot?.run.status ?? "idle";
+  // ---- Inline Orchestrated Run Actions ----
+  const activeRunId = activeChat?.linked_run?.run.id;
+
+  const handleApproveRun = async (note: string) => {
+    if (!activeRunId || !activeChat) return;
+    setBusy(true);
+    try {
+      await api.approveRun(activeRunId, note);
+      await refreshActiveChat(activeChat.thread.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdjustRun = async (feedback: string) => {
+    if (!activeRunId || !activeChat) return;
+    setBusy(true);
+    try {
+      await api.adjustPlan(activeRunId, feedback);
+      await refreshActiveChat(activeChat.thread.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResumeFlaw = async (note: string, action: "continue" | "replan") => {
+    if (!activeRunId || !activeChat) return;
+    setBusy(true);
+    try {
+      await api.resumeFlaw(activeRunId, note, action);
+      await refreshActiveChat(activeChat.thread.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePauseRun = async () => {
+    if (!activeRunId || !activeChat) return;
+    await api.pauseRun(activeRunId);
+    await refreshActiveChat(activeChat.thread.id);
+  };
+
+  const handleFailoverRun = async () => {
+    if (!activeRunId || !activeChat) return;
+    await api.forceFailover(activeRunId);
+    setFailoverPulseKey((k) => k + 1);
+    await Promise.all([refreshActiveChat(activeChat.thread.id), refreshProviders()]);
+  };
+
+  const handleRefreshDiff = async () => {
+    if (!activeRunId) return;
+    const diff = await api.getDiff(activeRunId);
+    setDiffSummary(diff);
+  };
+
+  const waveStatus = activeChat?.linked_run?.run.status ?? "idle";
+  const inspectedProvider =
+    providers.find((p) => p.provider === inspectedProviderId) ?? null;
 
   return (
     <div className="relative flex h-screen w-screen overflow-hidden bg-abyss text-slate-100">
-      <WaveCanvas status={runStatus} failoverPulseKey={failoverPulseKey} />
+      <WaveCanvas status={waveStatus} failoverPulseKey={failoverPulseKey} />
 
       <Sidebar
         collapsed={sidebarCollapsed}
         activeView={activeView}
         activeChatId={activeChat?.thread.id ?? null}
-        activeRunId={snapshot?.run.id ?? null}
         threads={threads}
-        runs={runsList}
+        providers={providers}
         branchInfo={branchInfo}
         skillsCount={customizations?.skills.length ?? 0}
         mcpsCount={customizations?.mcps.length ?? 0}
@@ -422,14 +367,13 @@ export default function App() {
         onSelectChat={handleSelectChat}
         onDeleteChat={handleDeleteChat}
         onTogglePinChat={handleTogglePinChat}
-        onSelectRun={handleSelectRun}
         onSwitchBranch={handleSwitchBranch}
+        onInspectSubscription={setInspectedProviderId}
       />
 
-      {/* Right Main Area */}
       <div className="relative z-10 flex flex-1 flex-col overflow-hidden">
         {errorBanner && (
-          <div className="relative z-30 mx-6 mt-4">
+          <div className="relative z-30 mx-6 mt-3">
             <div className="rounded-xl border border-tide-amber/35 bg-tide-amber/10 px-4 py-2.5 text-xs text-tide-amber flex items-center justify-between">
               <span>{errorBanner}</span>
               <button
@@ -443,80 +387,55 @@ export default function App() {
           </div>
         )}
 
-        {activeView === "orchestrator" && (
-          <div className="flex flex-1 flex-col overflow-y-auto">
-            <TideRail
-              providers={providers}
-              sseConnected={sseConnected}
-              runStatus={runStatus}
-              mode={mode}
-              crossReview={crossReview}
-              dryRun={dryRun}
-              projectDir={projectDir}
-              onModeChange={setMode}
-              onCrossReviewChange={setCrossReview}
-              onDryRunChange={setDryRun}
-              onProjectDirChange={setProjectDir}
-              onReorder={handleReorder}
-              onRevalidate={handleRevalidate}
-              onUnlock={handleUnlock}
-            />
-
-            <main className="mx-auto grid w-full max-w-[1440px] flex-1 grid-cols-1 gap-6 px-6 py-6 lg:grid-cols-12">
-              <div className="lg:col-span-5">
-                <CheckpointFlow
-                  run={snapshot?.run ?? null}
-                  checkpoints={snapshot?.checkpoints ?? []}
-                />
-              </div>
-              <div className="lg:col-span-7">
-                <CritiqueDrawer
-                  run={snapshot?.run ?? null}
-                  critiques={snapshot?.critiques ?? []}
-                  decisions={snapshot?.decisions ?? []}
-                  events={snapshot?.events ?? []}
-                  diffSummary={diffSummary}
-                  busy={busy}
-                  onApprove={handleApprove}
-                  onAdjust={handleAdjust}
-                  onResumeFlaw={handleResumeFlaw}
-                  onRefreshDiff={handleRefreshDiff}
-                />
-              </div>
-            </main>
-
-            <CommandBar
-              run={snapshot?.run ?? null}
-              busy={busy}
-              onStartPlan={handleStartPlan}
-              onPause={handlePause}
-              onFailover={handleFailover}
-            />
-          </div>
-        )}
-
         {activeView === "chat" && activeChat && (
           <ChatWorkspace
             snapshot={activeChat}
             providers={providers}
+            orchestratorSettings={settings}
             branchInfo={branchInfo}
-            orchestratorMode={mode}
+            sseConnected={sseConnected}
+            diffSummary={diffSummary}
             busy={busy}
             onSendMessage={handleSendChatMessage}
             onUpdateThread={handleUpdateChat}
-            onPromoteToRun={handlePromoteChat}
+            onOpenOrchestratorSettings={() => setActiveView("orchestrator_settings")}
+            onInspectSubscription={setInspectedProviderId}
+            onApproveRun={handleApproveRun}
+            onAdjustRun={handleAdjustRun}
+            onResumeFlaw={handleResumeFlaw}
+            onPauseRun={handlePauseRun}
+            onFailoverRun={handleFailoverRun}
+            onRefreshDiff={handleRefreshDiff}
+          />
+        )}
+
+        {activeView === "orchestrator_settings" && (
+          <OrchestratorSettingsView
+            providers={providers}
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            onReorder={handleReorder}
+            onInspectSubscription={setInspectedProviderId}
           />
         )}
 
         {activeView === "customizations" && (
           <CustomizationsView
             overview={customizations}
-            projectDir={projectDir}
-            onRefresh={() => refreshCustomizations(projectDir)}
+            projectDir={settings.default_project_dir}
+            onRefresh={() => refreshCustomizations(settings.default_project_dir)}
             onPropagateAll={() => handleRevalidate(undefined, false)}
           />
         )}
       </div>
+
+      <SubscriptionDrawer
+        provider={inspectedProvider}
+        activeMode={settings.mode}
+        onClose={() => setInspectedProviderId(null)}
+        onRevalidate={handleRevalidate}
+        onUnlock={handleUnlock}
+      />
     </div>
   );
 }

@@ -152,6 +152,7 @@ class AdapterResult:
     critiques: list[dict[str, str]] = field(default_factory=list)
     files_changed: list[str] = field(default_factory=list)
     dirty_partial_file: str | None = None
+    usage: dict[str, int] = field(default_factory=dict)
 
 
 class BaseCLIAdapter(ABC):
@@ -215,6 +216,32 @@ class BaseCLIAdapter(ABC):
 
     def parse_output(self, stdout: str, stderr: str) -> str:
         return stdout.strip() or stderr.strip()
+
+    def extract_usage(self, stdout: str) -> dict[str, int]:
+        """Parse real token usage from CLI JSON output when reported (0 if absent)."""
+        import json as _json
+
+        raw = (stdout or "").strip()
+        if not raw:
+            return {}
+        for line in reversed(raw.splitlines()):
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                data = _json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            u = data.get("usage")
+            if isinstance(u, dict):
+                inp = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+                out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
+                tot = int(u.get("total_tokens") or (inp + out))
+                if tot > 0 or inp > 0 or out > 0:
+                    return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
+        return {}
 
     def economy_checklist(self) -> dict[str, str]:
         return inspect_provider_economy(self.provider_name, home_dir=self.home_dir)
@@ -357,4 +384,5 @@ class BaseCLIAdapter(ABC):
             raw_stderr=compress_stdout(raw_err),
             exit_code=proc.returncode,
             error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {proc.returncode}"),
+            usage=self.extract_usage(raw_out),
         )

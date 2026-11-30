@@ -30,6 +30,25 @@ export interface ProfileSpec {
   escalation: { model: string; effort: string };
 }
 
+export interface ProviderUsage {
+  window_5h_calls: number;
+  window_5h_tokens: number;
+  window_7d_calls: number;
+  window_7d_tokens: number;
+  window_5h_sim_calls: number;
+  last_model: string;
+  last_used_at: string | null;
+  official_quota_verified: boolean;
+}
+
+export interface OrchestratorSettings {
+  mode: ExecutionMode;
+  cross_review: boolean;
+  dry_run: boolean;
+  default_project_dir: string;
+  provider_order: string[];
+}
+
 export interface ProviderInfo {
   provider: string;
   display_name: string;
@@ -57,6 +76,7 @@ export interface ProviderInfo {
   cooldown_until: string | null;
   remaining_seconds: number;
   cooldown_reason: string;
+  usage?: ProviderUsage;
 }
 
 export type RunStatus =
@@ -176,6 +196,7 @@ export interface ChatThread {
   model: string;
   effort: string;
   dry_run: boolean;
+  orchestrator_enabled: boolean;
   linked_run_id: string;
   pinned: boolean;
   message_count?: number;
@@ -198,6 +219,7 @@ export interface ChatMessage {
 export interface ChatSnapshot {
   thread: ChatThread;
   messages: ChatMessage[];
+  linked_run?: RunSnapshot | null;
 }
 
 export interface BranchInfo {

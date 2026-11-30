@@ -2,9 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   GitBranch,
-  MessageSquare,
-  Rocket,
   Send,
+  Settings2,
   Sparkles,
   User,
   Waves,
@@ -12,17 +11,24 @@ import {
 import type {
   BranchInfo,
   ChatSnapshot,
-  ExecutionMode,
+  GitDiffSummary,
+  OrchestratorSettings,
   ProviderInfo,
 } from "../types";
+import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
+import { SelectMenu } from "./ui/SelectMenu";
+import { ToggleSwitch } from "./ui/ToggleSwitch";
+import { Tooltip } from "./ui/Tooltip";
 
-const CALM_SPRING = { type: "spring" as const, stiffness: 120, damping: 24, mass: 0.9 };
+const CALM_SPRING = { type: "spring" as const, stiffness: 140, damping: 26, mass: 0.9 };
 
 interface ChatWorkspaceProps {
   snapshot: ChatSnapshot;
   providers: ProviderInfo[];
+  orchestratorSettings: OrchestratorSettings;
   branchInfo: BranchInfo | null;
-  orchestratorMode: ExecutionMode;
+  sseConnected: boolean;
+  diffSummary: GitDiffSummary | null;
   busy: boolean;
   onSendMessage: (content: string) => Promise<void>;
   onUpdateThread: (patch: {
@@ -31,29 +37,65 @@ interface ChatWorkspaceProps {
     effort?: string;
     branch_name?: string;
     dry_run?: boolean;
+    orchestrator_enabled?: boolean;
   }) => Promise<void>;
-  onPromoteToRun: () => Promise<void>;
+  onOpenOrchestratorSettings: () => void;
+  onInspectSubscription: (providerId: string) => void;
+  onApproveRun: (note: string) => Promise<void>;
+  onAdjustRun: (feedback: string) => Promise<void>;
+  onResumeFlaw: (note: string, action: "continue" | "replan") => Promise<void>;
+  onPauseRun: () => Promise<void>;
+  onFailoverRun: () => Promise<void>;
+  onRefreshDiff: () => Promise<void>;
 }
 
 const STARTER_PROMPTS = [
-  "Critique a arquitetura atual e liste premissas [NÃO VERIFICADO] antes de alterar código.",
-  "Analise os trade-offs de performance e manutenção desta branch.",
-  "Prepare um plano de refatoração em checkpoints curtos e seguros.",
+  {
+    title: "Auditar premissas",
+    prompt: "Critique a arquitetura atual e liste riscos e pontos [NÃO VERIFICADO] antes de alterar código.",
+  },
+  {
+    title: "Planejar refatoração",
+    prompt: "Crie um plano em checkpoints pequenos e seguros para evoluir esta branch sem regressões.",
+  },
+  {
+    title: "Comparar trade-offs",
+    prompt: "Compare os trade-offs técnicos da implementação atual e sugira a melhoria mais limpa.",
+  },
 ];
+
+function shortModel(id: string): string {
+  return id
+    .replace("gemini-4-", "")
+    .replace("gemini-3.8-", "3.8-")
+    .replace("-xhigh", "")
+    .replace("-high", "")
+    .replace("-medium", "")
+    .replace("-low", "");
+}
 
 export function ChatWorkspace({
   snapshot,
   providers,
+  orchestratorSettings,
   branchInfo,
-  orchestratorMode,
+  sseConnected,
+  diffSummary,
   busy,
   onSendMessage,
   onUpdateThread,
-  onPromoteToRun,
+  onOpenOrchestratorSettings,
+  onInspectSubscription,
+  onApproveRun,
+  onAdjustRun,
+  onResumeFlaw,
+  onPauseRun,
+  onFailoverRun,
+  onRefreshDiff,
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
-  const { thread, messages } = snapshot;
+  const { thread, messages, linked_run } = snapshot;
 
   const currentProvider =
     providers.find((p) => p.provider === thread.provider) ?? providers[0];
@@ -66,9 +108,11 @@ export function ChatWorkspace({
     "max",
   ];
 
+  const activeProfile = currentProvider?.profiles?.[orchestratorSettings.mode];
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+  }, [messages.length, linked_run?.run.status, linked_run?.checkpoints.length]);
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -90,228 +134,326 @@ export function ChatWorkspace({
 
   return (
     <div className="relative z-10 flex h-screen flex-1 flex-col">
-      {/* Clean Gemini-style Top Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-tide-light/10 bg-surface/75 backdrop-blur-md px-6 py-3.5">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-elevated border border-tide-light/15 text-tide-light">
-            {thread.kind === "project_branch" ? (
-              <GitBranch className="h-4 w-4 text-tide-ready" />
-            ) : (
-              <MessageSquare className="h-4 w-4" />
-            )}
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-sm font-semibold text-slate-100 truncate">
-              {thread.title}
-            </h1>
-            <div className="flex items-center gap-2 text-[11px] text-slate-400">
-              <span>
-                {thread.kind === "project_branch"
-                  ? "Chat de Projeto"
-                  : "Conversa Normal"}
-              </span>
-              {thread.kind === "project_branch" && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-tide-ready/30 bg-tide-ready/10 px-2 py-0.5 font-mono text-[10px] text-tide-ready">
-                  <GitBranch className="h-2.5 w-2.5" />
-                  {thread.branch_name || branchInfo?.current_branch || "main"}
-                </span>
-              )}
-            </div>
-          </div>
+      {/* Ultra-Clean Minimal Header (Only Title/Branch + Active Usage Chip + SSE Dot) */}
+      <header className="flex items-center justify-between gap-4 px-6 py-3.5 border-b border-tide-light/10 bg-[#080E18]/60 backdrop-blur-md">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h1 className="text-sm font-medium text-slate-100 truncate">{thread.title}</h1>
+          {thread.kind === "project_branch" && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-tide-ready/25 bg-tide-ready/10 px-2.5 py-0.5 font-mono text-[10px] text-tide-ready shrink-0">
+              <GitBranch className="h-2.5 w-2.5" />
+              {thread.branch_name || branchInfo?.current_branch || "main"}
+            </span>
+          )}
         </div>
 
-        {/* Model / Effort / Mode controls */}
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Provedor da conversa"
-            value={thread.provider}
-            onChange={(e) => void handleProviderChange(e.target.value)}
-            className="rounded-xl border border-tide-light/15 bg-abyss/80 px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-tide-action"
-          >
-            {providers.map((p) => (
-              <option key={p.provider} value={p.provider}>
-                {p.display_name} ({p.authenticated ? "OAuth" : "Offline"})
-              </option>
-            ))}
-          </select>
+        <div className="flex items-center gap-2.5 shrink-0">
+          {currentProvider && (
+            <button
+              type="button"
+              onClick={() => onInspectSubscription(currentProvider.provider)}
+              className="inline-flex items-center gap-2 rounded-full border border-tide-light/12 bg-surface/80 px-3 py-1 text-[11px] text-slate-300 hover:border-tide-light/30 transition-colors"
+              title="Ver uso e status da assinatura"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  currentProvider.authenticated ? "bg-tide-ready" : "bg-tide-amber"
+                }`}
+              />
+              <span>{currentProvider.display_name}</span>
+              <span className="font-mono text-[10px] text-slate-500">
+                {currentProvider.usage?.window_5h_calls ?? 0} usos/5h
+              </span>
+            </button>
+          )}
 
-          <select
-            aria-label="Modelo da conversa"
-            value={thread.model}
-            onChange={(e) => {
-              const found = modelOptions.find((m) => m.id === e.target.value);
-              void onUpdateThread({
-                model: e.target.value,
-                effort: found?.default_effort || thread.effort,
-              });
-            }}
-            className="rounded-xl border border-tide-light/15 bg-abyss/80 px-2.5 py-1.5 font-mono text-xs text-tide-glacial focus:outline-none focus:border-tide-action"
+          <Tooltip
+            placement="bottom"
+            text={sseConnected ? "Conexão em tempo real ativa (SSE)" : "Reconectando ao backend local..."}
           >
-            {modelOptions.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Nível de esforço"
-            value={thread.effort || "xhigh"}
-            onChange={(e) => void onUpdateThread({ effort: e.target.value })}
-            className="rounded-xl border border-tide-light/15 bg-abyss/80 px-2.5 py-1.5 font-mono text-xs text-tide-light focus:outline-none focus:border-tide-action"
-          >
-            {effortOptions.map((eff) => (
-              <option key={eff} value={eff}>
-                effort: {eff}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => void onUpdateThread({ dry_run: !thread.dry_run })}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-              thread.dry_run
-                ? "border-tide-amber/35 bg-tide-amber/10 text-tide-amber"
-                : "border-tide-ready/30 bg-tide-ready/10 text-tide-ready"
-            }`}
-            title="Alternar entre Modo Simulação e CLI OAuth real"
-          >
-            <Sparkles className="h-3 w-3" />
-            {thread.dry_run ? "Dry-Run" : "CLI OAuth"}
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void onPromoteToRun()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action/20 border border-tide-action/45 px-3 py-1.5 text-xs font-medium text-tide-glacial hover:bg-tide-action/30 transition-colors disabled:opacity-50"
-            title={`Converter conversa em Run Orquestrada (${orchestratorMode})`}
-          >
-            <Rocket className="h-3.5 w-3.5" />
-            Promover para Run
-          </button>
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                sseConnected ? "bg-tide-ready shadow-[0_0_8px_#5EEAD4]" : "bg-tide-amber"
+              }`}
+              aria-label={sseConnected ? "SSE conectado" : "SSE desconectado"}
+            />
+          </Tooltip>
         </div>
       </header>
 
-      {/* Messages Canvas */}
+      {/* Main Centered Conversation Canvas */}
       <div className="flex-1 overflow-y-auto px-6 py-8">
         <div className="mx-auto max-w-3xl space-y-6">
-          {messages.length === 0 ? (
+          {messages.length === 0 && !linked_run ? (
             <motion.div
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               transition={CALM_SPRING}
-              className="mt-14 text-center space-y-6"
+              className="pt-12 text-center space-y-7"
             >
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-tide-action/15 border border-tide-light/25 text-tide-light shadow-tideGlow">
-                <Waves className="h-7 w-7" />
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-tide-action/15 border border-tide-light/20 text-tide-light shadow-tideGlow">
+                <Waves className="h-6 w-6" />
               </div>
-              <div>
-                <h2 className="text-2xl font-semibold tracking-tight text-slate-100">
-                  {thread.kind === "project_branch"
-                    ? `Pronto na branch ${thread.branch_name || "main"}`
+
+              <div className="space-y-2">
+                <h2 className="text-2xl font-semibold tracking-tight text-slate-50">
+                  {thread.orchestrator_enabled
+                    ? "Modo Orquestrador ativo"
+                    : thread.kind === "project_branch"
+                    ? `Branch ${thread.branch_name || "main"} pronta`
                     : "Como posso ajudar hoje?"}
                 </h2>
-                <p className="mt-2 text-sm text-slate-400">
-                  Operando em modo <span className="text-tide-glacial font-mono">{thread.model}</span>{" "}
-                  (esforço <span className="text-tide-light font-mono">{thread.effort || "xhigh"}</span>) · Zero API key.
+                <p className="text-sm text-slate-400">
+                  {thread.orchestrator_enabled
+                    ? `Perfil ${orchestratorSettings.mode === "power" ? "Máximo" : orchestratorSettings.mode} · Planejamento com Crítica & Premissas, Checkpoints e Failover automático.`
+                    : `Conversa direta com ${currentProvider?.display_name ?? thread.provider} · ${thread.model} (${thread.effort || "xhigh"}) · Zero API key.`}
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 text-left pt-2">
-                {STARTER_PROMPTS.map((p) => (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-left">
+                {STARTER_PROMPTS.map((item) => (
                   <button
-                    key={p}
+                    key={item.title}
                     type="button"
-                    onClick={() => setDraft(p)}
-                    className="rounded-2xl border border-tide-light/10 bg-surface/80 p-4 text-xs text-slate-300 leading-relaxed hover:border-tide-light/30 hover:bg-elevated/80 transition-colors"
+                    onClick={() => setDraft(item.prompt)}
+                    className="group rounded-2xl border border-tide-light/10 bg-surface/75 p-4 hover:border-tide-light/28 hover:bg-elevated/80 transition-all"
                   >
-                    {p}
+                    <div className="text-xs font-semibold text-tide-glacial group-hover:text-slate-50">
+                      {item.title}
+                    </div>
+                    <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+                      {item.prompt}
+                    </p>
                   </button>
                 ))}
               </div>
             </motion.div>
           ) : (
-            messages.map((m) => {
-              const isUser = m.role === "user";
-              return (
-                <motion.div
-                  key={m.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={CALM_SPRING}
-                  className={`flex gap-3.5 ${isUser ? "justify-end" : "justify-start"}`}
-                >
-                  {!isUser && (
-                    <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-tide-action/15 border border-tide-light/25 text-tide-light">
-                      <Waves className="h-4 w-4" />
-                    </div>
-                  )}
-
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-5 py-3.5 text-sm leading-relaxed ${
-                      isUser
-                        ? "bg-elevated border border-tide-light/20 text-slate-100"
-                        : "tide-panel text-slate-200"
-                    }`}
+            <>
+              {messages.map((m) => {
+                const isUser = m.role === "user";
+                return (
+                  <motion.div
+                    key={m.id}
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={CALM_SPRING}
+                    className={`flex gap-3.5 ${isUser ? "justify-end" : "justify-start"}`}
                   >
                     {!isUser && (
-                      <div className="mb-2 flex items-center gap-2 font-mono text-[10px] text-slate-400">
-                        <span className="text-tide-light">{m.provider}</span>
-                        {m.model && <span>· {m.model}</span>}
-                        {m.effort && <span>· {m.effort}</span>}
+                      <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-tide-action/15 border border-tide-light/20 text-tide-light">
+                        <Waves className="h-4 w-4" />
                       </div>
                     )}
-                    <div className="whitespace-pre-wrap break-words font-sans text-[13.5px]">
-                      {m.content}
-                    </div>
-                  </div>
 
-                  {isUser && (
-                    <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-elevated border border-tide-light/15 text-slate-300">
-                      <User className="h-4 w-4" />
+                    <div
+                      className={`max-w-[84%] rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
+                        isUser
+                          ? "bg-elevated border border-tide-light/18 text-slate-100"
+                          : "tide-panel text-slate-200"
+                      }`}
+                    >
+                      {!isUser && (
+                        <div className="mb-1.5 flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                          <span className="text-tide-light">{m.provider}</span>
+                          {m.model && <span>· {m.model}</span>}
+                          {m.effort && <span>· {m.effort}</span>}
+                        </div>
+                      )}
+                      <div className="whitespace-pre-wrap break-words">{m.content}</div>
                     </div>
-                  )}
-                </motion.div>
-              );
-            })
+
+                    {isUser && (
+                      <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-elevated border border-tide-light/12 text-slate-300">
+                        <User className="h-4 w-4" />
+                      </div>
+                    )}
+                  </motion.div>
+                );
+              })}
+
+              {/* Inline Glass-Box Orchestration Card right inside the chat */}
+              {linked_run && (
+                <InlineOrchestratorCard
+                  snapshot={linked_run}
+                  diffSummary={diffSummary}
+                  busy={busy}
+                  onApprove={onApproveRun}
+                  onAdjust={onAdjustRun}
+                  onResumeFlaw={onResumeFlaw}
+                  onPause={onPauseRun}
+                  onFailover={onFailoverRun}
+                  onRefreshDiff={onRefreshDiff}
+                />
+              )}
+            </>
           )}
           <div ref={endRef} />
         </div>
       </div>
 
-      {/* Floating Bottom Composer */}
+      {/* Big-Tech Floating Composer Box (Cursor / Claude / ChatGPT pattern) */}
       <div className="px-6 pb-6 pt-2">
         <form
           onSubmit={(e) => void handleSubmit(e)}
-          className="tide-panel mx-auto flex max-w-3xl items-end gap-3 rounded-2xl p-3 shadow-2xl"
+          className={`mx-auto max-w-3xl rounded-2xl border bg-[#0C1523]/95 backdrop-blur-xl shadow-[0_20px_60px_-20px_rgba(0,0,0,0.85)] transition-all ${
+            thread.orchestrator_enabled
+              ? "border-tide-action/45 shadow-tideGlow"
+              : "border-tide-light/15 focus-within:border-tide-light/35"
+          }`}
         >
-          <textarea
-            rows={1}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSubmit();
+          {/* Textarea */}
+          <div className="px-4 pt-3.5 pb-2">
+            <textarea
+              rows={2}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSubmit();
+                }
+              }}
+              placeholder={
+                thread.orchestrator_enabled
+                  ? "Descreva a tarefa — o Orquestrador vai planejar com Crítica & Premissas antes de executar..."
+                  : "Envie uma mensagem (Enter envia, Shift+Enter quebra linha)..."
               }
-            }}
-            placeholder={
-              thread.kind === "project_branch"
-                ? `Pergunte ou peça análise na branch ${thread.branch_name || "main"}...`
-                : "Envie uma mensagem (Enter envia, Shift+Enter quebra linha)..."
-            }
-            className="max-h-36 min-h-[38px] flex-1 resize-none bg-transparent px-2.5 py-1.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={busy || !draft.trim()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action/25 border border-tide-action/50 px-4 py-2 text-xs font-semibold text-tide-glacial shadow-tideGlow hover:bg-tide-action/35 transition-colors disabled:opacity-45"
-          >
-            <Send className="h-3.5 w-3.5" />
-            {busy ? "Enviando..." : "Enviar"}
-          </button>
+              className="max-h-40 min-h-[44px] w-full resize-none bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+            />
+          </div>
+
+          {/* Unified Action Toolbar INSIDE Composer */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-tide-light/10 px-3 py-2.5">
+            {/* Left: Custom Dark SelectMenus + Orchestrator Switch */}
+            <div className="flex flex-wrap items-center gap-2">
+              <SelectMenu
+                ariaLabel="Selecionar assinatura"
+                compact
+                placement="top"
+                menuWidthClass="min-w-[200px]"
+                value={thread.provider}
+                options={providers.map((p) => ({
+                  value: p.provider,
+                  label: p.display_name,
+                  sublabel: p.authenticated
+                    ? "Assinatura OAuth ativa"
+                    : "Aguardando login OAuth",
+                  dotColor: p.authenticated ? "ready" : "amber",
+                }))}
+                onChange={(v) => void handleProviderChange(v)}
+              />
+
+              {!thread.orchestrator_enabled ? (
+                <>
+                  <SelectMenu
+                    ariaLabel="Selecionar modelo"
+                    compact
+                    placement="top"
+                    menuWidthClass="min-w-[235px]"
+                    value={thread.model}
+                    options={modelOptions.map((m) => ({
+                      value: m.id,
+                      label: m.label,
+                      badge: m.default_effort,
+                    }))}
+                    onChange={(modelId) => {
+                      const found = modelOptions.find((m) => m.id === modelId);
+                      void onUpdateThread({
+                        model: modelId,
+                        effort: found?.default_effort || thread.effort,
+                      });
+                    }}
+                  />
+
+                  <SelectMenu
+                    ariaLabel="Selecionar nível de esforço"
+                    compact
+                    placement="top"
+                    menuWidthClass="min-w-[165px]"
+                    value={thread.effort || "xhigh"}
+                    options={effortOptions.map((eff) => ({
+                      value: eff,
+                      label: `Esforço: ${eff}`,
+                    }))}
+                    onChange={(eff) => void onUpdateThread({ effort: eff })}
+                  />
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenOrchestratorSettings}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-tide-light/15 bg-elevated/80 px-2.5 py-1.5 text-[11px] text-tide-glacial hover:border-tide-action/40 transition-colors"
+                  title="Alterar perfil global do Orquestrador"
+                >
+                  <Settings2 className="h-3 w-3 text-tide-light" />
+                  <span>
+                    {orchestratorSettings.mode === "power"
+                      ? "Máximo"
+                      : orchestratorSettings.mode === "eco"
+                      ? "Eco"
+                      : "Padrão"}
+                  </span>
+                  {activeProfile && (
+                    <span className="font-mono text-[10px] text-slate-400">
+                      · {shortModel(activeProfile.planner.model)} → {shortModel(activeProfile.executor.model)}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {/* The ONE Simple Switch to toggle Orchestrator Mode */}
+              <div className="h-4 w-px bg-tide-light/12 mx-0.5 hidden sm:block" />
+
+              <Tooltip text="Quando ativo, sua mensagem gera um plano com Crítica & Premissas, Checkpoints automáticos e Failover entre assinaturas.">
+                <div className="inline-flex items-center gap-2 rounded-xl border border-tide-light/12 bg-abyss/60 px-2.5 py-1.5">
+                  <ToggleSwitch
+                    size="sm"
+                    checked={thread.orchestrator_enabled}
+                    onChange={(next) => void onUpdateThread({ orchestrator_enabled: next })}
+                    ariaLabel="Ativar modo Orquestrador nesta conversa"
+                  />
+                  <span
+                    className={`text-xs font-medium select-none ${
+                      thread.orchestrator_enabled ? "text-tide-glacial" : "text-slate-400"
+                    }`}
+                  >
+                    Orquestrador
+                  </span>
+                </div>
+              </Tooltip>
+            </div>
+
+            {/* Right: Clear Simulation Mode Toggle + Primary Send Button */}
+            <div className="flex items-center gap-2">
+              <Tooltip text="Modo Simulação testa todo o fluxo sem gastar cota real. Clique para alternar para sua assinatura OAuth real.">
+                <button
+                  type="button"
+                  onClick={() => void onUpdateThread({ dry_run: !thread.dry_run })}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-all ${
+                    thread.dry_run
+                      ? "border-tide-amber/35 bg-tide-amber/10 text-tide-amber hover:bg-tide-amber/20"
+                      : "border-tide-ready/30 bg-tide-ready/10 text-tide-ready hover:bg-tide-ready/20"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  {thread.dry_run ? "Simulação" : "OAuth Real"}
+                </button>
+              </Tooltip>
+
+              <button
+                type="submit"
+                disabled={busy || !draft.trim()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action px-4 py-1.5 text-xs font-semibold text-abyss hover:bg-tide-light transition-colors disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {busy
+                  ? "Processando..."
+                  : thread.orchestrator_enabled
+                  ? "Planejar"
+                  : "Enviar"}
+              </button>
+            </div>
+          </div>
         </form>
       </div>
     </div>

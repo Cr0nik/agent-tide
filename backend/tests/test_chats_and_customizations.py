@@ -168,3 +168,29 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     assert promoted.status_code == 200
     assert promoted.json()["run"]["mode"] == "power"
     assert promoted.json()["run"]["status"] == "awaiting_approval"
+
+    # 4. Global Orchestrator Settings + Inline Switch inside Chat + Usage Summary
+    s_put = client.put(
+        "/api/settings/orchestrator",
+        json={"mode": "power", "cross_review": True, "dry_run": True},
+    )
+    assert s_put.status_code == 200
+    assert s_put.json()["mode"] == "power"
+
+    orch_chat = client.post(
+        "/api/chats",
+        json={"kind": "normal", "provider": "gemini", "dry_run": True, "orchestrator_enabled": True},
+    )
+    assert orch_chat.status_code == 200
+    oid = orch_chat.json()["thread"]["id"]
+    sent_orch = client.post(
+        f"/api/chats/{oid}/messages",
+        json={"content": "Criar camada de cache resiliente com testes", "orchestrator_enabled": True},
+    )
+    assert sent_orch.status_code == 200
+    assert sent_orch.json()["linked_run"] is not None
+    assert sent_orch.json()["linked_run"]["run"]["status"] == "awaiting_approval"
+
+    usage = client.get("/api/usage/summary")
+    assert usage.status_code == 200
+    assert len(usage.json()["providers"]) == 3

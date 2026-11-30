@@ -88,6 +88,7 @@ class OrchestratorEngine:
         }
 
         self._order_file = self.store.db_path.parent / "rail_order.json"
+        self._settings_file = self.store.db_path.parent / "orchestrator_settings.json"
         self._pause_flags: dict[str, threading.Event] = {}
         self._worker_lock = threading.Lock()
         self._active_workers: dict[str, threading.Thread] = {}
@@ -118,6 +119,36 @@ class OrchestratorEngine:
         self._order_file.write_text(json.dumps(valid, indent=2), encoding="utf-8")
         self._emit("providers.reordered", payload={"order": valid})
         return valid
+
+    def get_orchestrator_settings(self) -> dict[str, Any]:
+        from backend.paths import get_repo_root
+
+        defaults = {
+            "mode": "power",
+            "cross_review": True,
+            "dry_run": True,
+            "default_project_dir": str(get_repo_root()),
+        }
+        if self._settings_file.exists():
+            try:
+                saved = json.loads(self._settings_file.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    defaults.update({k: v for k, v in saved.items() if k in defaults and v is not None})
+            except Exception:
+                pass
+        defaults["provider_order"] = self.get_provider_order()
+        return defaults
+
+    def update_orchestrator_settings(self, **fields: Any) -> dict[str, Any]:
+        current = self.get_orchestrator_settings()
+        for k in ("mode", "cross_review", "dry_run", "default_project_dir"):
+            if k in fields and fields[k] is not None:
+                current[k] = fields[k]
+        save_payload = {k: current[k] for k in ("mode", "cross_review", "dry_run", "default_project_dir")}
+        self._settings_file.parent.mkdir(parents=True, exist_ok=True)
+        self._settings_file.write_text(json.dumps(save_payload, indent=2), encoding="utf-8")
+        self._emit("settings.updated", payload=save_payload)
+        return self.get_orchestrator_settings()
 
     def list_providers_status(self, *, refresh: bool = False) -> list[dict[str, Any]]:
         order = self.get_provider_order()
@@ -157,6 +188,7 @@ class OrchestratorEngine:
             pf["cooldown_until"] = cd["cooldown_until"]
             pf["remaining_seconds"] = cd["remaining_seconds"]
             pf["cooldown_reason"] = cd["reason"]
+            pf["usage"] = self.store.get_usage_summary(pname)
             items.append(pf)
         return items
 
@@ -383,6 +415,16 @@ class OrchestratorEngine:
 
             plan_output = res.output_text
             plan_decisions = res.decisions
+            self.store.record_usage(
+                provider=planner,
+                model=model,
+                effort=planner_effort,
+                kind="plan",
+                input_tokens=res.usage.get("input_tokens", 0),
+                output_tokens=res.usage.get("output_tokens", 0),
+                total_tokens=res.usage.get("total_tokens", 0),
+                dry_run=dry_run,
+            )
 
             # Deterministic Critique Gate
             self.store.update_run(run_id, status="critique_gate")
@@ -852,7 +894,17 @@ class OrchestratorEngine:
                     return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
                 continue
 
-            # Case D: Success -> log decisions, clean checkpoint git commit, save_checkpoint
+            # Case D: Success -> record usage, log decisions, clean checkpoint git commit, save_checkpoint
+            self.store.record_usage(
+                provider=active,
+                model=model,
+                effort=exec_effort,
+                kind="checkpoint",
+                input_tokens=res.usage.get("input_tokens", 0),
+                output_tokens=res.usage.get("output_tokens", 0),
+                total_tokens=res.usage.get("total_tokens", 0),
+                dry_run=dry_run,
+            )
             for dec in res.decisions:
                 self.handoff.log_decision(run_id, active, dec["topic"], dec["rationale"])
 

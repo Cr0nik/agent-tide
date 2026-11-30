@@ -80,6 +80,7 @@ class CreateChatRequest(BaseModel):
     model: str = ""
     effort: str = ""
     dry_run: bool = True
+    orchestrator_enabled: bool = False
 
 
 class UpdateChatRequest(BaseModel):
@@ -89,6 +90,7 @@ class UpdateChatRequest(BaseModel):
     effort: str | None = None
     branch_name: str | None = None
     dry_run: bool | None = None
+    orchestrator_enabled: bool | None = None
     pinned: bool | None = None
 
 
@@ -98,6 +100,14 @@ class SendChatMessageRequest(BaseModel):
     model: str | None = None
     effort: str | None = None
     dry_run: bool | None = None
+    orchestrator_enabled: bool | None = None
+
+
+class OrchestratorSettingsRequest(BaseModel):
+    mode: str | None = Field(default=None, pattern="^(eco|standard|power)$")
+    cross_review: bool | None = None
+    dry_run: bool | None = None
+    default_project_dir: str | None = None
 
 
 class PromoteChatRequest(BaseModel):

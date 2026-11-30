@@ -1,4 +1,4 @@
-"""Direct chat & project-by-branch conversation service (subscription-only CLIs + Dry-Run)."""
+"""Direct chat & project-by-branch conversation service with seamless inline Orchestrator toggle."""
 
 from __future__ import annotations
 
@@ -11,11 +11,19 @@ from backend.paths import get_repo_root
 
 
 class ChatService:
-    """Manages Gemini-style direct chats (normal & project-by-branch) backed by SQLite WAL."""
+    """Manages unified Gemini-style conversations (Direct Chat OR inline Orchestrated Runs)."""
 
     def __init__(self, engine: OrchestratorEngine) -> None:
         self.engine = engine
         self.store = engine.store
+
+    def get_snapshot(self, thread_id: str) -> dict[str, Any] | None:
+        snap = self.store.get_chat_snapshot(thread_id)
+        if not snap:
+            return None
+        linked_id = snap["thread"].get("linked_run_id") or ""
+        snap["linked_run"] = self.store.get_run_snapshot(linked_id) if linked_id else None
+        return snap
 
     def create_thread(
         self,
@@ -27,10 +35,14 @@ class ChatService:
         provider: str = "gemini",
         model: str = "",
         effort: str = "",
-        dry_run: bool = True,
+        dry_run: bool | None = None,
+        orchestrator_enabled: bool = False,
     ) -> dict[str, Any]:
+        settings = self.engine.get_orchestrator_settings()
+        use_dry = settings["dry_run"] if dry_run is None else dry_run
+
         adapter = self.engine.adapters.get(provider) or self.engine.adapters["gemini"]
-        default_model, default_effort = adapter.resolve_profile("power", "planner")
+        default_model, default_effort = adapter.resolve_profile(settings["mode"], "planner")
         resolved_model = model or default_model
         resolved_effort = effort or default_effort
 
@@ -47,14 +59,20 @@ class ChatService:
             provider=provider,
             model=resolved_model,
             effort=resolved_effort,
-            dry_run=dry_run,
+            dry_run=use_dry,
+            orchestrator_enabled=orchestrator_enabled,
         )
         self.engine._emit(
             "chat.created",
             provider=provider,
-            payload={"thread_id": thread["id"], "kind": kind, "branch": resolved_branch},
+            payload={
+                "thread_id": thread["id"],
+                "kind": kind,
+                "branch": resolved_branch,
+                "orchestrator_enabled": orchestrator_enabled,
+            },
         )
-        return self.store.get_chat_snapshot(thread["id"])  # type: ignore[return-value]
+        return self.get_snapshot(thread["id"])  # type: ignore[return-value]
 
     def send_message(
         self,
@@ -65,28 +83,35 @@ class ChatService:
         model: str | None = None,
         effort: str | None = None,
         dry_run: bool | None = None,
+        orchestrator_enabled: bool | None = None,
     ) -> dict[str, Any]:
         thread = self.store.get_chat_thread(thread_id)
         if not thread:
             raise ValueError(f"Conversa '{thread_id}' não encontrada.")
 
+        settings = self.engine.get_orchestrator_settings()
+        use_orch = (
+            thread["orchestrator_enabled"]
+            if orchestrator_enabled is None
+            else orchestrator_enabled
+        )
         use_provider = provider or thread["provider"] or "gemini"
         adapter = self.engine.adapters.get(use_provider)
         if not adapter:
             raise ValueError(f"Provedor '{use_provider}' desconhecido.")
 
-        default_model, default_effort = adapter.resolve_profile("power", "planner")
+        default_model, default_effort = adapter.resolve_profile(settings["mode"], "planner")
         use_model = model or thread["model"] or default_model
         use_effort = effort or thread["effort"] or default_effort
         use_dry = thread["dry_run"] if dry_run is None else dry_run
 
-        # Auto-title new thread from first user prompt
         existing_msgs = self.store.list_chat_messages(thread_id)
         updates: dict[str, Any] = {
             "provider": use_provider,
             "model": use_model,
             "effort": use_effort,
             "dry_run": use_dry,
+            "orchestrator_enabled": use_orch,
         }
         if not existing_msgs and thread["title"] in {"Nova Conversa", ""}:
             updates["title"] = content.strip().splitlines()[0][:56]
@@ -101,7 +126,57 @@ class ChatService:
             effort=use_effort,
         )
 
-        # Build compact sliding-window conversation prompt (token-economic)
+        # ---- Branch A: Orchestrator Mode ON -> Plan + Critique Gate inline inside this chat ----
+        if use_orch:
+            proj = thread["project_dir"] or settings["default_project_dir"] or str(get_repo_root())
+            order = list(settings["provider_order"])
+            if use_provider in order:
+                order = [use_provider] + [p for p in order if p != use_provider]
+
+            run = self.store.create_run(
+                goal=content,
+                project_dir=proj,
+                title=content.strip().splitlines()[0][:64],
+                mode=settings["mode"],
+                cross_review=bool(settings["cross_review"]),
+                dry_run=bool(use_dry),
+                provider_order=order,
+            )
+            self.store.update_chat_thread(thread_id, linked_run_id=run["id"])
+            run_snap = self.engine.run_plan(run["id"])
+
+            cp_count = len(run_snap["checkpoints"])
+            unverified_count = len(
+                [c for c in run_snap["critiques"] if c["kind"] == "unverified"]
+            )
+            mode_label = {"power": "Máximo", "standard": "Padrão", "eco": "Eco"}.get(
+                settings["mode"], settings["mode"]
+            )
+            reply_text = (
+                f"Plano gerado com {cp_count} checkpoints no perfil {mode_label} "
+                f"({unverified_count} itens [NÃO VERIFICADO] identificados). "
+                "Revise o card abaixo para aprovar ou ajustar antes de executar."
+                if run_snap["run"]["status"] == "awaiting_approval"
+                else f"Status do planejamento: {run_snap['run']['status']} — {run_snap['run'].get('last_error') or run_snap['run'].get('plan_summary')}"
+            )
+            self.store.add_chat_message(
+                thread_id=thread_id,
+                role="assistant",
+                content=reply_text,
+                provider=run_snap["run"].get("active_provider") or use_provider,
+                model=use_model,
+                effort=use_effort,
+                metadata={"orchestrated_run_id": run["id"]},
+            )
+            self.engine._emit(
+                "chat.message_created",
+                run_id=run["id"],
+                provider=use_provider,
+                payload={"thread_id": thread_id, "orchestrated_run_id": run["id"]},
+            )
+            return self.get_snapshot(thread_id)  # type: ignore[return-value]
+
+        # ---- Branch B: Direct Conversation Mode ----
         history = self.store.list_chat_messages(thread_id)[-8:]
         ctx_header = ""
         if thread["kind"] == "project_branch" and thread["project_dir"]:
@@ -120,23 +195,27 @@ class ChatService:
             f"{transcript}\n\nAssistente:"
         )
 
+        usage_tokens = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         if use_dry:
             scope = (
-                f"no projeto `{Path(thread['project_dir']).name}` (branch `{thread['branch_name'] or 'main'}`)"
+                f"na branch `{thread['branch_name'] or 'main'}` de `{Path(thread['project_dir']).name}`"
                 if thread["kind"] == "project_branch" and thread["project_dir"]
                 else "em conversa direta"
             )
             reply_text = (
-                f"**[Modo Simulação · {adapter.config.get('display_name', use_provider)} · `{use_model}` · esforço `{use_effort}`]**\n\n"
+                f"**[Simulação · {adapter.config.get('display_name', use_provider)} · `{use_model}` · `{use_effort}`]**\n\n"
                 f"Recebi sua mensagem {scope}:\n> {content[:240]}\n\n"
-                "- **Leitura econômica ativa:** contexto limitado às últimas mensagens da thread.\n"
-                "- **Senso crítico:** se isso envolver edição multi-etapas no repositório, você pode clicar em **Promover para Run Orquestrada** "
-                "para ativar Critique Gate, Revisão Cruzada, Checkpoints com commit limpo e Failover automático.\n"
-                "- Desative **Modo Simulação** no topo quando quiser enviar diretamente ao CLI autenticado via OAuth."
+                "- Para tarefas multi-etapas com **Crítica & Premissas**, **Checkpoints** e **Failover automático**, "
+                "basta ativar o switch **Orquestrador** na barra de mensagem abaixo.\n"
+                "- Para enviar ao CLI autenticado via assinatura OAuth, clique em **Simulação → OAuth Real** na barra abaixo."
             )
             reply_meta = {"dry_run": True}
         else:
-            work_dir = Path(thread["project_dir"]) if thread["project_dir"] and Path(thread["project_dir"]).exists() else get_repo_root()
+            work_dir = (
+                Path(thread["project_dir"])
+                if thread["project_dir"] and Path(thread["project_dir"]).exists()
+                else get_repo_root()
+            )
             res = adapter.invoke(
                 stage="chat",
                 prompt=prompt,
@@ -148,11 +227,12 @@ class ChatService:
                 effort_override=use_effort,
                 timeout=180,
             )
+            usage_tokens = res.usage or usage_tokens
             if res.rate_limited:
                 self.engine.cooldown.trigger_cooldown(use_provider, res.rate_limit_reason)
                 reply_text = (
-                    f"⚠️ **Rate limit / cota atingida em `{use_provider}` (`{use_model}`):** {res.rate_limit_reason}\n\n"
-                    "Provedor colocado em cooldown de 5h. Troque o provedor no seletor acima para continuar a conversa preservando o histórico."
+                    f"⚠️ **Limite de cota atingido em `{use_provider}` (`{use_model}`):** {res.rate_limit_reason}\n\n"
+                    "Assinatura colocada em cooldown de 5h. Troque o provedor na barra abaixo para continuar sem perder o histórico."
                 )
                 reply_meta = {"rate_limited": True}
             elif not res.ok:
@@ -161,6 +241,17 @@ class ChatService:
             else:
                 reply_text = res.output_text or "(sem saída textual)"
                 reply_meta = {"dry_run": False, "exit_code": res.exit_code}
+
+        self.store.record_usage(
+            provider=use_provider,
+            model=use_model,
+            effort=use_effort,
+            kind="chat",
+            input_tokens=usage_tokens.get("input_tokens", 0),
+            output_tokens=usage_tokens.get("output_tokens", 0),
+            total_tokens=usage_tokens.get("total_tokens", 0),
+            dry_run=bool(use_dry),
+        )
 
         assistant_msg = self.store.add_chat_message(
             thread_id=thread_id,
@@ -174,9 +265,14 @@ class ChatService:
         self.engine._emit(
             "chat.message_created",
             provider=use_provider,
-            payload={"thread_id": thread_id, "message_id": assistant_msg["id"], "model": use_model, "effort": use_effort},
+            payload={
+                "thread_id": thread_id,
+                "message_id": assistant_msg["id"],
+                "model": use_model,
+                "effort": use_effort,
+            },
         )
-        return self.store.get_chat_snapshot(thread_id)  # type: ignore[return-value]
+        return self.get_snapshot(thread_id)  # type: ignore[return-value]
 
     def promote_to_run(
         self,
@@ -207,6 +303,7 @@ class ChatService:
             dry_run=dry_run,
             provider_order=order,
         )
-        self.store.update_chat_thread(thread_id, linked_run_id=run["id"])
-        snap = self.engine.run_plan(run["id"])
-        return snap
+        self.store.update_chat_thread(
+            thread_id, linked_run_id=run["id"], orchestrator_enabled=True
+        )
+        return self.engine.run_plan(run["id"])

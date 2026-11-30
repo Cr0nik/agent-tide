@@ -53,6 +53,15 @@ class StateStore:
         schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
         with self.connect() as conn:
             conn.executescript(schema_sql)
+            # Safe idempotent migration for existing DBs
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chat_threads)").fetchall()
+            }
+            if "orchestrator_enabled" not in cols:
+                conn.execute(
+                    "ALTER TABLE chat_threads ADD COLUMN orchestrator_enabled INTEGER NOT NULL DEFAULT 0"
+                )
 
     def get_journal_mode(self) -> str:
         with self.connect() as conn:
@@ -468,6 +477,7 @@ class StateStore:
         model: str = "",
         effort: str = "",
         dry_run: bool = True,
+        orchestrator_enabled: bool = False,
     ) -> dict[str, Any]:
         tid = f"chat-{uuid.uuid4().hex[:10]}"
         now = utc_now()
@@ -482,8 +492,8 @@ class StateStore:
                 """
                 INSERT INTO chat_threads (
                     id, title, kind, project_dir, branch_name, provider, model, effort,
-                    dry_run, linked_run_id, pinned, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)
+                    dry_run, orchestrator_enabled, linked_run_id, pinned, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)
                 """,
                 (
                     tid,
@@ -495,6 +505,7 @@ class StateStore:
                     model,
                     effort,
                     1 if dry_run else 0,
+                    1 if orchestrator_enabled else 0,
                     now,
                     now,
                 ),
@@ -530,6 +541,7 @@ class StateStore:
             "model",
             "effort",
             "dry_run",
+            "orchestrator_enabled",
             "linked_run_id",
             "pinned",
         }
@@ -538,7 +550,7 @@ class StateStore:
         for k, v in fields.items():
             if k not in allowed or v is None:
                 continue
-            if k in {"dry_run", "pinned"}:
+            if k in {"dry_run", "pinned", "orchestrator_enabled"}:
                 v = 1 if v else 0
             updates.append(f"{k} = ?")
             values.append(v)
@@ -620,7 +632,93 @@ class StateStore:
         d = dict(row)
         d["dry_run"] = bool(d["dry_run"])
         d["pinned"] = bool(d["pinned"])
+        d["orchestrator_enabled"] = bool(d.get("orchestrator_enabled", 0))
         return d
+
+    # ---- Usage Tracking (Real 5h & 7d local telemetry) ----
+    def record_usage(
+        self,
+        *,
+        provider: str,
+        model: str = "",
+        effort: str = "",
+        kind: str = "chat",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int = 0,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        tot = total_tokens or (input_tokens + output_tokens)
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO usage_logs (
+                    provider, model, effort, kind, input_tokens, output_tokens,
+                    total_tokens, dry_run, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    provider,
+                    model,
+                    effort,
+                    kind,
+                    int(input_tokens),
+                    int(output_tokens),
+                    int(tot),
+                    1 if dry_run else 0,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM usage_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)  # type: ignore[arg-type]
+
+    def get_usage_summary(self, provider: str) -> dict[str, Any]:
+        from datetime import timedelta
+
+        now = datetime.now(timezone.utc)
+        cutoff_5h = (now - timedelta(hours=5)).isoformat()
+        cutoff_7d = (now - timedelta(days=7)).isoformat()
+        with self.connect() as conn:
+            r5 = conn.execute(
+                """
+                SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tokens
+                FROM usage_logs
+                WHERE provider = ? AND dry_run = 0 AND created_at >= ?
+                """,
+                (provider, cutoff_5h),
+            ).fetchone()
+            r7 = conn.execute(
+                """
+                SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tokens
+                FROM usage_logs
+                WHERE provider = ? AND dry_run = 0 AND created_at >= ?
+                """,
+                (provider, cutoff_7d),
+            ).fetchone()
+            sim5 = conn.execute(
+                """
+                SELECT COUNT(*) AS calls
+                FROM usage_logs
+                WHERE provider = ? AND dry_run = 1 AND created_at >= ?
+                """,
+                (provider, cutoff_5h),
+            ).fetchone()
+            last_row = conn.execute(
+                "SELECT model, effort, created_at FROM usage_logs WHERE provider = ? ORDER BY id DESC LIMIT 1",
+                (provider,),
+            ).fetchone()
+
+        return {
+            "window_5h_calls": int(r5["calls"]) if r5 else 0,
+            "window_5h_tokens": int(r5["tokens"]) if r5 else 0,
+            "window_7d_calls": int(r7["calls"]) if r7 else 0,
+            "window_7d_tokens": int(r7["tokens"]) if r7 else 0,
+            "window_5h_sim_calls": int(sim5["calls"]) if sim5 else 0,
+            "last_model": last_row["model"] if last_row else "",
+            "last_used_at": last_row["created_at"] if last_row else None,
+            "official_quota_verified": False,
+        }
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:

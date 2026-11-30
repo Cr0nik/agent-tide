@@ -19,6 +19,7 @@ data/*.db-wal
 data/*.db-shm
 data/backups/
 data/rail_order.json
+data/orchestrator_settings.json
 
 # Local machine overrides & secrets
 config/*.local.yaml

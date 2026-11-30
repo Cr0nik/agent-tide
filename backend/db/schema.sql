@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS chat_threads (
     model TEXT NOT NULL DEFAULT '',
     effort TEXT NOT NULL DEFAULT '',
     dry_run INTEGER NOT NULL DEFAULT 1,
+    orchestrator_enabled INTEGER NOT NULL DEFAULT 0,
     linked_run_id TEXT DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -129,3 +130,18 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON chat_messages(thread_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS usage_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'chat',            -- chat | plan | cross_review | checkpoint
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_logs_provider_time ON usage_logs(provider, created_at DESC);

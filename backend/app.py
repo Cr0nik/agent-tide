@@ -33,6 +33,7 @@ from backend.orchestrator.models import (
     ApproveRunRequest,
     CreateChatRequest,
     CreateRunRequest,
+    OrchestratorSettingsRequest,
     PromoteChatRequest,
     ProviderOrderRequest,
     ResumeFlawRequest,
@@ -118,6 +119,38 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Provedor '{provider}' desconhecido.")
         cd = orch.unlock_provider(provider)
         return {"cooldown": cd, "providers": orch.list_providers_status(refresh=False)}
+
+    # ---- Global Orchestrator Settings & Subscription Usage ----
+    @app.get("/api/settings/orchestrator")
+    def get_orchestrator_settings() -> dict[str, Any]:
+        return orch.get_orchestrator_settings()
+
+    @app.put("/api/settings/orchestrator")
+    def put_orchestrator_settings(body: OrchestratorSettingsRequest) -> dict[str, Any]:
+        return orch.update_orchestrator_settings(
+            mode=body.mode,
+            cross_review=body.cross_review,
+            dry_run=body.dry_run,
+            default_project_dir=body.default_project_dir,
+        )
+
+    @app.get("/api/usage/summary")
+    def get_usage_summary() -> dict[str, Any]:
+        providers = orch.list_providers_status(refresh=False)
+        return {
+            "providers": [
+                {
+                    "provider": p["provider"],
+                    "display_name": p["display_name"],
+                    "status": p["status"],
+                    "authenticated": p["authenticated"],
+                    "remaining_seconds": p["remaining_seconds"],
+                    "cooldown_until": p["cooldown_until"],
+                    "usage": p.get("usage", {}),
+                }
+                for p in providers
+            ]
+        }
 
     # ---- Orchestrated Runs ----
     @app.get("/api/runs")
@@ -223,11 +256,12 @@ def create_app(
             model=body.model,
             effort=body.effort,
             dry_run=body.dry_run,
+            orchestrator_enabled=body.orchestrator_enabled,
         )
 
     @app.get("/api/chats/{thread_id}")
     def get_chat(thread_id: str) -> dict[str, Any]:
-        snap = state_store.get_chat_snapshot(thread_id)
+        snap = chats.get_snapshot(thread_id)
         if not snap:
             raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
         return snap
@@ -242,11 +276,12 @@ def create_app(
             effort=body.effort,
             branch_name=body.branch_name,
             dry_run=body.dry_run,
+            orchestrator_enabled=body.orchestrator_enabled,
             pinned=body.pinned,
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"Conversa '{thread_id}' não encontrada.")
-        return state_store.get_chat_snapshot(thread_id)  # type: ignore[return-value]
+        return chats.get_snapshot(thread_id)  # type: ignore[return-value]
 
     @app.delete("/api/chats/{thread_id}")
     def delete_chat(thread_id: str) -> dict[str, Any]:
@@ -265,6 +300,7 @@ def create_app(
                 model=body.model,
                 effort=body.effort,
                 dry_run=body.dry_run,
+                orchestrator_enabled=body.orchestrator_enabled,
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
