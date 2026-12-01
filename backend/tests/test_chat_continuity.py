@@ -157,3 +157,53 @@ def test_long_history_keeps_complete_transcript_when_inline_budget_is_exceeded(c
     assert "Resposta mais recente" in context and "Decisão antiga" not in context
     transcript = dirs[0] / "historico-da-conversa.txt"
     assert "Decisão antiga" in transcript.read_text(encoding="utf-8")
+
+
+def test_chat_failover_updates_thread_and_emits_live_target_immediately(chat_env, monkeypatch):
+    client, store, engine = chat_env
+    tid = client.post("/api/chats", json={
+        "provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "dry_run": False,
+    }).json()["thread"]["id"]
+    store.update_chat_thread(tid, service_tier="priority")
+
+    published: list[dict] = []
+    orig_publish = engine.bus.publish
+    monkeypatch.setattr(engine.bus, "publish", lambda ev: (published.append(ev), orig_publish(ev))[1])
+
+    mid_turn_thread: dict = {}
+
+    def gemini_invoke(**kw):
+        mid_turn_thread.update(store.get_chat_thread(tid) or {})
+        cb = kw.get("on_stdout_line")
+        if cb:
+            cb(json.dumps({
+                "event": "step_update",
+                "step_update": {"state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"},
+            }))
+        return AdapterResult(
+            True, "gemini", kw["model_override"], effort=kw["effort_override"],
+            output_text="Concluído no Gemini.", session_id="gem-live",
+        )
+
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", Mock(return_value=limited("codex")))
+    monkeypatch.setattr(engine.adapters["gemini"], "invoke", gemini_invoke)
+
+    sent = client.post(f"/api/chats/{tid}/messages", json={"content": "Continuar"})
+    assert sent.status_code == 200
+    assert mid_turn_thread["provider"] == "gemini"
+    assert mid_turn_thread["model"] != "gpt-6.2-sol"
+    assert mid_turn_thread["service_tier"] == ""
+
+    failover_events = [e for e in published if e["event_type"] == "tide.failover"]
+    assert len(failover_events) == 1
+    fp = failover_events[0]["payload"]
+    assert fp["from_provider"] == "codex"
+    assert fp["to_provider"] == "gemini"
+    assert fp["to_model"] == mid_turn_thread["model"]
+    assert fp["to_effort"] == mid_turn_thread["effort"]
+
+    progress_events = [e for e in published if e["event_type"] == "chat.progress"]
+    assert progress_events
+    assert progress_events[0]["provider"] == "gemini"
+    assert progress_events[0]["payload"]["model"] == mid_turn_thread["model"]
+    assert progress_events[0]["payload"]["effort"] == mid_turn_thread["effort"]

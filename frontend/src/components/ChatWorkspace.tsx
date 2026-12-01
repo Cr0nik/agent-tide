@@ -50,6 +50,13 @@ import { Tooltip } from "./ui/Tooltip";
 
 const CALM_SPRING = { type: "spring" as const, stiffness: 140, damping: 26, mass: 0.9 };
 
+export interface LiveTurnInfo {
+  provider: string;
+  model?: string;
+  effort?: string;
+  failoverFrom?: string;
+}
+
 interface ChatWorkspaceProps {
   snapshot: ChatSnapshot;
   isDraft?: boolean;
@@ -63,6 +70,7 @@ interface ChatWorkspaceProps {
   busySince?: number;
   stopping?: boolean;
   liveActivity?: string;
+  liveTurn?: LiveTurnInfo;
   onSendMessage: (
     content: string,
     attachmentIds?: string[],
@@ -410,6 +418,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   busySince,
   stopping = false,
   liveActivity = "",
+  liveTurn,
   onSendMessage,
   onRetryMessage,
   onStopChat,
@@ -889,14 +898,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   const webSearchEnabled = thread.web_search_enabled ?? true;
   const browserEnabled = thread.browser_enabled ?? true;
+  const liveProviderId = (!thread.orchestrator_enabled && liveTurn?.provider) || thread.provider;
+  const liveProviderObj = useMemo(
+    () => providers.find((p) => p.provider === liveProviderId) ?? currentProvider,
+    [providers, liveProviderId, currentProvider]
+  );
+  const liveModelId = (!thread.orchestrator_enabled && liveTurn?.model) || thread.model;
+  const liveEffortId =
+    !thread.orchestrator_enabled && liveTurn?.effort !== undefined
+      ? liveTurn.effort
+      : thread.effort;
   const activeModelObj = useMemo(
-    () => findModel(currentProvider?.available_models ?? [], thread.model),
-    [currentProvider, thread.model]
+    () => findModel(liveProviderObj?.available_models ?? [], liveModelId),
+    [liveProviderObj, liveModelId]
   );
   const activeSpeedInfo = useMemo(
-    () => resolveSpeedOptions(activeModelObj, thread.service_tier),
-    [activeModelObj, thread.service_tier]
+    () => resolveSpeedOptions(activeModelObj, liveTurn?.failoverFrom ? "" : thread.service_tier),
+    [activeModelObj, liveTurn?.failoverFrom, thread.service_tier]
   );
+  const failoverFromLabel = liveTurn?.failoverFrom
+    ? providers.find((p) => p.provider === liveTurn.failoverFrom)?.display_name ?? liveTurn.failoverFrom
+    : "";
   const activePermissionLabel =
     PERMISSION_MODE_LABELS[thread.permission_mode ?? "turbo"] ?? "Acesso livre";
 
@@ -1160,10 +1182,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                     </div>
                     <div className="tide-panel min-w-[280px] max-w-lg rounded-2xl px-4 py-3 space-y-2.5 border-tide-action/25 shadow-tideGlow">
                       <div className="flex items-center justify-between gap-4">
-                        <span className="text-xs font-semibold tracking-wider text-tide-glacial">
-                          J.A.R.V.I.S
-                        </span>
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="text-xs font-semibold tracking-wider text-tide-glacial">
+                            J.A.R.V.I.S
+                          </span>
+                          {failoverFromLabel && (
+                            <span className="rounded-full border border-tide-ready/30 bg-tide-ready/10 px-2 py-0.5 text-[10px] font-medium text-tide-ready">
+                              Failover: {failoverFromLabel} → {liveProviderObj?.display_name ?? liveProviderId}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2.5 shrink-0">
                           <ThinkingElapsedClock startedAt={busySince} />
                           {!isDraft && (
                             <button
@@ -1201,8 +1230,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                       </div>
                       {!thread.orchestrator_enabled && (
                         <div className="font-mono text-[10px] text-slate-500">
-                          {thread.provider} · {thread.model}
-                          {thread.effort ? ` · ${thread.effort}` : ""}
+                          {liveProviderId} · {liveModelId}
+                          {liveEffortId ? ` · ${liveEffortId}` : ""}
                           {activeSpeedInfo.options.length > 1 ? ` · velocidade: ${activeSpeedInfo.active.label}` : ""}
                           {` · permissão: ${activePermissionLabel}`}
                         </div>

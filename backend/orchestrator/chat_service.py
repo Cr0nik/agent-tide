@@ -458,24 +458,39 @@ class ChatService:
             if not self.engine._is_provider_usable(provider, dry_run=False):
                 continue
             fallback = provider != preferred
+            adapter = self.engine.adapters[provider]
             if fallback:
                 role = "planner" if stage == "plan" else "executor"
                 model, effort = self.engine.resolve_run_profile(provider, profile_mode, role)
-                self.engine._emit("tide.failover", provider=provider, payload={
-                    "thread_id": thread["id"], "stage": "voice" if voice_emit else stage,
-                    "from_provider": last.provider, "to_provider": provider,
-                    "reason": last.rate_limit_reason or last.error_summary,
-                })
-            adapter = self.engine.adapters[provider]
+                model, effort = adapter.resolve_model_choice(model, effort)
             agy = adapter.resolve_agy_binary() if isinstance(adapter, GeminiCLIAdapter) else None
             session_id = (thread.get("cli_session_id") or "") if (
-                stage == "chat" and provider == thread["provider"] and model == thread["model"]
+                not fallback and stage == "chat" and provider == thread["provider"] and model == thread["model"]
                 and options["permission_mode"] == thread.get("permission_mode", "turbo")
                 and (not isinstance(adapter, GeminiCLIAdapter) or agy is not None)
             ) else ""
             tier = "" if fallback else service_tier
             if isinstance(adapter, CodexCLIAdapter):
                 effort, tier = adapter.resolve_chat_options(model, effort, tier)
+            if fallback:
+                self.store.update_chat_thread(
+                    thread["id"],
+                    provider=provider,
+                    model=model,
+                    effort=effort,
+                    cli_session_id="",
+                    service_tier="",
+                )
+                self.engine._emit("tide.failover", provider=provider, payload={
+                    "thread_id": thread["id"],
+                    "stage": "voice" if voice_emit else stage,
+                    "from_provider": last.provider,
+                    "from_model": last.model,
+                    "to_provider": provider,
+                    "to_model": model,
+                    "to_effort": effort,
+                    "reason": last.rate_limit_reason or last.error_summary,
+                })
             if not session_id and cold_history is None:
                 cold_history = self._history_context(thread["id"], history, min(10000, max(0, 20000 - len(payload))))
             context, history_dirs = ("", []) if session_id else cold_history or ("", [])
@@ -505,7 +520,13 @@ class ChatService:
                 last_prog_ts = [0.0]
                 last_prog_msg = [""]
 
-                def _on_chat_line(line: str, _adapter=adapter, _provider=provider) -> None:
+                def _on_chat_line(
+                    line: str,
+                    _adapter=adapter,
+                    _provider=provider,
+                    _model=model,
+                    _effort=effort,
+                ) -> None:
                     msg = _adapter.extract_progress_event(line)
                     if not msg or msg == last_prog_msg[0]:
                         return
@@ -521,7 +542,13 @@ class ChatService:
                             "event_type": "chat.progress",
                             "provider": _provider,
                             "checkpoint_id": "",
-                            "payload": {"thread_id": thread["id"], "stage": stage, "message": msg},
+                            "payload": {
+                                "thread_id": thread["id"],
+                                "stage": stage,
+                                "message": msg,
+                                "model": _model,
+                                "effort": _effort,
+                            },
                             "created_at": utc_now(),
                         }
                     )

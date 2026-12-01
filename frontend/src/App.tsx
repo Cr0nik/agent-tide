@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, subscribeTideEvents } from "./api";
-import { ChatWorkspace } from "./components/ChatWorkspace";
+import { ChatWorkspace, type LiveTurnInfo } from "./components/ChatWorkspace";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
@@ -145,6 +145,7 @@ export default function App() {
   const [activeChat, setActiveChat] = useState<ChatSnapshot | null>(null);
   const [workspaceKey, setWorkspaceKey] = useState<string>("init");
   const [liveActivityByThread, setLiveActivityByThread] = useState<Record<string, string>>({});
+  const [liveTurnByThread, setLiveTurnByThread] = useState<Record<string, LiveTurnInfo>>({});
   const [stoppingChats, setStoppingChats] = useState<Set<string>>(() => new Set());
   const [diffSummary, setDiffSummary] = useState<GitDiffSummary | null>(null);
   const [branchInfo, setBranchInfo] = useState<BranchInfo | null>(null);
@@ -397,6 +398,42 @@ export default function App() {
       });
     };
 
+    const setThreadLiveTurn = (
+      threadId: string,
+      info: LiveTurnInfo | null,
+      preserveFailover = false
+    ) => {
+      if (!threadId) return;
+      setLiveTurnByThread((prev) => {
+        if (info === null) {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        }
+        const cur = prev[threadId];
+        const merged: LiveTurnInfo = {
+          provider: info.provider || cur?.provider || "",
+          model: info.model || cur?.model,
+          effort: info.effort !== undefined ? info.effort : cur?.effort,
+          failoverFrom: info.failoverFrom ?? (preserveFailover ? cur?.failoverFrom : undefined),
+        };
+        if (
+          cur &&
+          cur.provider === merged.provider &&
+          cur.model === merged.model &&
+          cur.effort === merged.effort &&
+          cur.failoverFrom === merged.failoverFrom
+        ) {
+          return prev;
+        }
+        return { ...prev, [threadId]: merged };
+      });
+    };
+
+    const providerDisplayName = (providerId: string) =>
+      providersRef.current.find((p) => p.provider === providerId)?.display_name ?? providerId;
+
     const unsub = subscribeTideEvents(
       (evt: TideEvent) => {
         const evtThreadId =
@@ -409,6 +446,15 @@ export default function App() {
         if (evt.event_type === "chat.progress" || evt.event_type === "run.progress") {
           const msg = typeof evt.payload?.message === "string" ? evt.payload.message : "";
           if (evtThreadId && msg) setThreadLiveActivity(evtThreadId, msg);
+          if (evt.event_type === "chat.progress" && evtThreadId && evt.provider) {
+            const liveModel = typeof evt.payload?.model === "string" ? evt.payload.model : undefined;
+            const liveEffort = typeof evt.payload?.effort === "string" ? evt.payload.effort : undefined;
+            setThreadLiveTurn(
+              evtThreadId,
+              { provider: evt.provider, model: liveModel, effort: liveEffort },
+              true
+            );
+          }
           return;
         }
         if (evt.event_type === "run.planning_started" && evtThreadId) {
@@ -445,11 +491,54 @@ export default function App() {
             evt.event_type === "chat.message_created")
         ) {
           setThreadLiveActivity(evtThreadId, null);
+          setThreadLiveTurn(evtThreadId, null);
         }
 
         if (evt.event_type === "tide.failover") {
           setFailoverPulseKey((k) => k + 1);
           scheduleProviders(true);
+          scheduleChats();
+          const fromProvider =
+            typeof evt.payload?.from_provider === "string" ? evt.payload.from_provider : "";
+          const toProvider =
+            (typeof evt.payload?.to_provider === "string" && evt.payload.to_provider) ||
+            evt.provider ||
+            "";
+          const toModel = typeof evt.payload?.to_model === "string" ? evt.payload.to_model : "";
+          const toEffort = typeof evt.payload?.to_effort === "string" ? evt.payload.to_effort : "";
+          if (evtThreadId && toProvider) {
+            setThreadLiveActivity(
+              evtThreadId,
+              fromProvider
+                ? `Cota esgotada em ${providerDisplayName(fromProvider)} — continuando em ${providerDisplayName(toProvider)}...`
+                : `Continuando em ${providerDisplayName(toProvider)}...`
+            );
+            setThreadLiveTurn(evtThreadId, {
+              provider: toProvider,
+              model: toModel || undefined,
+              effort: toEffort || undefined,
+              failoverFrom: fromProvider || undefined,
+            });
+            setActiveChat((current) => {
+              if (
+                !current ||
+                current.thread.id !== evtThreadId ||
+                current.thread.orchestrator_enabled
+              ) {
+                return current;
+              }
+              return {
+                ...current,
+                thread: {
+                  ...current.thread,
+                  provider: toProvider,
+                  model: toModel || current.thread.model,
+                  effort: toEffort || current.thread.effort,
+                  service_tier: "",
+                },
+              };
+            });
+          }
         } else if (
           evt.event_type === "run.completed" ||
           evt.event_type === "run.approved" ||
@@ -952,6 +1041,13 @@ export default function App() {
           delete next[persistedId];
           return next;
         });
+        setLiveTurnByThread((prev) => {
+          if (!(persistedId in prev) && !(initialId in prev)) return prev;
+          const next = { ...prev };
+          delete next[initialId];
+          delete next[persistedId];
+          return next;
+        });
       }
     },
     [ensurePersistedChat, refreshActiveChat, refreshChats, refreshProviders, setChatBusy]
@@ -973,6 +1069,18 @@ export default function App() {
       await refreshActiveChat(threadId);
     } finally {
       setChatBusy(threadId, false);
+      setLiveActivityByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      setLiveTurnByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
     }
   }, [refreshActiveChat, refreshChats, refreshProviders, setChatBusy]);
 
@@ -1188,6 +1296,7 @@ export default function App() {
             busySince={busyChats.get(activeChat.thread.id)}
             stopping={stoppingChats.has(activeChat.thread.id)}
             liveActivity={liveActivityByThread[activeChat.thread.id] ?? ""}
+            liveTurn={liveTurnByThread[activeChat.thread.id]}
             onSendMessage={handleSendChatMessage}
             onRetryMessage={handleRetryChatMessage}
             onStopChat={handleStopChat}
