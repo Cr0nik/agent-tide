@@ -283,9 +283,28 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             return stdout.strip() or stderr.strip()
         return str(result.get("response") or result.get("text") or result.get("result") or "")
 
-    def extract_usage(self, stdout: str) -> dict[str, int]:
+    def extract_usage(self, stdout: str) -> dict[str, int | float]:
         result = self._print_result(stdout)
-        return super().extract_usage(json.dumps(result) if result is not None else stdout)
+        usage = super().extract_usage(json.dumps(result) if result is not None else stdout)
+        if result is None or "total_tokens" in usage:
+            return usage
+
+        # The Gemini CLI fallback reports usage per model under stats.models.
+        stats = result.get("stats")
+        models = stats.get("models") if isinstance(stats, dict) else None
+        if not isinstance(models, dict):
+            return usage
+        fields = {"input_tokens": "prompt", "output_tokens": "candidates", "cache_read_tokens": "cached", "total_tokens": "total"}
+        counts = dict.fromkeys(fields, 0)
+        for model in models.values():
+            tokens = model.get("tokens") if isinstance(model, dict) else None
+            if not isinstance(tokens, dict):
+                continue
+            for name, key in fields.items():
+                value = tokens.get(key)
+                if type(value) is int and value >= 0:
+                    counts[name] += value
+        return {**usage, **counts} if counts["total_tokens"] else usage
 
     def extract_progress_event(self, line: str) -> str:
         try:

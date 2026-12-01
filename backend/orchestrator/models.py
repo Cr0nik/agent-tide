@@ -122,6 +122,7 @@ class ReorderChatsRequest(BaseModel):
 class SendChatMessageRequest(BaseModel):
     content: str = Field(default="")
     attachment_ids: list[str] = Field(default_factory=list)
+    preparation_ms: int = Field(default=0, ge=0, le=2**53 - 1)
     provider: str | None = None
     model: str | None = None
     effort: str | None = None

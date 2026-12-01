@@ -220,8 +220,29 @@ def test_agy_stream_progress_and_final_report(tmp_path: Path) -> None:
     assert adapter.parse_output(step, "") == ""
     stdout = f"{step}\n{result}\n"
     assert adapter.parse_output(stdout, "") == "Validação concluída."
-    assert adapter.extract_usage(stdout)["input_tokens"] == 42
+    assert adapter.extract_usage(stdout) == {
+        "input_tokens": 42, "output_tokens": 0, "cache_read_tokens": 0, "total_tokens": 42,
+    }
     assert adapter.extract_denied_actions(stdout) == ["command"]
+
+
+@pytest.mark.parametrize(("provider", "result", "expected"), [
+    ("codex", {"type": "turn.completed", "usage": {
+        "input_tokens": 25, "cached_input_tokens": 15, "output_tokens": 10,
+    }}, {"input_tokens": 25, "output_tokens": 10, "cache_read_tokens": 15, "total_tokens": 35}),
+    ("claude", {"type": "result", "total_cost_usd": 0.005, "usage": {
+        "input_tokens": 2, "output_tokens": 4, "cache_creation_input_tokens": 8, "cache_read_input_tokens": 16,
+    }}, {"input_tokens": 26, "output_tokens": 4, "cache_read_tokens": 16, "total_tokens": 30, "total_cost_usd": 0.005}),
+    ("gemini", {"response": "OK", "stats": {"models": {
+        "first": {"tokens": {"prompt": 25, "candidates": 2, "cached": 15, "total": 30}},
+        "second": {"tokens": {"prompt": 10, "candidates": 1, "cached": 2, "total": 14}},
+    }}}, {"input_tokens": 35, "output_tokens": 3, "cache_read_tokens": 17, "total_tokens": 44}),
+])
+def test_cli_response_usage(tmp_path: Path, provider: str, result: dict, expected: dict) -> None:
+    store = StateStore(db_path=tmp_path / "usage.db")
+    adapter = OrchestratorEngine(store=store, home_dir=tmp_path).adapters[provider]
+    assert adapter.extract_usage(json.dumps(result, indent=2)) == expected
+    assert adapter.extract_usage('{"usage": {"input_tokens": "unknown"}}') == {}
 
 
 @pytest.mark.parametrize("recovery", ["pause", "failover", "exhausted", "saved"])
@@ -285,17 +306,30 @@ def test_retry_reuses_chat_session_message_and_attachment(tmp_path: Path, monkey
                 session_id="cli-original",
                 output_text="Trecho salvo.", error_summary="Sem atividade.",
             )
-        return AdapterResult(True, "codex", kw["model_override"], output_text="Concluído.", session_id="cli-original")
+        return AdapterResult(
+            True, "codex", kw["model_override"], output_text="Concluído.", session_id="cli-original",
+            usage={"total_tokens": 120},
+        )
 
     monkeypatch.setattr(engine.adapters["codex"], "invoke", invoke)
-    original = client.post(f"{path}/messages", json={"content": "Analise", "attachment_ids": [attachment_id]}).json()
+    preparation_ms = 5_000
+    original = client.post(f"{path}/messages", json={
+        "content": "Analise", "attachment_ids": [attachment_id], "preparation_ms": preparation_ms,
+    }).json()
     reply_id = original["messages"][-1]["id"]
-    assert original["messages"][-1]["metadata"]["stopped" if cancelled else "error"]
+    original_metadata = original["messages"][-1]["metadata"]
+    assert original_metadata["stopped" if cancelled else "error"]
+    assert original_metadata["duration_ms"] >= preparation_ms
+    assert "usage" not in original_metadata
     assert client.post(f"{path}/messages/{original['messages'][0]['id']}/retry").status_code == 409
     updated = client.post(f"{path}/messages/{reply_id}/retry")
     assert updated.status_code == 200
     assert [m["id"] for m in updated.json()["messages"]] == [m["id"] for m in original["messages"]]
-    assert updated.json()["messages"][-1]["content"] == "Concluído."
+    reply = updated.json()["messages"][-1]
+    assert reply["content"] == "Concluído."
+    assert 0 <= reply["metadata"]["duration_ms"] < preparation_ms
+    assert reply["metadata"]["usage"] == {"total_tokens": 120}
+    assert client.get(path).json()["messages"][-1] == reply
     assert calls[1]["session_id"] == "cli-original"
     assert "Trecho salvo." in calls[1]["prompt"] and "dados.txt" in calls[1]["prompt"]
     assert calls[1]["prompt"].count("Usuário: Analise") == 1

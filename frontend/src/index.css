@@ -119,6 +119,79 @@ body,
   animation: msgEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.chat-markdown {
+  overflow-wrap: anywhere;
+}
+
+.chat-markdown > * + * {
+  margin-top: 0.75em;
+}
+
+.chat-markdown :is(h1, h2, h3, h4, h5, h6, strong) {
+  color: #f1f5f9;
+  font-weight: 600;
+}
+
+.chat-markdown h1 { font-size: 1.4em; }
+.chat-markdown h2 { font-size: 1.25em; }
+.chat-markdown h3 { font-size: 1.1em; }
+
+.chat-markdown :is(ul, ol) {
+  padding-inline-start: 1.5em;
+}
+
+.chat-markdown ul { list-style: disc; }
+.chat-markdown ol { list-style: decimal; }
+.chat-markdown li + li { margin-top: 0.25em; }
+
+.chat-markdown a {
+  color: #7dd3fc;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.chat-markdown blockquote {
+  border-inline-start: 2px solid rgba(125, 211, 252, 0.35);
+  padding-inline-start: 0.75em;
+  color: #cbd5e1;
+}
+
+.chat-markdown :not(pre) > code {
+  border-radius: 0.25em;
+  background: var(--bg-elevated);
+  padding: 0.1em 0.3em;
+}
+
+.chat-markdown pre,
+.chat-markdown-table {
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.5rem;
+  background: var(--bg-surface);
+  overflow-x: auto;
+}
+
+.chat-markdown pre {
+  padding: 0.75em;
+  font-size: 0.9em;
+}
+
+.chat-markdown table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.chat-markdown :is(th, td) {
+  max-width: 28rem;
+  padding: 0.4em 0.7em;
+  border: 1px solid var(--border-subtle);
+}
+
+.chat-markdown th {
+  background: var(--bg-elevated);
+}
+
+.chat-markdown th:not([align]) { text-align: start; }
+
 .reasoning-slider {
   appearance: none;
   cursor: pointer;

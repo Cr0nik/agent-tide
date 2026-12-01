@@ -4,6 +4,7 @@ profile/effort support, rate-limit detection, stdout compression, and economy pr
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -207,7 +208,7 @@ class AdapterResult:
     critiques: list[dict[str, str]] = field(default_factory=list)
     files_changed: list[str] = field(default_factory=list)
     dirty_partial_file: str | None = None
-    usage: dict[str, int] = field(default_factory=dict)
+    usage: dict[str, int | float] = field(default_factory=dict)
     session_id: str = ""
     denied_actions: list[str] = field(default_factory=list)
     cancelled: bool = False
@@ -328,36 +329,45 @@ class BaseCLIAdapter(ABC):
                     return str(sid)
         return ""
 
-    def extract_usage(self, stdout: str) -> dict[str, int]:
-        """Parse real token usage (including prompt cache hits) from CLI JSON output."""
-        import json as _json
-
+    def extract_usage(self, stdout: str) -> dict[str, int | float]:
+        """Read token counts and the CLI's estimated cost when available."""
         raw = (stdout or "").strip()
         if not raw:
             return {}
-        for line in reversed(raw.splitlines()):
+        for line in (raw, *reversed(raw.splitlines())):
             s = line.strip()
             if not s.startswith("{"):
                 continue
             try:
-                data = _json.loads(s)
-            except Exception:
+                data = json.loads(s)
+            except ValueError:
                 continue
             if not isinstance(data, dict):
                 continue
-            u = data.get("usage")
-            if isinstance(u, dict):
-                inp = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
-                out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
-                cache = int(u.get("cache_read_tokens") or u.get("cache_read_input_tokens") or 0)
-                tot = int(u.get("total_tokens") or (inp + out))
-                if tot > 0 or inp > 0 or out > 0:
-                    return {
+            usage: dict[str, int | float] = {}
+            tokens = data.get("usage")
+            if isinstance(tokens, dict):
+                counts = {key: value for key, value in tokens.items() if type(value) is int and value >= 0}
+                inp = counts.get("input_tokens", counts.get("prompt_tokens", 0))
+                out = counts.get("output_tokens", counts.get("completion_tokens", 0))
+                cache = counts.get("cache_read_tokens", counts.get("cached_input_tokens", 0))
+                if self.provider_name == "claude":
+                    cache = counts.get("cache_read_input_tokens", cache)
+                    # Claude reports uncached input, cache reads, and cache writes separately.
+                    inp += cache + counts.get("cache_creation_input_tokens", 0)
+                total = counts.get("total_tokens", inp + out)
+                if total > 0:
+                    usage.update({
                         "input_tokens": inp,
                         "output_tokens": out,
                         "cache_read_tokens": cache,
-                        "total_tokens": tot,
-                    }
+                        "total_tokens": total,
+                    })
+            cost = data.get("total_cost_usd")
+            if type(cost) in (int, float) and cost >= 0 and math.isfinite(cost):
+                usage["total_cost_usd"] = cost
+            if usage:
+                return usage
         return {}
 
     def economy_checklist(self) -> dict[str, str]:
@@ -628,6 +638,7 @@ class BaseCLIAdapter(ABC):
                     exit_code=130,
                     cancelled=True,
                     error_summary="Execução interrompida pelo usuário.",
+                    usage=self.extract_usage(raw_out),
                     session_id=self.extract_session_id(raw_out),
                 )
 
@@ -644,6 +655,7 @@ class BaseCLIAdapter(ABC):
                     exit_code=124,
                     timed_out=True,
                     error_summary=timeout_reason,
+                    usage=self.extract_usage(raw_out),
                     session_id=self.extract_session_id(raw_out),
                 )
 
@@ -663,6 +675,7 @@ class BaseCLIAdapter(ABC):
                 rate_limited=True,
                 rate_limit_reason=rl_reason,
                 error_summary=f"Rate limit / cota atingida: {rl_reason}",
+                usage=self.extract_usage(raw_out),
             )
 
         ok = returncode == 0

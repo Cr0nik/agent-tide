@@ -1,5 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import Markdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   FileText,
   GitBranch,
@@ -52,7 +54,7 @@ interface ChatWorkspaceProps {
   branchInfo: BranchInfo | null;
   sseConnected: boolean;
   diffSummary: GitDiffSummary | null;
-  busy: boolean;
+  busySince?: number;
   stopping?: boolean;
   liveActivity?: string;
   onSendMessage: (
@@ -112,19 +114,66 @@ const STARTER_PROMPTS = [
   },
 ];
 
-/** Isolated 10Hz elapsed clock so thinking ticks never re-render the chat workspace or message history. */
-const ThinkingElapsedClock = memo(function ThinkingElapsedClock() {
-  const [elapsed, setElapsed] = useState(0);
+const markdownPlugins = [remarkGfm];
+const markdownComponents: Components = {
+  table: ({ children }) => (
+    <div className="chat-markdown-table" role="region" aria-label="Tabela da resposta" tabIndex={0}>
+      <table>{children}</table>
+    </div>
+  ),
+  img: ({ src, alt }) => src ? <a href={src}>{alt || "Abrir imagem"}</a> : alt,
+};
+const tokenNumber = new Intl.NumberFormat("pt-BR");
+const secondNumber = new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const costNumber = new Intl.NumberFormat("pt-BR", {
+  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
+});
+
+function formatResponseDuration(durationMs: number): string {
+  const seconds = durationMs / 1000;
+  if (seconds < 60) return `${secondNumber.format(seconds)} s`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return `${hours ? `${hours} h ` : ""}${minutes} min ${Math.floor(seconds % 60)} s`;
+}
+
+function responseMetrics(metadata: ChatMessage["metadata"]): string[] {
+  const metrics: string[] = [];
+  const durationMs = metadata.duration_ms;
+  if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
+    metrics.push(`Tempo: ${formatResponseDuration(durationMs)}`);
+  }
+  const usage = typeof metadata.usage === "object" && metadata.usage !== null
+    ? metadata.usage as Record<string, unknown>
+    : undefined;
+  const tokens = usage?.total_tokens;
+  const cost = usage?.total_cost_usd;
+  const hasTokens = typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0;
+  const hasCost = typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
+  if (hasTokens || metadata.dry_run === true) {
+    metrics.push(`${tokenNumber.format(hasTokens ? tokens : 0)} tokens`);
+  }
+  if (hasCost) {
+    metrics.push(`Custo estimado: ${cost > 0 && cost < 0.000001 ? `< ${costNumber.format(0.000001)}` : costNumber.format(cost)}`);
+  } else if (metadata.dry_run !== true && (metrics.length || usage)) {
+    metrics.push(hasTokens ? "Custo indisponível" : "Consumo indisponível");
+  }
+  return metrics;
+}
+
+/** Isolated 10Hz elapsed clock so thinking ticks never re-render the message history. */
+const ThinkingElapsedClock = memo(function ThinkingElapsedClock({ startedAt }: { startedAt?: number }) {
+  const [elapsed, setElapsed] = useState(() => startedAt === undefined ? 0 : performance.now() - startedAt);
   useEffect(() => {
-    const started = Date.now();
+    const started = startedAt ?? performance.now();
     const id = setInterval(() => {
       if (document.visibilityState === "visible") {
-        setElapsed((Date.now() - started) / 1000);
+        setElapsed(performance.now() - started);
       }
     }, 100);
     return () => clearInterval(id);
-  }, []);
-  return <span className="font-mono text-[10px] text-tide-light">{elapsed.toFixed(1)}s</span>;
+  }, [startedAt]);
+  return <span className="font-mono text-[10px] text-tide-light">{formatResponseDuration(elapsed)}</span>;
 });
 
 function formatFileSize(sizeBytes: number): string {
@@ -219,6 +268,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
 }: ChatMessageItemProps) {
   const isUser = m.role === "user";
   const attachments = extractMessageAttachments(m.metadata);
+  const metrics = m.role === "assistant" ? responseMetrics(m.metadata) : [];
   return (
     <div
       className={`chat-msg-item chat-msg-enter flex gap-3.5 ${
@@ -232,7 +282,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
       )}
 
       <div
-        className={`max-w-[84%] rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
+        className={`min-w-0 max-w-[84%] rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
           isUser
             ? "bg-elevated border border-tide-light/18 text-slate-100"
             : "tide-panel text-slate-200"
@@ -251,7 +301,15 @@ const ChatMessageItem = memo(function ChatMessageItem({
         <MessageAttachmentsView attachments={attachments} />
 
         {/* Body */}
-        {m.content && <div className="whitespace-pre-wrap break-words">{m.content}</div>}
+        {m.content && (m.role === "assistant" ? (
+          <div className="chat-markdown">
+            <Markdown remarkPlugins={markdownPlugins} components={markdownComponents} skipHtml>
+              {m.content}
+            </Markdown>
+          </div>
+        ) : (
+          <div className="whitespace-pre-wrap break-words">{m.content}</div>
+        ))}
 
         {onRetry && (
           <button
@@ -267,7 +325,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
         {/* Bottom Footer: Model & Provider metadata + Replay Jarvis voice */}
         {!isUser && (
           <div className="mt-2.5 flex items-center justify-between gap-4 border-t border-tide-light/10 pt-2">
-            <span className="font-mono text-[10px] text-slate-500">
+            <div className="min-w-0 break-words font-mono text-[10px] text-slate-400">
               {m.provider}
               {(!m.metadata?.orchestrated_run_id || Boolean(m.metadata.planner_attempt)) && (
                 <>
@@ -275,11 +333,12 @@ const ChatMessageItem = memo(function ChatMessageItem({
                   {m.effort ? ` · ${m.effort}` : ""}
                 </>
               )}
-            </span>
+              {metrics.length > 0 && <div className="mt-0.5">{metrics.join(" · ")}</div>}
+            </div>
             <button
               type="button"
               onClick={() => onSpeak(m.id, m.content)}
-              className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] transition-colors ${
                 isSpeaking
                   ? "bg-tide-ready/15 text-tide-ready"
                   : "text-slate-500 hover:bg-elevated hover:text-tide-light"
@@ -345,7 +404,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   branchInfo,
   sseConnected,
   diffSummary,
-  busy,
+  busySince,
   stopping = false,
   liveActivity = "",
   onSendMessage,
@@ -369,6 +428,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   onRefreshDiff,
   onCallOpenChange,
 }: ChatWorkspaceProps) {
+  const busy = busySince !== undefined;
   const [draft, setDraft] = useState("");
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [pendingUserAttachments, setPendingUserAttachments] = useState<ChatAttachment[]>([]);
@@ -1091,7 +1151,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                           J.A.R.V.I.S
                         </span>
                         <div className="flex items-center gap-2.5">
-                          <ThinkingElapsedClock />
+                          <ThinkingElapsedClock startedAt={busySince} />
                           {!isDraft && (
                             <button
                               type="button"

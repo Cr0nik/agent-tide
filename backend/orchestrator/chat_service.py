@@ -646,7 +646,13 @@ class ChatService:
         web_search_enabled: bool | None = None,
         browser_enabled: bool | None = None,
         retry_message_id: str | None = None,
+        started_at: float | None = None,
     ) -> dict[str, Any]:
+        start = time.monotonic() if started_at is None else started_at
+
+        def elapsed_ms() -> int:
+            return round((time.monotonic() - start) * 1000)
+
         thread = self.store.get_chat_thread(thread_id)
         if not thread:
             raise ValueError(f"Conversa '{thread_id}' não encontrada.")
@@ -822,7 +828,7 @@ class ChatService:
                         role="assistant",
                         content="Premissa atualizada com sua diretriz. Retomando a execução de onde parou...",
                         provider=existing_run.get("active_provider") or use_provider,
-                        metadata={"orchestrated_run_id": existing_run["id"], "resumed": True},
+                        metadata={"orchestrated_run_id": existing_run["id"], "resumed": True, "duration_ms": elapsed_ms()},
                     )
                     self.engine._emit(
                         "chat.message_created",
@@ -856,7 +862,7 @@ class ChatService:
                             role="assistant",
                             content=f"Diretriz registrada. Continuando de onde parou{cp_hint}...",
                             provider=existing_run.get("active_provider") or use_provider,
-                            metadata={"orchestrated_run_id": existing_run["id"], "resumed": True},
+                            metadata={"orchestrated_run_id": existing_run["id"], "resumed": True, "duration_ms": elapsed_ms()},
                         )
                         self.engine._emit(
                             "chat.message_created",
@@ -959,7 +965,7 @@ class ChatService:
                     provider=planner_event["provider"] if planner_event else use_provider,
                     model=planner_details.get("model", ""),
                     effort=planner_details.get("effort", ""),
-                    metadata=reply_meta,
+                    metadata={**reply_meta, "duration_ms": elapsed_ms(), "dry_run": bool(use_dry)},
                     message_id=retry_reply["id"] if retry_reply else None,
                 )
                 self.engine._emit(
@@ -995,12 +1001,6 @@ class ChatService:
             if thread["project_dir"]:
                 profile_prefix += f"[Projeto: {Path(thread['project_dir']).name} | Branch: {thread['branch_name'] or 'main'}]\n"
 
-            usage_tokens = {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_read_tokens": 0,
-                "total_tokens": 0,
-            }
             if use_dry:
                 scope = (
                     f"na branch `{thread['branch_name'] or 'main'}` de `{Path(thread['project_dir']).name}`"
@@ -1084,7 +1084,6 @@ class ChatService:
                     },
                 )
                 use_provider, use_model, use_effort = res.provider, res.model, res.effort
-                usage_tokens = res.usage or usage_tokens
                 if res.cancelled:
                     partial_out = (res.output_text or "").strip()
                     reply_text = (
@@ -1103,7 +1102,9 @@ class ChatService:
                         reply_meta["partial_text"] = res.output_text.strip()
                 else:
                     reply_text = res.output_text or "(sem saída textual)"
-                    reply_meta = {"dry_run": False, "exit_code": res.exit_code, "usage": usage_tokens}
+                    reply_meta = {"dry_run": False, "exit_code": res.exit_code}
+                if res.usage:
+                    reply_meta["usage"] = res.usage
 
             assistant_msg = self.store.add_chat_message(
                 thread_id=thread_id,
@@ -1112,7 +1113,7 @@ class ChatService:
                 provider=use_provider,
                 model=use_model,
                 effort=use_effort,
-                metadata=reply_meta,
+                metadata={**reply_meta, "duration_ms": elapsed_ms()},
                 message_id=retry_reply["id"] if retry_reply else None,
             )
             self.engine._emit(
@@ -1130,6 +1131,7 @@ class ChatService:
             self._end_turn_cancel_event(thread_id, cancel_ev)
 
     def send_voice_turn(self, thread_id: str, content: str, emit: Callable[[dict[str, Any]], None]) -> None:
+        started_at = time.monotonic()
         thread = self.store.get_chat_thread(thread_id)
         if not thread:
             raise ValueError("Conversa não encontrada.")
@@ -1173,7 +1175,10 @@ class ChatService:
         partial = result.output_text.strip() if not result.ok else ""
         self.store.add_chat_message(
             thread_id=thread_id, role="assistant", content=text, provider=result.provider, model=result.model, effort=result.effort,
-            metadata={**voice_meta, "usage": result.usage, "error": not result.ok, "partial_voice_text": partial},
+            metadata={
+                **voice_meta, "usage": result.usage, "error": not result.ok, "partial_voice_text": partial,
+                "duration_ms": round((time.monotonic() - started_at) * 1000),
+            },
         )
         self.engine._emit("chat.message_created", provider=result.provider, payload={"thread_id": thread_id, **voice_meta})
         if result.ok:

@@ -137,11 +137,11 @@ export default function App() {
   const [customizations, setCustomizations] = useState<CustomizationsOverview | null>(null);
   const [inspectedProviderId, setInspectedProviderId] = useState<string | null>(null);
 
-  const [busyChats, setBusyChats] = useState<Set<string>>(() => new Set());
-  const setChatBusy = useCallback((threadId: string, busy: boolean) => {
+  const [busyChats, setBusyChats] = useState<Map<string, number>>(() => new Map());
+  const setChatBusy = useCallback((threadId: string, busy: boolean, startedAt = performance.now()) => {
     setBusyChats((previous) => {
-      const next = new Set(previous);
-      if (busy) next.add(threadId);
+      const next = new Map(previous);
+      if (busy) next.set(threadId, startedAt);
       else next.delete(threadId);
       return next;
     });
@@ -864,7 +864,8 @@ export default function App() {
       const cur = activeChatRef.current;
       if (!cur) return null;
       const initialId = cur.thread.id;
-      setChatBusy(initialId, true);
+      const startedAt = performance.now();
+      setChatBusy(initialId, true, startedAt);
       setErrorBanner(null);
       let persistedId = initialId;
       try {
@@ -872,7 +873,7 @@ export default function App() {
         if (!thread) return null;
         persistedId = thread.id;
         if (persistedId !== initialId) {
-          setChatBusy(persistedId, true);
+          setChatBusy(persistedId, true, startedAt);
           setChatBusy(initialId, false);
         }
 
@@ -885,6 +886,7 @@ export default function App() {
         const updated = await api.sendChatMessage(thread.id, {
           content,
           attachment_ids: finalAttachmentIds,
+          preparation_ms: Math.round(performance.now() - startedAt),
           provider: thread.provider,
           model: thread.model,
           effort: thread.effort,
@@ -896,7 +898,7 @@ export default function App() {
           browser_enabled: thread.browser_enabled ?? true,
         });
         if (activeChatIdRef.current === thread.id) setActiveChat(updated);
-        await Promise.all([refreshChats(), refreshProviders()]);
+        void Promise.all([refreshChats(), refreshProviders()]);
         const lastAssistant = [...updated.messages]
           .reverse()
           .find((m) => m.role === "assistant");
@@ -930,7 +932,7 @@ export default function App() {
     try {
       const snapshot = await api.retryChatMessage(threadId, messageId);
       if (activeChatIdRef.current === threadId) setActiveChat(snapshot);
-      await Promise.all([refreshChats(), refreshProviders()]);
+      void Promise.all([refreshChats(), refreshProviders()]);
     } catch (err) {
       if (activeChatIdRef.current === threadId) {
         setErrorBanner(err instanceof Error ? err.message : "Erro ao tentar novamente.");
@@ -1150,7 +1152,7 @@ export default function App() {
             branchInfo={branchInfo}
             sseConnected={sseConnected}
             diffSummary={diffSummary}
-            busy={busyChats.has(activeChat.thread.id)}
+            busySince={busyChats.get(activeChat.thread.id)}
             stopping={stoppingChats.has(activeChat.thread.id)}
             liveActivity={liveActivityByThread[activeChat.thread.id] ?? ""}
             onSendMessage={handleSendChatMessage}

@@ -8,6 +8,7 @@ import os
 import queue
 import sys
 from pathlib import Path
+from time import monotonic
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -409,6 +410,7 @@ def create_app(
 
     @app.post("/api/chats/{thread_id}/messages")
     def send_chat_message(thread_id: str, body: SendChatMessageRequest) -> dict[str, Any]:
+        started_at = monotonic() - body.preparation_ms / 1000
         try:
             with chats.turn_lock(thread_id):
                 return chats.send_message(
@@ -424,6 +426,7 @@ def create_app(
                     permission_mode=body.permission_mode,
                     web_search_enabled=body.web_search_enabled,
                     browser_enabled=body.browser_enabled,
+                    started_at=started_at,
                 )
         except ValueError as exc:
             msg = str(exc)

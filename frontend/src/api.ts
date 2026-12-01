@@ -236,6 +236,7 @@ export const api = {
     payload: {
       content: string;
       attachment_ids?: string[];
+      preparation_ms?: number;
       provider?: string;
       model?: string;
       effort?: string;
