@@ -336,7 +336,7 @@ class ChatService:
             "review": "Modo Request Review (somente leitura): antes de executar qualquer comando ou alterar arquivos, apresente o plano/comandos e solicite aprovação explícita do usuário.",
             "default": "Modo Default: peça confirmação explícita do usuário antes de operações sensíveis, destrutivas ou comandos externos.",
             "auto": "Modo Auto: decida automaticamente quando executar comandos de forma segura.",
-            "turbo": "Modo Turbo: execute comandos e ferramentas livremente sem restrições.",
+            "turbo": "Acesso livre (sem restrições): execute comandos e ferramentas livremente sem restrições.",
         }
         perm_line = perm_notes.get((permission_mode or "turbo").strip().lower(), "")
         parts: list[str] = []
@@ -530,8 +530,8 @@ class ChatService:
                     stage=stage, prompt=prompt, model_tier="planner" if stage == "plan" else "executor_eco",
                     project_dir=work_dir, run_id=thread["id"], db_path=self.store.db_path,
                     model_override=model, effort_override=effort, session_id=session_id, service_tier=tier,
-                    timeout=480 if options.get("allow_browser") or options.get("allow_web_search") else 300,
-                    inactivity_timeout=240,
+                    timeout=None,
+                    inactivity_timeout=None,
                     cancel_event=cancel_event,
                     on_stdout_line=_on_chat_line,
                     **attempt_options,
@@ -555,10 +555,15 @@ class ChatService:
                     voice_emit({"type": "delta", "text": (" " if previous_spoken else "") + last.output_text})
                 if previous_spoken:
                     last.output_text = previous_spoken.rstrip() + " " + last.output_text.lstrip()
+                persisted_tier = (
+                    ""
+                    if fallback
+                    else ("" if tier == "default" and not thread.get("service_tier") else tier)
+                )
                 self.store.update_chat_thread(
                     thread["id"], provider=provider, model=last.model, effort=last.effort,
                     cli_session_id=last.session_id if stage == "chat" else "",
-                    service_tier="" if fallback else thread.get("service_tier", ""),
+                    service_tier=persisted_tier,
                 )
             elif voice_emit and spoken:
                 last.output_text = spoken
@@ -740,9 +745,9 @@ class ChatService:
         use_model = model or thread["model"] or default_model
         use_effort = effort or thread["effort"] or default_effort
         use_model, use_effort = adapter.resolve_model_choice(use_model, use_effort)
+        same_model = use_model == thread["model"] and use_provider == thread["provider"]
         service_tier = ""
         if isinstance(adapter, CodexCLIAdapter) and not use_orch:
-            same_model = use_model == thread["model"] and use_provider == thread["provider"]
             saved_tier = thread["service_tier"] if same_model else ""
             use_effort, service_tier = adapter.resolve_chat_options(use_model, use_effort, saved_tier)
         use_dry = thread["dry_run"] if dry_run is None else dry_run
@@ -758,6 +763,8 @@ class ChatService:
             "web_search_enabled": use_web_search,
             "browser_enabled": use_browser,
         }
+        if not same_model and thread.get("service_tier"):
+            updates["service_tier"] = ""
         if not existing_msgs and thread["title"].strip() in {"Nova Conversa", ""}:
             derived = _derive_chat_title(clean_content, attachments)
             if derived:
@@ -1017,7 +1024,7 @@ class ChatService:
                     "review": "Request Review",
                     "default": "Default",
                     "auto": "Auto",
-                    "turbo": "Turbo",
+                    "turbo": "Acesso livre",
                 }
                 mode_tag = f"Modo Plan · " if use_plan else f"{perm_labels.get(use_perm, use_perm)} · "
                 caps_tags: list[str] = []
@@ -1111,6 +1118,8 @@ class ChatService:
                     reply_meta = {"dry_run": False, "exit_code": res.exit_code}
                 if res.usage:
                     reply_meta["usage"] = res.usage
+                if res.service_tier and res.service_tier != "default":
+                    reply_meta["service_tier"] = res.service_tier
 
             assistant_msg = self.store.add_chat_message(
                 thread_id=thread_id,

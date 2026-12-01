@@ -85,7 +85,7 @@ class CodexCLIAdapter(BaseCLIAdapter):
     def resolve_chat_options(self, model: str, effort: str, service_tier: str) -> tuple[str, str]:
         option = self._model_catalog.get(model)
         if option is None:
-            return effort, ""
+            return effort, "default" if service_tier == "default" else ""
         _, effort = self.resolve_model_choice(model, effort)
         tiers = {tier["id"] for tier in option.get("service_tiers", [])}
         if not tiers:
@@ -255,7 +255,7 @@ class CodexCLIAdapter(BaseCLIAdapter):
         run_id: str,
         checkpoint_id: str = "",
         db_path: Path | None = None,
-        timeout: int = 300,
+        timeout: int | None = None,
         inactivity_timeout: int | None = None,
         cancel_event: threading.Event | None = None,
         on_stdout_line: Callable[[str], None] | None = None,

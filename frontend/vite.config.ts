@@ -15,6 +15,8 @@ export default defineConfig(({ mode }) => {
       target: backendTarget,
       changeOrigin: true,
       ws: true,
+      timeout: 0,
+      proxyTimeout: 0,
     },
   };
 

@@ -22,7 +22,7 @@ from typing import Any, Iterator
 # Suppress noisy Windows symlink cache warning from huggingface_hub
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-from backend.orchestrator.adapters.base import build_sanitized_env, detect_rate_limit
+from backend.orchestrator.adapters.base import _terminate_process_tree, build_sanitized_env, detect_rate_limit
 
 # Verified via `edge_tts.list_voices()`
 VOICE_PRESETS: dict[str, dict[str, str]] = {
@@ -556,9 +556,6 @@ def stream_agy_voice_turn(
     assert proc.stderr is not None
     stderr_reader = threading.Thread(target=lambda: stderr_parts.extend(proc.stderr), daemon=True)
     stderr_reader.start()
-    timeout = threading.Timer(240, proc.kill)
-    timeout.daemon = True
-    timeout.start()
     conv_id = ""
     full_chunks: list[str] = []
     usage: dict[str, int] = {}
@@ -619,12 +616,7 @@ def stream_agy_voice_turn(
             try:
                 proc.wait(timeout=15)
             except Exception:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    proc.kill()
-        timeout.cancel()
+                _terminate_process_tree(proc)
         stderr_reader.join(timeout=2)
 
     stderr_text = "".join(stderr_parts).strip()

@@ -90,3 +90,16 @@ def test_codex_catalog_and_chat_settings(tmp_path: Path, monkeypatch) -> None:
     assert [model["id"] for model in get_models(refresh=True)] == ["test-luna"]
     assert adapter.resolve_chat_options("test-luna", "ultra", "priority") == ("medium", "")
     assert get_models(refresh=True) == adapter.config["available_models"]
+    assert adapter.resolve_chat_options("uncached-model", "ultra", "default") == ("ultra", "default")
+    assert sent.json()["messages"][-1]["metadata"]["service_tier"] == "priority"
+
+    # Switching back to Padrão (default) sends service_tier="default" and omits fast badge metadata.
+    assert client.patch(path, json={"service_tier": "default"}).status_code == 200
+    # Re-populate catalog with test-sol before sending default-speed turn.
+    adapter._model_catalog["test-sol"] = codex_cli._model_option(with_fast)
+    sent_default = client.post(f"{path}/messages", json={"content": "Velocidade padrão"})
+    assert sent_default.status_code == 200
+    default_cmd = run.call_args.args[0]
+    assert 'service_tier="default"' in default_cmd
+    assert "service_tier" not in sent_default.json()["messages"][-1]["metadata"]
+    assert "Modo Turbo" not in (run.call_args.kwargs.get("input") or "")

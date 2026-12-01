@@ -1,9 +1,24 @@
-import type { ExecutionMode, ModelOption, ModelProfiles, ProviderInfo } from "./types";
+import type { ChatPermissionMode, ExecutionMode, ModelOption, ModelProfiles, ProviderInfo } from "./types";
 
 export const ORCHESTRATOR_MODE_LABELS: Record<ExecutionMode, string> = {
   eco: "Eco",
   standard: "Padrão",
   power: "Máximo",
+};
+
+export const PERMISSION_MODE_LABELS: Record<ChatPermissionMode, string> = {
+  review: "Revisão",
+  default: "Padrão",
+  auto: "Auto",
+  turbo: "Acesso livre",
+};
+
+export const DEFAULT_SPEED = { id: "default", label: "Padrão", description: "" };
+
+const SPEED_TIER_LABELS: Record<string, string> = {
+  default: "Padrão",
+  priority: "Fast",
+  fast: "Fast",
 };
 
 const EFFORT_LABELS: Record<string, string> = {
@@ -53,4 +68,25 @@ export function preferredChatModel(provider: ProviderInfo | undefined, modelId?:
 
 export function profileForMode(provider: ProviderInfo, mode: ExecutionMode, profiles: ModelProfiles) {
   return { ...provider.profiles?.[mode], ...profiles[provider.provider]?.[mode] };
+}
+
+export function resolveSpeedOptions(model?: ModelOption, serviceTier = "") {
+  const modelSpeeds = model?.service_tiers ?? [];
+  const options = modelSpeeds.some((tier) => tier.id === DEFAULT_SPEED.id)
+    ? modelSpeeds
+    : [DEFAULT_SPEED, ...modelSpeeds];
+  const active =
+    options.find((tier) => tier.id === serviceTier) ??
+    options.find((tier) => tier.id === model?.default_service_tier) ??
+    DEFAULT_SPEED;
+  return {
+    options,
+    active,
+    isCustom: options.length > 1 && active.id !== DEFAULT_SPEED.id,
+  };
+}
+
+export function speedTierLabel(serviceTier: string, model?: ModelOption): string {
+  const match = model?.service_tiers?.find((tier) => tier.id === serviceTier);
+  return match?.label ?? SPEED_TIER_LABELS[serviceTier] ?? serviceTier;
 }

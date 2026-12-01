@@ -517,3 +517,111 @@ def test_stop_direct_chat_mid_turn_and_continue_preserving_context(
     assert "Iniciando análise do estoque" in prompts[1]
     assert "Agora foque apenas em C03" in prompts[1]
 
+
+@pytest.mark.parametrize("provider", ["codex", "gemini", "claude"])
+def test_no_execution_timeout_for_any_subscription_in_chat_plan_or_orchestrator(
+    tmp_path: Path, monkeypatch, provider: str
+) -> None:
+    client, store, engine = _make_env(tmp_path, monkeypatch)
+    engine.update_orchestrator_settings(cross_review=True)
+    invoked: list[tuple[str, str, int | None, int | None]] = []
+
+    plan_text = engine.mock_adapter.simulate_plan(
+        run_id="r-notimeout", provider=provider, model="m", goal="Validar"
+    ).output_text
+
+    for prov, adapter in engine.adapters.items():
+        def _make_invoke(p: str):
+            def _fake_invoke(**kw):
+                invoked.append((p, kw["stage"], kw.get("timeout"), kw.get("inactivity_timeout")))
+                if kw["stage"] == "plan":
+                    return AdapterResult(True, p, kw.get("model_override") or "m", output_text=plan_text)
+                if kw["stage"] == "cross_review":
+                    # Trigger both primary cross-review and context-only retry on first call.
+                    stage_calls = [c for c in invoked if c[1] == "cross_review"]
+                    if len(stage_calls) == 1:
+                        return AdapterResult(True, p, kw.get("model_override") or "m", output_text="")
+                    return AdapterResult(True, p, kw.get("model_override") or "m", output_text="- Objeção: ok.")
+                return AdapterResult(True, p, kw.get("model_override") or "m", output_text="Execução concluída.")
+            return _fake_invoke
+
+        monkeypatch.setattr(adapter, "invoke", _make_invoke(prov))
+
+    # 1. Direct chat (with and without browser/web search) + Plan mode
+    tid = client.post(
+        "/api/chats",
+        json={"provider": provider, "dry_run": False, "allow_browser": True, "allow_web_search": True},
+    ).json()["thread"]["id"]
+    assert client.post(f"/api/chats/{tid}/messages", json={"content": "Tarefa longa"}).status_code == 200
+    assert client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "Tarefa sem browser", "web_search_enabled": False, "browser_enabled": False},
+    ).status_code == 200
+    assert client.post(
+        f"/api/chats/{tid}/messages",
+        json={"content": "Planejar", "plan_mode": True},
+    ).status_code == 200
+
+    # 2. Orchestrator plan + cross-review + checkpoint execution
+    other = next(p for p in ("codex", "gemini", "claude") if p != provider)
+    run = store.create_run(
+        goal="Sem timeout",
+        project_dir=str(tmp_path),
+        mode="eco",
+        cross_review=True,
+        dry_run=False,
+        provider_order=[provider, other],
+    )
+    planned = engine.run_plan(run["id"])
+    assert planned["run"]["status"] == "awaiting_approval"
+    executed = engine.execute_run_sync(run["id"])
+    assert executed["run"]["status"] == "completed"
+
+    stages_seen = {stage for _, stage, _, _ in invoked}
+    assert {"chat", "plan", "cross_review", "execute"}.issubset(stages_seen)
+    for prov, stage, timeout, inactivity in invoked:
+        assert timeout is None, f"{prov}/{stage} had timeout={timeout}"
+        assert inactivity is None, f"{prov}/{stage} had inactivity_timeout={inactivity}"
+
+
+def test_adapter_default_invoke_has_no_timeout_and_voice_has_no_kill_timer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import inspect
+    from backend.orchestrator import voice
+    from backend.orchestrator.adapters.base import BaseCLIAdapter
+    from backend.orchestrator.adapters.codex_cli import CodexCLIAdapter
+
+    assert inspect.signature(BaseCLIAdapter.invoke).parameters["timeout"].default is None
+    assert inspect.signature(BaseCLIAdapter.invoke).parameters["inactivity_timeout"].default is None
+    assert inspect.signature(CodexCLIAdapter.invoke).parameters["timeout"].default is None
+    assert inspect.signature(CodexCLIAdapter.invoke).parameters["inactivity_timeout"].default is None
+
+    # Verify voice streaming does not schedule any kill timer.
+    import io
+
+    timer_called = []
+    monkeypatch.setattr(voice.threading, "Timer", lambda *a, **kw: timer_called.append((a, kw)))
+
+    class _FakeVoiceProc:
+        def __init__(self, *args, **kwargs):
+            self.stdout = io.StringIO(json.dumps({"event": "result", "result": {"response": "Pronto"}}) + "\n")
+            self.stderr = io.StringIO("")
+            self.returncode = 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(voice.subprocess, "Popen", _FakeVoiceProc)
+    events = list(
+        voice.stream_agy_voice_turn(
+            command=["agy.exe", "--output-format", "json", "--print=Oi"],
+            cwd=tmp_path,
+            run_id="voice-no-timeout",
+            db_path=tmp_path / "voice.db",
+        )
+    )
+    assert not timer_called
+    assert events and events[-1]["type"] == "done"
+    assert events[-1]["text"] == "Pronto"
+

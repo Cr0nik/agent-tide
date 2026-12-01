@@ -210,6 +210,7 @@ class AdapterResult:
     usage: dict[str, int] = field(default_factory=dict)
     session_id: str = ""
     denied_actions: list[str] = field(default_factory=list)
+    service_tier: str = ""
     cancelled: bool = False
     timed_out: bool = False
 
@@ -426,7 +427,7 @@ class BaseCLIAdapter(ABC):
         run_id: str,
         checkpoint_id: str = "",
         db_path: Path | None = None,
-        timeout: int = 300,
+        timeout: int | None = None,
         inactivity_timeout: int | None = None,
         cancel_event: threading.Event | None = None,
         on_stdout_line: Callable[[str], None] | None = None,
@@ -484,6 +485,8 @@ class BaseCLIAdapter(ABC):
         )
         env = build_sanitized_env(run_id=run_id, db_path=db_path)
         stdin_payload = prompt if self.uses_stdin_prompt(exe) else None
+        eff_timeout = timeout if (timeout is not None and timeout > 0) else None
+        eff_inactivity = inactivity_timeout if (inactivity_timeout is not None and inactivity_timeout > 0) else None
 
         if subprocess.run is not _ORIG_SUBPROCESS_RUN:
             try:
@@ -496,7 +499,7 @@ class BaseCLIAdapter(ABC):
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=timeout,
+                    timeout=eff_timeout,
                     shell=False,
                 )
             except subprocess.TimeoutExpired as exc:
@@ -506,8 +509,9 @@ class BaseCLIAdapter(ABC):
                     model=model,
                     effort=effort,
                     exit_code=124,
+                    service_tier=service_tier,
                     timed_out=True,
-                    error_summary=f"Timeout após {timeout}s executando {self.provider_name}.",
+                    error_summary=f"Timeout após {eff_timeout}s executando {self.provider_name}.",
                     raw_stderr=str(exc),
                 )
             except OSError as exc:
@@ -598,7 +602,6 @@ class BaseCLIAdapter(ABC):
 
             was_cancelled = False
             timeout_reason = ""
-            eff_inactivity = inactivity_timeout if inactivity_timeout is not None else timeout
 
             while True:
                 if proc.poll() is not None:
@@ -608,11 +611,11 @@ class BaseCLIAdapter(ABC):
                     _terminate_process_tree(proc)
                     break
                 now = time.monotonic()
-                if timeout and (now - started_at) >= timeout:
-                    timeout_reason = f"Timeout após {timeout}s executando {self.provider_name}."
+                if eff_timeout is not None and (now - started_at) >= eff_timeout:
+                    timeout_reason = f"Timeout após {eff_timeout}s executando {self.provider_name}."
                     _terminate_process_tree(proc)
                     break
-                if eff_inactivity and (now - last_activity[0]) >= eff_inactivity:
+                if eff_inactivity is not None and (now - last_activity[0]) >= eff_inactivity:
                     timeout_reason = f"Sem atividade por {eff_inactivity}s executando {self.provider_name}."
                     _terminate_process_tree(proc)
                     break
@@ -636,6 +639,7 @@ class BaseCLIAdapter(ABC):
                     raw_stdout=compress_stdout(raw_out),
                     raw_stderr=compress_stdout(raw_err),
                     exit_code=130,
+                    service_tier=service_tier,
                     cancelled=True,
                     error_summary="Execução interrompida pelo usuário.",
                     usage=self.extract_usage(raw_out),
@@ -653,6 +657,7 @@ class BaseCLIAdapter(ABC):
                     raw_stdout=compress_stdout(raw_out),
                     raw_stderr=compress_stdout(raw_err),
                     exit_code=124,
+                    service_tier=service_tier,
                     timed_out=True,
                     error_summary=timeout_reason,
                     usage=self.extract_usage(raw_out),
@@ -672,6 +677,7 @@ class BaseCLIAdapter(ABC):
                 raw_stdout=compress_stdout(raw_out),
                 raw_stderr=compress_stdout(raw_err),
                 exit_code=returncode,
+                service_tier=service_tier,
                 rate_limited=True,
                 rate_limit_reason=rl_reason,
                 error_summary=f"Rate limit / cota atingida: {rl_reason}",
@@ -688,6 +694,7 @@ class BaseCLIAdapter(ABC):
             raw_stdout=compress_stdout(raw_out),
             raw_stderr=compress_stdout(raw_err),
             exit_code=returncode,
+            service_tier=service_tier,
             error_summary="" if ok else (raw_err.strip() or parsed[:400] or f"Exit code {returncode}"),
             usage=self.extract_usage(raw_out),
             session_id=self.extract_session_id(raw_out),

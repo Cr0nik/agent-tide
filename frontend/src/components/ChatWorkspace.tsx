@@ -35,7 +35,13 @@ import {
   type SpeechRecognitionLike,
 } from "../voice";
 import { getChatColorSpec } from "../chatColors";
-import { ORCHESTRATOR_MODE_LABELS } from "../modelOptions";
+import {
+  ORCHESTRATOR_MODE_LABELS,
+  PERMISSION_MODE_LABELS,
+  findModel,
+  resolveSpeedOptions,
+  speedTierLabel,
+} from "../modelOptions";
 import { ChatComposer } from "./ChatComposer";
 import { InlineOrchestratorCard } from "./InlineOrchestratorCard";
 import { JarvisCallOverlay } from "./JarvisCallOverlay";
@@ -324,6 +330,10 @@ const ChatMessageItem = memo(function ChatMessageItem({
                 <>
                   {m.model ? ` · ${m.model}` : ""}
                   {m.effort ? ` · ${m.effort}` : ""}
+                  {typeof m.metadata?.service_tier === "string" &&
+                    m.metadata.service_tier &&
+                    m.metadata.service_tier !== "default" &&
+                    ` · velocidade: ${speedTierLabel(m.metadata.service_tier)}`}
                 </>
               )}
               {metrics.length > 0 && <div className="mt-0.5">{metrics.join(" · ")}</div>}
@@ -879,6 +889,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   const webSearchEnabled = thread.web_search_enabled ?? true;
   const browserEnabled = thread.browser_enabled ?? true;
+  const activeModelObj = useMemo(
+    () => findModel(currentProvider?.available_models ?? [], thread.model),
+    [currentProvider, thread.model]
+  );
+  const activeSpeedInfo = useMemo(
+    () => resolveSpeedOptions(activeModelObj, thread.service_tier),
+    [activeModelObj, thread.service_tier]
+  );
+  const activePermissionLabel =
+    PERMISSION_MODE_LABELS[thread.permission_mode ?? "turbo"] ?? "Acesso livre";
 
   const profileLabel = ORCHESTRATOR_MODE_LABELS[thread.orchestrator_mode || orchestratorSettings.mode];
   const isRunActive =
@@ -1181,7 +1201,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                       </div>
                       {!thread.orchestrator_enabled && (
                         <div className="font-mono text-[10px] text-slate-500">
-                          {thread.provider} · {thread.model} · {thread.effort || "medium"} · {thread.permission_mode || "turbo"}
+                          {thread.provider} · {thread.model}
+                          {thread.effort ? ` · ${thread.effort}` : ""}
+                          {activeSpeedInfo.options.length > 1 ? ` · velocidade: ${activeSpeedInfo.active.label}` : ""}
+                          {` · permissão: ${activePermissionLabel}`}
                         </div>
                       )}
                     </div>

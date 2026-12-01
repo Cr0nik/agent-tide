@@ -38,7 +38,16 @@ import type {
   ProviderInfo,
   RunStatus,
 } from "../types";
-import { ORCHESTRATOR_MODE_LABELS, effortLabel, findModel, modelChoice, preferredChatModel, reasoningOptions, selectedEffort } from "../modelOptions";
+import {
+  ORCHESTRATOR_MODE_LABELS,
+  effortLabel,
+  findModel,
+  modelChoice,
+  preferredChatModel,
+  reasoningOptions,
+  resolveSpeedOptions,
+  selectedEffort,
+} from "../modelOptions";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { ReasoningSlider } from "./ui/ReasoningSlider";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
@@ -110,8 +119,6 @@ const POPOVER_MOTION = {
 const POPOVER_SURFACE =
   "rounded-2xl border border-tide-light/20 bg-[#0C1625] shadow-[inset_0_1px_0_rgba(186,230,253,0.08),0_22px_56px_-10px_rgba(0,0,0,0.92)]";
 
-const DEFAULT_SPEED = { id: "default", label: "Padrão", description: "" };
-
 interface PermissionOptionSpec {
   id: ChatPermissionMode;
   label: string;
@@ -149,8 +156,8 @@ const PERMISSION_MODES: PermissionOptionSpec[] = [
   },
   {
     id: "turbo",
-    label: "Turbo",
-    shortLabel: "Turbo",
+    label: "Acesso livre",
+    shortLabel: "Livre",
     description: "Executa comandos sem restrições.",
     isDefault: true,
     icon: ShieldAlert,
@@ -298,13 +305,10 @@ export const ChatComposer = memo(function ChatComposer({
   const browserEnabled = thread.browser_enabled ?? true;
   const activeEffort = selectedEffort(effortOptions, activeModelObj, thread.effort, thread.model);
   const activeEffortLabel = effortLabel(activeEffort);
-  const modelSpeeds = activeModelObj?.service_tiers ?? [];
-  const speedOptions = modelSpeeds.some((tier) => tier.id === DEFAULT_SPEED.id)
-    ? modelSpeeds
-    : [DEFAULT_SPEED, ...modelSpeeds];
-  const activeSpeed = speedOptions.find((tier) => tier.id === thread.service_tier)
-    ?? speedOptions.find((tier) => tier.id === activeModelObj?.default_service_tier)
-    ?? DEFAULT_SPEED;
+  const { options: speedOptions, active: activeSpeed, isCustom: hasCustomSpeed } = resolveSpeedOptions(
+    activeModelObj,
+    thread.service_tier
+  );
 
   const handleProviderSelect = async (nextProvId: string) => {
     if (nextProvId === thread.provider) return;
@@ -781,12 +785,18 @@ export const ChatComposer = memo(function ChatComposer({
                           : thread.model || currentProvider?.display_name}
                       </span>
                       {activeEffortLabel && (
-                        <>
-                          <span className="hidden shrink-0 text-slate-400 sm:inline">
-                            {activeEffortLabel}
-                          </span>
-                          <Gauge className="hidden h-3.5 w-3.5 shrink-0 text-tide-amber/80 sm:inline" />
-                        </>
+                        <span className="hidden shrink-0 text-slate-400 sm:inline">
+                          {activeEffortLabel}
+                        </span>
+                      )}
+                      {hasCustomSpeed && (
+                        <span
+                          className="hidden shrink-0 items-center gap-1 rounded-md bg-tide-amber/12 px-1.5 py-0.5 text-[10px] font-medium text-tide-amber sm:inline-flex"
+                          title={`Velocidade: ${activeSpeed.label}${activeSpeed.description ? ` — ${activeSpeed.description}` : ""}`}
+                        >
+                          <Gauge className="h-3 w-3 shrink-0" />
+                          <span>{activeSpeed.label}</span>
+                        </span>
                       )}
                     </>
                   )}
