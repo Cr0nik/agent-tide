@@ -51,6 +51,30 @@ def test_new_chat_has_no_premature_title_until_first_message(tmp_path: Path, mon
     assert sent.json()["thread"]["title"] == "Implementar matching local de estoque"
 
 
+def test_chat_default_models_are_saved_per_provider(tmp_path: Path, monkeypatch) -> None:
+    client, _, engine = _make_env(tmp_path, monkeypatch)
+    codex = "gpt-5.6-luna"
+    claude = "haiku"
+    defaults = {"codex": codex, "claude": claude}
+
+    def create(provider: str, **options):
+        return client.post("/api/chats", json={"provider": provider, **options}).json()["thread"]
+
+    existing = create("codex")
+    assert client.get("/api/settings/app").json()["chat_default_models"] == {}
+    assert client.put("/api/settings/app", json={"chat_default_models": defaults}).status_code == 200
+    assert client.get("/api/settings/app").json()["chat_default_models"] == defaults
+    assert create("codex")["model"] == codex
+    assert create("claude")["model"] == claude
+    assert client.get(f"/api/chats/{existing['id']}").json()["thread"]["model"] == existing["model"]
+    assert create("codex", model=existing["model"])["model"] == existing["model"]
+
+    assert client.put("/api/settings/app", json={"chat_default_models": {"codex": "retired-model"}}).status_code == 200
+    assert create("codex")["model"] == existing["model"]
+    assert client.put("/api/settings/app", json={"chat_default_models": {}}).json()["chat_default_models"] == {}
+    assert create("claude")["model"] == engine.adapters["claude"].resolve_profile("eco", "executor")[0]
+
+
 def test_post_plan_message_adjusts_existing_run_preserving_original_goal(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -232,7 +256,7 @@ def test_agy_stream_progress_and_final_report(tmp_path: Path) -> None:
     }}, {"input_tokens": 25, "output_tokens": 10, "cache_read_tokens": 15, "total_tokens": 35}),
     ("claude", {"type": "result", "total_cost_usd": 0.005, "usage": {
         "input_tokens": 2, "output_tokens": 4, "cache_creation_input_tokens": 8, "cache_read_input_tokens": 16,
-    }}, {"input_tokens": 26, "output_tokens": 4, "cache_read_tokens": 16, "total_tokens": 30, "total_cost_usd": 0.005}),
+    }}, {"input_tokens": 26, "output_tokens": 4, "cache_read_tokens": 16, "total_tokens": 30}),
     ("gemini", {"response": "OK", "stats": {"models": {
         "first": {"tokens": {"prompt": 25, "candidates": 2, "cached": 15, "total": 30}},
         "second": {"tokens": {"prompt": 10, "candidates": 1, "cached": 2, "total": 14}},

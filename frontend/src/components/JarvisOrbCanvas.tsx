@@ -8,6 +8,7 @@ interface JarvisOrbCanvasProps {
   audioLevelRef?: MutableRefObject<number>; // zero-rerender live amplitude from mic or Jarvis voice
   size?: number;
   paused?: boolean;
+  staticFrame?: boolean;
   onClick?: () => void;
 }
 
@@ -102,6 +103,7 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
   audioLevelRef,
   size = 340,
   paused = false,
+  staticFrame = false,
   onClick,
 }: JarvisOrbCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -260,7 +262,7 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
 
     const render = (now: number) => {
       rafId = 0;
-      if (!shouldRun()) return;
+      if (!staticFrame && !shouldRun()) return;
 
       const dt = lastTs > 0 ? Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000)) : 0.016;
       lastTs = now;
@@ -326,7 +328,8 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
       const outerR = size * (0.37 + smoothLevel * 0.025);
       const midR = size * (0.32 + smoothLevel * 0.02);
       const innerRippleR = size * (0.24 + smoothLevel * 0.015);
-      const dynamicAmp = (4.2 + smoothLevel * 12.5) * Math.min(1, size / 240 + 0.25);
+      const rippleScale = Math.min(1, size / 240 + 0.25) * (staticFrame ? 0.35 : 1);
+      const dynamicAmp = (4.2 + smoothLevel * 12.5) * rippleScale;
 
       // Membrane 1 (Outer luminous teal-cyan glass crest)
       drawFluidRing(
@@ -383,7 +386,7 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
         cx,
         cy,
         innerRippleR,
-        (2.4 + smoothLevel * 4.8) * Math.min(1, size / 240 + 0.25),
+        (2.4 + smoothLevel * 4.8) * rippleScale,
         4.1,
         9,
         5,
@@ -465,10 +468,15 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
       }
       ctx.globalAlpha = 1;
 
-      if (shouldRun()) {
+      if (!staticFrame && shouldRun()) {
         rafId = requestAnimationFrame(render);
       }
     };
+
+    if (staticFrame) {
+      render(0);
+      return;
+    }
 
     const kick = () => {
       if (shouldRun() && !rafId) {
@@ -518,7 +526,17 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
       document.removeEventListener("visibilitychange", onVisibility);
       observer?.disconnect();
     };
-  }, [size]);
+  }, [size, staticFrame]);
+
+  const canvas = (
+    <canvas
+      ref={canvasRef}
+      style={{ width: size, height: size }}
+      className="block rounded-full"
+    />
+  );
+
+  if (staticFrame) return canvas;
 
   return (
     <button
@@ -528,11 +546,7 @@ export const JarvisOrbCanvas = memo(function JarvisOrbCanvas({
       className="relative flex items-center justify-center rounded-full focus:outline-none cursor-pointer transition-transform duration-300 hover:scale-[1.02] active:scale-[0.98]"
       style={{ width: size, height: size, contain: "layout style paint" }}
     >
-      <canvas
-        ref={canvasRef}
-        style={{ width: size, height: size }}
-        className="block rounded-full"
-      />
+      {canvas}
     </button>
   );
 });

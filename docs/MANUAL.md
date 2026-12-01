@@ -78,13 +78,22 @@ A tela principal reúne navegação global, projetos locais, conversas organizad
 
 - **Cabeçalho superior:** exibe título da conversa, branch Git ativa (em conversas de projeto), pílula clicável com provedor + **% livre real** e indicador de conexão SSE em tempo real.
 - **Controles inline no compositor:**
-  - **Provedor / Modelo / Esforço:** alterne livremente entre Gemini, Claude e ChatGPT, escolha o modelo exato e ajuste o esforço (`low`, `medium`, `high`, `xhigh`, `max`).
+  - **Provedor / Modelo / Esforço** permite alternar entre Gemini, Claude e ChatGPT e escolher o modelo e o esforço para a conversa. Ao trocar de provedor, o chat carrega a preferência daquela assinatura. [Modelo padrão por assinatura](#modelo-padrão-por-assinatura)
   - **Switch `Plan`:** ativa planejamento estruturado antes de editar código.
   - **Switch `Orquestrador`:** promove o fluxo da conversa para a esteira multi-agente completa (Critique Gate + Revisão Cruzada + Checkpoints Git + Failover 429).
   - **`OAuth Real` / `Simulação (Dry-Run)`:** alterne entre execução real usando sua assinatura ou simulação gratuita para testar a esteira sem consumir cota.
   - **Voz (Microfone e Modo Ligação):** clique no microfone para ditar ou no ícone de onda para iniciar o **Modo Ligação J.A.R.V.I.S** em tempo real.
   - **Rodapé do compositor:** selecione o projeto local e a **branch / worktree** (inclusive criando uma nova branch/worktree isolada sem sujar a `main`).
   - **Editor redimensionável:** arraste a borda superior do editor ou clique no ícone de expandir para escrever prompts longos com conforto.
+
+### Respostas e métricas
+
+- As respostas novas e antigas renderizam Markdown, incluindo títulos, negrito, listas, tabelas e blocos de código. Tabelas largas rolam dentro da mensagem.
+- O orbe do J.A.R.V.I.S. se anima durante a espera e aparece estático ao lado da resposta pronta. Use **Ouvir** para reproduzir a resposta em voz alta.
+- O rodapé mostra **Tempo**, medido do envio até a resposta ficar pronta, incluindo o upload de anexos. Mostra também o total de **tokens** informado pelo provedor. Quando o provedor não informa o total, o rodapé exibe **Tokens indisponíveis**. A simulação usa **0 tokens**. Mensagens gravadas antes da medição exibem apenas os dados disponíveis.
+- Para consultar a cota da conta, abra **Uso das Assinaturas** na barra lateral. [Cota real das assinaturas](#3-cota-real-das-assinaturas-os-3-planos)
+
+![Resposta do J.A.R.V.I.S. com orbe, tempo e tokens](./screenshots/07-chat-resposta.png)
 
 ---
 
@@ -177,7 +186,17 @@ Personaliza sua experiência local. **Tudo nesta aba é salvo apenas no SQLite l
    - **GPU Local (CUDA):** Whisper small FP16 na VRAM de placas NVIDIA (~100ms), com fallback automático para CPU INT8 quando não há CUDA.
    - Permite escolher voz neural PT-BR, ajustar pronúncia falada (`Javis`), personalizar saudação, ligar/desligar efeito DSP cinematográfico e clicar em **Testar voz** antes de salvar.
 3. **Chat & Editor de Prompts Longos:**
-   - Ajuste a largura do chat (**Confortável** `896px`, **Amplo** `1152px` ou **Tela Cheia** `100%`) e a altura padrão do editor (**Compacta**, **Média**, **Longa**, **Gigante**).
+   - Escolha o modelo padrão de cada assinatura, a largura do chat e a altura padrão do editor.
+
+### Modelo padrão por assinatura
+
+1. Abra **Configurações → Chat & Editor de Prompts Longos**.
+2. Em **Modelo padrão por assinatura**, escolha um modelo para **Gemini / Antigravity**, **Claude Code** ou **ChatGPT / Codex**. Cada seletor usa o catálogo daquele provedor. Escolha **Automático** para voltar à seleção do Agent Tide.
+3. Clique em **Salvar alterações**. O padrão vale ao iniciar uma conversa, inclusive em um projeto, ou ao trocar de provedor no compositor. Ao reabrir uma conversa existente, o chat usa o modelo salvo nela.
+
+Se um modelo sair do catálogo, o chat volta à seleção automática para aquele provedor. Os perfis da esteira continuam configurados na aba **Orquestrador**. [Perfis do Orquestrador](#2-perfil-de-modelos-planejador--executor)
+
+![Seletores de modelo padrão para as três assinaturas](./screenshots/06-chat-modelos-padrao.png)
 
 ---
 
@@ -208,7 +227,7 @@ Personaliza sua experiência local. **Tudo nesta aba é salvo apenas no SQLite l
 - **Zero API Keys:** variáveis `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` e quaisquer `*_API_KEY` são removidas de todos os subprocessos.
 - **Leitura estritamente read-only de cota:** o Agent Tide **nunca** lê ou consome `refreshToken` (evitando derrubar sessões ativas do Claude Code / Codex).
 - **Cache sem segredos:** `data/quota_cache.json` (ignorado pelo Git) armazena apenas janelas normalizadas e hash SHA-256 opaco de contexto — nunca tokens, cabeçalhos HTTP ou e-mails.
-- **Sobrescritas locais seguras:** para ajustar modelos/esforços apenas na sua máquina sem sujar o repositório, crie `config/providers.local.yaml` (ignorado pelo Git).
+- **Preferências de modelos** ficam no SQLite local para o chat e podem ser ajustadas em **Configurações**. Para sobrescrever os perfis do Orquestrador na sua máquina, use `config/providers.local.yaml`, ignorado pelo Git.
 
 ### Problemas comuns e soluções rápidas
 
@@ -219,3 +238,4 @@ Personaliza sua experiência local. **Tudo nesta aba é salvo apenas no SQLite l
 | Provedor mostra badge **`cache`** | Rate limit temporário (`429`) ou erro de rede na API de cota | Aguarde o reset/retry-after e clique em `↻`; o último snapshot válido continua visível |
 | Gemini mostra aviso de `gemini-api-key` | `~/.gemini/settings.json` fixado em API key | Execute `.\setup.ps1 -FixGeminiOAuth` ou clique em **Revalidar & Propagar agora** |
 | Economia abaixo de `6/6` | Regras, skills ou MCP/binários ainda não propagados para algum CLI | Abra **Customizações** e clique em **Revalidar & Propagar Stack** (auto-instala binários ausentes e propaga tudo) |
+| Modelo padrão marcado como **indisponível** | O catálogo do provedor mudou | Abra **Configurações** e selecione um modelo disponível ou **Automático** |

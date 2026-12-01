@@ -596,6 +596,12 @@ class ChatService:
         default_model, default_effort = adapter.resolve_profile(default_mode, default_role)
         resolved_model = model or default_model
         resolved_effort = effort or default_effort
+        if not model and not orchestrator_enabled:
+            preferred_model = self.store.get_app_settings()["chat_default_models"].get(provider)
+            if preferred_model:
+                preferred = adapter.resolve_chat_default_model(preferred_model, effort)
+                if preferred:
+                    resolved_model, resolved_effort = preferred
 
         resolved_branch = branch_name
         if kind == "project_branch" and project_dir and not resolved_branch:

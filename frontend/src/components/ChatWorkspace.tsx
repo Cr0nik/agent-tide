@@ -66,7 +66,7 @@ interface ChatWorkspaceProps {
   onStopChat: () => Promise<void>;
   onEnsureThread?: () => Promise<string | null>;
   onRefreshAfterVoiceTurn: () => Promise<void>;
-  onUpdateAppSettings: (patch: Partial<AppUserSettings>) => Promise<void>;
+  onUpdateAppSettings: (patch: Partial<AppUserSettings>) => Promise<boolean>;
   onUpdateThread: (patch: {
     kind?: "normal" | "project_branch";
     project_dir?: string;
@@ -125,9 +125,7 @@ const markdownComponents: Components = {
 };
 const tokenNumber = new Intl.NumberFormat("pt-BR");
 const secondNumber = new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-const costNumber = new Intl.NumberFormat("pt-BR", {
-  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
-});
+const CHAT_ORB_SIZE = 38;
 
 function formatResponseDuration(durationMs: number): string {
   const seconds = durationMs / 1000;
@@ -147,16 +145,11 @@ function responseMetrics(metadata: ChatMessage["metadata"]): string[] {
     ? metadata.usage as Record<string, unknown>
     : undefined;
   const tokens = usage?.total_tokens;
-  const cost = usage?.total_cost_usd;
   const hasTokens = typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0;
-  const hasCost = typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
   if (hasTokens || metadata.dry_run === true) {
     metrics.push(`${tokenNumber.format(hasTokens ? tokens : 0)} tokens`);
-  }
-  if (hasCost) {
-    metrics.push(`Custo estimado: ${cost > 0 && cost < 0.000001 ? `< ${costNumber.format(0.000001)}` : costNumber.format(cost)}`);
-  } else if (metadata.dry_run !== true && (metrics.length || usage)) {
-    metrics.push(hasTokens ? "Custo indisponível" : "Consumo indisponível");
+  } else if (metrics.length || usage) {
+    metrics.push("Tokens indisponíveis");
   }
   return metrics;
 }
@@ -276,8 +269,8 @@ const ChatMessageItem = memo(function ChatMessageItem({
       }`}
     >
       {!isUser && (
-        <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-tide-ready/30 bg-tide-action/10 shadow-[0_0_14px_rgba(94,234,212,0.22)]">
-          <span className="h-2.5 w-2.5 rounded-full bg-tide-ready shadow-[0_0_8px_#5EEAD4]" />
+        <div className="shrink-0" aria-hidden="true">
+          <JarvisOrbCanvas state="idle" size={CHAT_ORB_SIZE} staticFrame />
         </div>
       )}
 
@@ -1137,11 +1130,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                     className="flex items-start gap-3.5"
                     aria-live="polite"
                   >
-                    <div className="shrink-0 -ml-0.5">
+                    <div className="shrink-0">
                       <JarvisOrbCanvas
                         state="thinking"
                         audioLevel={0.45}
-                        size={38}
+                        size={CHAT_ORB_SIZE}
                         paused={callOpen}
                       />
                     </div>
@@ -1223,6 +1216,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       <ChatComposer
         thread={thread}
         providers={providers}
+        chatDefaultModels={appSettings.chat_default_models}
         projects={projects}
         orchestratorSettings={orchestratorSettings}
         branchInfo={branchInfo}

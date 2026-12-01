@@ -46,9 +46,11 @@ Veja detalhes e prints no [Manual Completo — Cota Real das Assinaturas](docs/M
 
 ---
 
-## Perfis de Modelos & Esforço (Verificados localmente)
+## Modelos do chat e perfis do Orquestrador
 
-Todos os perfis abaixo podem ser alternados na aba **Orquestrador** (`Eco | Padrão | Máximo`) ou sobrescritos em `config/providers.local.yaml` (ignorado pelo Git):
+Em **Configurações → Chat & Editor de Prompts Longos → Modelo padrão por assinatura**, escolha um modelo para Gemini / Antigravity, Claude Code e ChatGPT / Codex. O chat usa a preferência ao iniciar uma conversa ou ao trocar de provedor. A opção **Automático** usa a seleção do Agent Tide. [Veja como configurar os modelos do chat](docs/MANUAL.md#modelo-padrão-por-assinatura).
+
+Na aba **Orquestrador**, escolha um dos perfis `Eco`, `Padrão` ou `Máximo`. Para sobrescrever os perfis localmente, use `config/providers.local.yaml`, ignorado pelo Git.
 
 | Provedor | CLI | Modo **Máximo (Power)** | Modo **Padrão** | Modo **Eco** |
 |---|---|---|---|---|
@@ -72,10 +74,10 @@ O Agent Tide **nunca** solicita ou usa API keys pagas e remove qualquer `*_API_K
 
 ## Guia das Abas (Resumo)
 
-- **[Chat & Barra Lateral](docs/MANUAL.md#2-aba-chat--barra-lateral):** conversas livres e por projeto/branch/worktree, fixar/colorir/renomear/reordenar conversas, troca inline de provedor/modelo/esforço, switch `Plan` / `Orquestrador`, voz J.A.R.V.I.S e rodapé de **Cota Real**.
+- **Chat & Barra Lateral** reúne conversas livres e por projeto, seleção de provedor, voz J.A.R.V.I.S. e respostas em Markdown. O rodapé da resposta mostra o tempo desde o envio e os tokens reportados pelo provedor. [Controles do chat](docs/MANUAL.md#2-aba-chat--barra-lateral)
 - **[Orquestrador](docs/MANUAL.md#4-aba-orquestrador):** ordem de failover arrastável com `% livre` real, perfis `Máximo | Padrão | Eco`, Revisão Cruzada Adversarial e Dry-Run.
 - **[Customizações](docs/MANUAL.md#5-aba-customizações-skills--mcps--regras--hooks):** descoberta unificada de **Skills** (`SKILL.md`), **Servidores MCP** e **Regras & Hooks** com propagação 1-clique.
-- **[Configurações](docs/MANUAL.md#6-aba-configurações-perfil--voz-jarvis--layout):** perfil pessoal (somente SQLite local), motor de voz em 3 modos (`Zero CPU`, `CPU INT8`, `GPU CUDA`) e layout do editor.
+- **Configurações** reúne o perfil pessoal, o motor de voz, o layout do editor e o modelo padrão de chat por assinatura. As preferências ficam no SQLite local. [Opções de configuração](docs/MANUAL.md#6-aba-configurações-perfil--voz-jarvis--layout)
 
 ---
 

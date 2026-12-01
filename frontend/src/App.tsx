@@ -4,7 +4,7 @@ import { ChatWorkspace } from "./components/ChatWorkspace";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
-import { profileForMode } from "./modelOptions";
+import { preferredChatModel, profileForMode } from "./modelOptions";
 
 const CustomizationsView = lazy(() =>
   import("./components/CustomizationsView").then((m) => ({ default: m.CustomizationsView }))
@@ -53,6 +53,7 @@ const DEFAULT_APP_SETTINGS: AppUserSettings = {
   chat_width: "wide",
   composer_height: 116,
   default_dry_run: false,
+  chat_default_models: {},
 };
 
 export const DRAFT_CHAT_ID = "__draft__";
@@ -65,6 +66,23 @@ function isVisibleThread(t: ChatThread): boolean {
   );
 }
 
+function draftModelChoice(
+  provider: ProviderInfo | undefined,
+  kind: ChatThread["kind"],
+  settings: OrchestratorSettings,
+  preferredId?: string,
+) {
+  const preferred = preferredChatModel(provider, preferredId);
+  if (preferred) return preferred;
+  const mode = kind === "project_branch" ? settings.mode : "eco";
+  const role = kind === "project_branch" ? "planner" : "executor";
+  const profile = provider && profileForMode(provider, mode, settings.model_profiles)[role];
+  return {
+    model: profile?.model || provider?.available_models?.[0]?.id || provider?.models.planner || "",
+    effort: profile?.effort || "medium",
+  };
+}
+
 function buildDraftSnapshot(opts: {
   kind: "normal" | "project_branch";
   projectDir?: string;
@@ -75,10 +93,7 @@ function buildDraftSnapshot(opts: {
 }): ChatSnapshot {
   const firstProv = opts.providers[0];
   const providerId = firstProv?.provider ?? "gemini";
-  const mode = opts.kind === "project_branch" ? opts.settings.mode : "eco";
-  const role = opts.kind === "project_branch" ? "planner" : "executor";
-  const prof = firstProv ? profileForMode(firstProv, mode, opts.settings.model_profiles)?.[role] : undefined;
-  const fallbackModel = firstProv?.available_models?.[0]?.id ?? firstProv?.models?.planner ?? "";
+  const choice = draftModelChoice(firstProv, opts.kind, opts.settings, opts.appSettings.chat_default_models[providerId]);
   const now = new Date().toISOString();
   return {
     thread: {
@@ -89,8 +104,7 @@ function buildDraftSnapshot(opts: {
       branch_name: opts.branchName ?? "",
       worktree_path: "",
       provider: providerId,
-      model: prof?.model || fallbackModel,
-      effort: prof?.effort || "medium",
+      ...choice,
       service_tier: "",
       dry_run: opts.appSettings.default_dry_run,
       plan_mode: false,
@@ -561,14 +575,33 @@ export default function App() {
 
   // ---- User Profile & App Settings ----
   const handleSaveAppSettings = useCallback(async (patch: Partial<AppUserSettings>) => {
-    setAppSettings((prev) => ({ ...prev, ...patch }));
+    const previousDefaults = appSettingsRef.current.chat_default_models;
+    if (!patch.chat_default_models) setAppSettings((prev) => ({ ...prev, ...patch }));
     try {
       const saved = await api.updateAppSettings(patch);
       setAppSettings({ ...DEFAULT_APP_SETTINGS, ...saved });
+      if (patch.chat_default_models) {
+        const currentProviders = providersRef.current;
+        const currentSettings = settingsRef.current;
+        setActiveChat((current) => {
+          if (!current || current.thread.id !== DRAFT_CHAT_ID) return current;
+          const { provider, kind, model, effort } = current.thread;
+          const previousId = previousDefaults[provider];
+          const nextId = saved.chat_default_models?.[provider];
+          if (previousId === nextId) return current;
+          const providerInfo = currentProviders.find((item) => item.provider === provider);
+          const previous = draftModelChoice(providerInfo, kind, currentSettings, previousId);
+          if (model !== previous.model || effort !== previous.effort) return current;
+          const choice = draftModelChoice(providerInfo, kind, currentSettings, nextId);
+          return { ...current, thread: { ...current.thread, ...choice, service_tier: "" } };
+        });
+      }
+      return true;
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : "Erro ao salvar configurações."
       );
+      return false;
     }
   }, []);
 
@@ -1201,6 +1234,7 @@ export default function App() {
           {activeView === "settings" && (
             <SettingsView
               settings={appSettings}
+              providers={providers}
               onSaveSettings={handleSaveAppSettings}
             />
           )}

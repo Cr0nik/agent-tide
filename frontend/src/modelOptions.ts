@@ -44,6 +44,13 @@ export function modelChoice(option: ModelOption, effort: string) {
   return { model: option.effort_models?.[effort] ?? option.id, effort };
 }
 
+export function preferredChatModel(provider: ProviderInfo | undefined, modelId?: string) {
+  if (!provider || !modelId) return undefined;
+  const option = findModel(provider.available_models ?? [], modelId);
+  if (!option) return undefined;
+  return modelChoice(option, selectedEffort(reasoningOptions(provider, option), option, "", modelId));
+}
+
 export function profileForMode(provider: ProviderInfo, mode: ExecutionMode, profiles: ModelProfiles) {
   return { ...provider.profiles?.[mode], ...profiles[provider.provider]?.[mode] };
 }

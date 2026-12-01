@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -161,6 +161,10 @@ class VoiceWarmupRequest(BaseModel):
     project_name: str = Field(default="")
 
 
+ProviderId = Literal["gemini", "claude", "codex"]
+ModelId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-\[\]]*$")]
+
+
 class AppSettingsUpdateRequest(BaseModel):
     user_name: str | None = None
     user_role: str | None = None
@@ -173,10 +177,11 @@ class AppSettingsUpdateRequest(BaseModel):
     chat_width: str | None = Field(default=None, pattern="^(comfortable|wide|full)$")
     composer_height: int | None = Field(default=None, ge=84, le=600)
     default_dry_run: bool | None = None
+    chat_default_models: dict[ProviderId, ModelId] | None = None
 
 
 class ModelProfileChoice(BaseModel):
-    model: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@+\-\[\]]*$")
+    model: ModelId
     effort: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]*$")
 
 
@@ -186,7 +191,7 @@ class OrchestratorSettingsRequest(BaseModel):
     dry_run: bool | None = None
     default_project_dir: str | None = None
     model_profiles: dict[
-        Literal["gemini", "claude", "codex"],
+        ProviderId,
         dict[Literal["eco", "standard", "power"], dict[Literal["planner", "executor", "escalation"], ModelProfileChoice]],
     ] | None = None
 

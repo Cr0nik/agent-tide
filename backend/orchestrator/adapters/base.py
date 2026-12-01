@@ -4,7 +4,6 @@ profile/effort support, rate-limit detection, stdout compression, and economy pr
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import subprocess
@@ -208,7 +207,7 @@ class AdapterResult:
     critiques: list[dict[str, str]] = field(default_factory=list)
     files_changed: list[str] = field(default_factory=list)
     dirty_partial_file: str | None = None
-    usage: dict[str, int | float] = field(default_factory=dict)
+    usage: dict[str, int] = field(default_factory=dict)
     session_id: str = ""
     denied_actions: list[str] = field(default_factory=list)
     cancelled: bool = False
@@ -240,6 +239,13 @@ class BaseCLIAdapter(ABC):
             fallback = default if default in levels else next(iter(levels), "")
             effort = next((level for level, variant in variants.items() if variant == model), fallback)
         return variants.get(effort, model), effort
+
+    def resolve_chat_default_model(self, model: str, effort: str) -> tuple[str, str] | None:
+        catalog = self._model_catalog or self._configured_models(None)
+        option = catalog.get(model)
+        if option is None:
+            return None
+        return self.resolve_model_choice(model, effort or option.get("default_effort", ""))
 
     def get_model(self, tier: str) -> str:
         models = self.config.get("models") or {}
@@ -329,8 +335,8 @@ class BaseCLIAdapter(ABC):
                     return str(sid)
         return ""
 
-    def extract_usage(self, stdout: str) -> dict[str, int | float]:
-        """Read token counts and the CLI's estimated cost when available."""
+    def extract_usage(self, stdout: str) -> dict[str, int]:
+        """Read token counts from the CLI's JSON output."""
         raw = (stdout or "").strip()
         if not raw:
             return {}
@@ -344,7 +350,6 @@ class BaseCLIAdapter(ABC):
                 continue
             if not isinstance(data, dict):
                 continue
-            usage: dict[str, int | float] = {}
             tokens = data.get("usage")
             if isinstance(tokens, dict):
                 counts = {key: value for key, value in tokens.items() if type(value) is int and value >= 0}
@@ -357,17 +362,12 @@ class BaseCLIAdapter(ABC):
                     inp += cache + counts.get("cache_creation_input_tokens", 0)
                 total = counts.get("total_tokens", inp + out)
                 if total > 0:
-                    usage.update({
+                    return {
                         "input_tokens": inp,
                         "output_tokens": out,
                         "cache_read_tokens": cache,
                         "total_tokens": total,
-                    })
-            cost = data.get("total_cost_usd")
-            if type(cost) in (int, float) and cost >= 0 and math.isfinite(cost):
-                usage["total_cost_usd"] = cost
-            if usage:
-                return usage
+                    }
         return {}
 
     def economy_checklist(self) -> dict[str, str]:

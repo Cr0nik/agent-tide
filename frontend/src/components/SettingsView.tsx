@@ -13,7 +13,8 @@ import {
   Volume2,
   Zap,
 } from "lucide-react";
-import type { AppUserSettings, ChatWidthMode, VoiceEngineMode } from "../types";
+import type { AppUserSettings, ChatWidthMode, ProviderInfo, VoiceEngineMode } from "../types";
+import { findModel } from "../modelOptions";
 import {
   DEFAULT_VOICE_PRESETS,
   buildGreetingPreview,
@@ -28,7 +29,8 @@ import { ToggleSwitch } from "./ui/ToggleSwitch";
 
 interface SettingsViewProps {
   settings: AppUserSettings;
-  onSaveSettings: (patch: Partial<AppUserSettings>) => Promise<void>;
+  providers: ProviderInfo[];
+  onSaveSettings: (patch: Partial<AppUserSettings>) => Promise<boolean>;
 }
 
 const WIDTH_OPTIONS: Array<{
@@ -48,7 +50,7 @@ const COMPOSER_PRESETS = [
   { label: "Gigante", height: 320 },
 ];
 
-export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
+export function SettingsView({ settings, providers, onSaveSettings }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppUserSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
@@ -78,7 +80,7 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
     setSaving(true);
     setSavedToast(false);
     try {
-      await onSaveSettings(draft);
+      if (!(await onSaveSettings(draft))) return;
       if (draft.voice_engine_mode === "cpu" || draft.voice_engine_mode === "gpu") {
         void warmupVoice(draft.voice_engine_mode, draft.voice_preset_id).catch(() => {});
       }
@@ -417,8 +419,44 @@ export function SettingsView({ settings, onSaveSettings }: SettingsViewProps) {
                   Chat & Editor de Prompts Longos
                 </h2>
                 <p className="text-[11px] text-slate-400">
-                  Ajuste a largura da conversa e a altura inicial do campo de escrita (você também pode puxar a borda superior do chat para cima a qualquer momento).
+                  Escolha os modelos padrão e ajuste a largura da conversa e a altura do campo de escrita.
                 </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-xs font-medium text-slate-300">Modelo padrão por assinatura</h3>
+              <div className="grid gap-3 sm:grid-cols-3">
+                {providers.map((provider) => {
+                  const options = provider.available_models ?? [];
+                  const savedId = draft.chat_default_models[provider.provider] ?? "";
+                  const option = findModel(options, savedId);
+                  const model = option?.id ?? savedId;
+                  return (
+                    <label key={provider.provider} className="min-w-0 space-y-1.5 text-xs text-slate-400">
+                      <span className="block">{provider.display_name}</span>
+                      <select
+                        value={model}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDraft((previous) => {
+                            const defaults = { ...previous.chat_default_models };
+                            if (value) defaults[provider.provider] = value;
+                            else delete defaults[provider.provider];
+                            return { ...previous, chat_default_models: defaults };
+                          });
+                        }}
+                        className="w-full rounded-xl border border-tide-light/15 bg-abyss px-3 py-2 text-sm text-slate-100 focus:border-tide-light/45 focus:outline-none"
+                      >
+                        <option value="">Automático</option>
+                        {model && !option && (
+                          <option value={model}>{model} (indisponível)</option>
+                        )}
+                        {options.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
+                      </select>
+                    </label>
+                  );
+                })}
               </div>
             </div>
 

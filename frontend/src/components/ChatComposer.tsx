@@ -38,7 +38,7 @@ import type {
   ProviderInfo,
   RunStatus,
 } from "../types";
-import { ORCHESTRATOR_MODE_LABELS, effortLabel, findModel, modelChoice, reasoningOptions, selectedEffort } from "../modelOptions";
+import { ORCHESTRATOR_MODE_LABELS, effortLabel, findModel, modelChoice, preferredChatModel, reasoningOptions, selectedEffort } from "../modelOptions";
 import { BranchPickerPopover } from "./BranchPickerPopover";
 import { ReasoningSlider } from "./ui/ReasoningSlider";
 import { ToggleSwitch } from "./ui/ToggleSwitch";
@@ -49,6 +49,7 @@ export type ChatWorkflowMode = "chat" | "plan" | "orchestrator";
 interface ChatComposerProps {
   thread: ChatThread;
   providers: ProviderInfo[];
+  chatDefaultModels: Record<string, string>;
   projects: ProjectItem[];
   orchestratorSettings: OrchestratorSettings;
   branchInfo: BranchInfo | null;
@@ -202,6 +203,7 @@ function cleanModelDisplayName(label: string): string {
 export const ChatComposer = memo(function ChatComposer({
   thread,
   providers,
+  chatDefaultModels,
   projects,
   orchestratorSettings,
   branchInfo,
@@ -307,11 +309,12 @@ export const ChatComposer = memo(function ChatComposer({
   const handleProviderSelect = async (nextProvId: string) => {
     if (nextProvId === thread.provider) return;
     const prov = providers.find((p) => p.provider === nextProvId);
+    const preferred = preferredChatModel(prov, chatDefaultModels[nextProvId]);
     const firstModel = prov?.available_models?.[0];
     await onUpdateThread({
       provider: nextProvId,
-      model: firstModel?.id ?? prov?.models.planner ?? "",
-      effort: firstModel ? selectedEffort(reasoningOptions(prov, firstModel), firstModel) : "xhigh",
+      model: preferred?.model ?? firstModel?.id ?? prov?.models.planner ?? "",
+      effort: preferred?.effort ?? (firstModel ? selectedEffort(reasoningOptions(prov, firstModel), firstModel) : "xhigh"),
       service_tier: "",
     });
   };

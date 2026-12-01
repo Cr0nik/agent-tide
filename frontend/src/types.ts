@@ -403,6 +403,7 @@ export interface AppUserSettings {
   chat_width: ChatWidthMode;
   composer_height: number;
   default_dry_run: boolean;
+  chat_default_models: Record<string, string>;
 }
 
 export interface CustomizationsOverview {
