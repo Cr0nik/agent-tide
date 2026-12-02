@@ -757,3 +757,143 @@ def test_dry_run_sync_retired_profile_fallback_and_title_truncation(tmp_path: Pa
     assert not title.endswith("[NÃ")
     assert "pontos…" in title
     assert _derive_chat_title("Curto", []) == "Curto"
+
+
+def test_sanitize_assistant_output_strips_openai_pua_and_citations(tmp_path: Path) -> None:
+    from backend.orchestrator.adapters.base import sanitize_assistant_output
+    from backend.orchestrator.voice import clean_text_for_speech
+
+    raw_weather = (
+        "Hoje, em \ue200entity\ue202[\"location\",\"Belo Horizonte\",\"city\"]\ue201, "
+        "está **22 °C**. Há **alerta amarelo** e granizo. \ue200cite\ue202turn0forecast0\ue201"
+    )
+    cleaned = sanitize_assistant_output(raw_weather)
+    assert cleaned == "Hoje, em Belo Horizonte, está **22 °C**. Há **alerta amarelo** e granizo."
+    assert "\ue200" not in cleaned and "\ue201" not in cleaned and "turn0forecast0" not in cleaned
+
+    # Mid-sentence cite + bracket citation + ANSI escape
+    mid = "\x1b[32mResumo\x1b[0m \ue200cite\ue202turn0search0\ue202turn0search1\ue201 final【4:0†source】."
+    assert sanitize_assistant_output(mid) == "Resumo final."
+
+    # Codex parse_output automatically sanitizes JSONL agent_message
+    store = StateStore(db_path=tmp_path / "pua_codex.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+    codex_jsonl = json.dumps({
+        "type": "item.completed",
+        "item": {"type": "agent_message", "text": raw_weather},
+    })
+    assert engine.adapters["codex"].parse_output(codex_jsonl, "") == cleaned
+
+    # TTS speech cleaner also strips historical PUA tokens
+    spoken = clean_text_for_speech(raw_weather)
+    assert "turn0forecast0" not in spoken
+    assert "cite" not in spoken.lower()
+    assert "Belo Horizonte" in spoken
+
+
+def test_agy_usage_includes_cache_and_computes_per_turn_delta(tmp_path: Path, monkeypatch) -> None:
+    from backend.orchestrator.adapters.base import AdapterResult
+
+    store = StateStore(db_path=tmp_path / "agy_usage.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    # 1. `agy` result.usage reports uncached input + separate cache_read_tokens -> total includes cache
+    agy_stdout = json.dumps({
+        "event": "result",
+        "result": {
+            "response": "OK",
+            "usage": {"input_tokens": 500, "output_tokens": 100, "cache_read_tokens": 2000},
+        },
+    })
+    assert engine.adapters["gemini"].extract_usage(agy_stdout) == {
+        "input_tokens": 2500,
+        "output_tokens": 100,
+        "cache_read_tokens": 2000,
+        "total_tokens": 2600,
+    }
+
+    # 2. Resumed `agy` conversation subtracts previous cumulative snapshot for per-turn usage
+    calls = [
+        AdapterResult(
+            ok=True,
+            provider="gemini",
+            model="gemini-4-neon-xhigh",
+            effort="xhigh",
+            output_text="Primeiro turno",
+            session_id="11111111-1111-1111-1111-111111111111",
+            usage={"input_tokens": 2500, "output_tokens": 100, "cache_read_tokens": 2000, "total_tokens": 2600},
+        ),
+        AdapterResult(
+            ok=True,
+            provider="gemini",
+            model="gemini-4-neon-xhigh",
+            effort="xhigh",
+            output_text="Segundo turno curto",
+            session_id="11111111-1111-1111-1111-111111111111",
+            usage={"input_tokens": 3100, "output_tokens": 140, "cache_read_tokens": 2500, "total_tokens": 3240},
+        ),
+    ]
+    monkeypatch.setattr(engine, "_is_provider_usable", lambda provider, dry_run=False: True)
+    monkeypatch.setattr(engine.adapters["gemini"], "invoke", lambda **kwargs: calls.pop(0))
+
+    tid = client.post("/api/chats", json={"provider": "gemini", "dry_run": False}).json()["thread"]["id"]
+    t1 = client.post(f"/api/chats/{tid}/messages", json={"content": "oi 1"}).json()
+    assert t1["messages"][-1]["metadata"]["usage"] == {
+        "input_tokens": 2500,
+        "output_tokens": 100,
+        "cache_read_tokens": 2000,
+        "total_tokens": 2600,
+    }
+
+    t2 = client.post(f"/api/chats/{tid}/messages", json={"content": "oi 2"}).json()
+    assert t2["messages"][-1]["metadata"]["usage"] == {
+        "input_tokens": 600,
+        "output_tokens": 40,
+        "cache_read_tokens": 500,
+        "total_tokens": 640,
+    }
+
+
+def test_artifact_image_inline_csp_and_attachment_download(tmp_path: Path) -> None:
+    from backend.orchestrator.artifacts import collect_outputs, output_folder
+
+    store = StateStore(db_path=tmp_path / "artifacts_dl.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    tid = client.post("/api/chats", json={"provider": "codex", "dry_run": True}).json()["thread"]["id"]
+    mid = "msg-img-qa-1"
+    folder = output_folder(store.db_path, tid, mid)
+    folder.mkdir(parents=True, exist_ok=True)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00"
+        b"\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    (folder / "previsao-bh-hoje.png").write_bytes(png_bytes)
+    (folder / "relatorio.html").write_text("<h1>OK</h1>", encoding="utf-8")
+
+    _, meta = collect_outputs(folder, "Pronto.", browser=False)
+    store.add_chat_message(thread_id=tid, role="assistant", content="Pronto.", metadata=meta, message_id=mid)
+
+    # Raster image inline: CSP allows 'self' (Firefox ImageDocument works) and no sandbox block
+    res_inline = client.get(f"/api/chats/{tid}/artifacts/{mid}/previsao-bh-hoje.png")
+    assert res_inline.status_code == 200
+    assert res_inline.content == png_bytes
+    assert "inline" in res_inline.headers["content-disposition"]
+    assert "img-src 'self' data:" in res_inline.headers["content-security-policy"]
+    assert "sandbox" not in res_inline.headers["content-security-policy"]
+
+    # Raster image with ?download=1: triggers direct attachment download
+    res_dl = client.get(f"/api/chats/{tid}/artifacts/{mid}/previsao-bh-hoje.png?download=1")
+    assert res_dl.status_code == 200
+    assert "attachment" in res_dl.headers["content-disposition"]
+    assert "previsao-bh-hoje.png" in res_dl.headers["content-disposition"]
+
+    # HTML artifact keeps strict sandbox CSP
+    res_html = client.get(f"/api/chats/{tid}/artifacts/{mid}/relatorio.html")
+    assert res_html.status_code == 200
+    assert "sandbox allow-scripts" in res_html.headers["content-security-policy"]

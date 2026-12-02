@@ -605,8 +605,15 @@ class ChatService:
                     )
                     original = last
                     last = invoke_cli(guidance if original.session_id else guidance + prompt, original.session_id)
-                    for key, count in original.usage.items():
-                        last.usage[key] = last.usage.get(key, 0) + count
+                    is_cumulative_retry = bool(
+                        original.session_id
+                        and last.session_id == original.session_id
+                        and original.usage
+                        and all(last.usage.get(k, 0) >= count for k, count in original.usage.items())
+                    )
+                    if not is_cumulative_retry:
+                        for key, count in original.usage.items():
+                            last.usage[key] = last.usage.get(key, 0) + count
                     if last.ok and not last.output_text.strip():
                         last.ok = False
                         last.error_summary = (
@@ -1308,7 +1315,46 @@ class ChatService:
                                 reply_text += " Ações bloqueadas: " + ", ".join(res.denied_actions) + "."
                             reply_meta["error"] = True
                 if res.usage:
-                    reply_meta["usage"] = res.usage
+                    turn_usage = dict(res.usage)
+                    if use_provider == "gemini" and res.session_id:
+                        reply_meta["session_id"] = res.session_id
+                        reply_meta["session_usage"] = dict(res.usage)
+                        # `agy --conversation` reports cumulative session totals; subtract prior snapshot on same session.
+                        prev_snap: dict[str, Any] | None = None
+                        for prev in reversed(existing_msgs):
+                            if prev.get("role") != "assistant" or prev.get("provider") != "gemini":
+                                continue
+                            pm = prev.get("metadata") or {}
+                            if pm.get("session_id") == res.session_id and isinstance(pm.get("session_usage"), dict):
+                                prev_snap = pm["session_usage"]
+                                break
+                            if (
+                                not pm.get("session_id")
+                                and thread.get("cli_session_id") == res.session_id
+                                and isinstance(pm.get("usage"), dict)
+                            ):
+                                prev_snap = pm["usage"]
+                                break
+                        if prev_snap:
+                            # Normalize historical agy snapshot where cache_read_tokens was excluded from input_tokens
+                            p_in = int(prev_snap.get("input_tokens") or 0)
+                            p_out = int(prev_snap.get("output_tokens") or 0)
+                            p_cache = int(prev_snap.get("cache_read_tokens") or 0)
+                            p_tot = int(prev_snap.get("total_tokens") or 0)
+                            if p_cache > p_in:
+                                p_in += p_cache
+                                p_tot = max(p_tot, p_in + p_out)
+                            prev_norm = {
+                                "input_tokens": p_in,
+                                "output_tokens": p_out,
+                                "cache_read_tokens": p_cache,
+                                "total_tokens": p_tot,
+                            }
+                            if all(int(turn_usage.get(k, 0)) >= prev_norm[k] for k in prev_norm) and any(
+                                int(turn_usage.get(k, 0)) > prev_norm[k] for k in prev_norm
+                            ):
+                                turn_usage = {k: int(turn_usage.get(k, 0)) - prev_norm[k] for k in prev_norm}
+                    reply_meta["usage"] = turn_usage
                 if res.service_tier and res.service_tier != "default":
                     reply_meta["service_tier"] = res.service_tier
 

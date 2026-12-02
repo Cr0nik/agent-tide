@@ -22,7 +22,12 @@ from typing import Any, Iterator
 # Suppress noisy Windows symlink cache warning from huggingface_hub
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-from backend.orchestrator.adapters.base import _terminate_process_tree, build_sanitized_env, detect_rate_limit
+from backend.orchestrator.adapters.base import (
+    _terminate_process_tree,
+    build_sanitized_env,
+    detect_rate_limit,
+    sanitize_assistant_output,
+)
 
 # Verified via `edge_tts.list_voices()`
 VOICE_PRESETS: dict[str, dict[str, str]] = {
@@ -95,7 +100,8 @@ def clean_text_for_speech(
 ) -> str:
     """Strip markdown/code and convert dotted `J.A.R.V.I.S` to smooth phonetic form (e.g. `Javis`)."""
     spoken_name = (pronunciation or "Javis").strip() or "Javis"
-    cleaned = CODE_BLOCK_RE.sub(" detalhes de código na tela ", text or "")
+    cleaned = sanitize_assistant_output(text or "")
+    cleaned = CODE_BLOCK_RE.sub(" detalhes de código na tela ", cleaned)
     cleaned = LINK_RE.sub(r"\1", cleaned)
     cleaned = INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = MD_TOKENS_RE.sub(" ", cleaned)
@@ -587,11 +593,19 @@ def stream_agy_voice_turn(
                         yield {"type": "delta", "text": delta}
                     if isinstance(su.get("usage"), dict):
                         u = su["usage"]
+                        u_in = int(u.get("input_tokens") or 0)
+                        u_out = int(u.get("output_tokens") or 0)
+                        u_cache = int(u.get("cache_read_tokens") or 0)
+                        u_write = int(u.get("cache_write_tokens") or u.get("cache_creation_tokens") or 0)
+                        u_total = int(u.get("total_tokens") or 0)
+                        if u_total == 0:
+                            u_in += u_cache + u_write
+                            u_total = u_in + u_out
                         usage = {
-                            "input_tokens": int(u.get("input_tokens") or 0),
-                            "output_tokens": int(u.get("output_tokens") or 0),
-                            "cache_read_tokens": int(u.get("cache_read_tokens") or 0),
-                            "total_tokens": int(u.get("total_tokens") or 0),
+                            "input_tokens": u_in,
+                            "output_tokens": u_out,
+                            "cache_read_tokens": u_cache,
+                            "total_tokens": u_total,
                         }
             elif etype == "result":
                 res = evt.get("result") or {}
@@ -603,11 +617,19 @@ def stream_agy_voice_turn(
                     final_response = str(res["response"]).strip()
                 if isinstance(res.get("usage"), dict):
                     u = res["usage"]
+                    u_in = int(u.get("input_tokens") or 0)
+                    u_out = int(u.get("output_tokens") or 0)
+                    u_cache = int(u.get("cache_read_tokens") or 0)
+                    u_write = int(u.get("cache_write_tokens") or u.get("cache_creation_tokens") or 0)
+                    u_total = int(u.get("total_tokens") or 0)
+                    if u_total == 0:
+                        u_in += u_cache + u_write
+                        u_total = u_in + u_out
                     usage = {
-                        "input_tokens": int(u.get("input_tokens") or 0),
-                        "output_tokens": int(u.get("output_tokens") or 0),
-                        "cache_read_tokens": int(u.get("cache_read_tokens") or 0),
-                        "total_tokens": int(u.get("total_tokens") or 0),
+                        "input_tokens": u_in,
+                        "output_tokens": u_out,
+                        "cache_read_tokens": u_cache,
+                        "total_tokens": u_total,
                     }
             elif etype == "error" or evt.get("type") == "error":
                 errors.append(line)

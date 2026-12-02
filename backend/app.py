@@ -396,7 +396,11 @@ def create_app(
         return {"attachments": saved}
 
     @app.get("/api/chats/{thread_id}/attachments/{attachment_id}")
-    def get_chat_attachment_file(thread_id: str, attachment_id: str) -> FileResponse:
+    def get_chat_attachment_file(
+        thread_id: str,
+        attachment_id: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
         resolved = chats.resolve_attachment_file(thread_id, attachment_id)
         if not resolved:
             raise HTTPException(status_code=404, detail="Anexo não encontrado.")
@@ -405,13 +409,22 @@ def create_app(
             path=str(file_path),
             media_type=mime_type,
             filename=original_name,
+            content_disposition_type="attachment" if download else "inline",
+            headers={"X-Content-Type-Options": "nosniff"},
         )
 
     @app.get("/api/chats/{thread_id}/artifacts/{message_id}/{name}")
-    def open_artifact(thread_id: str, message_id: str, name: str) -> FileResponse:
+    def open_artifact(
+        thread_id: str,
+        message_id: str,
+        name: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
         with state_store.connect() as conn:
-            row = conn.execute("SELECT metadata FROM chat_messages WHERE thread_id=? AND id=? AND role='assistant'",
-                               (thread_id, message_id)).fetchone()
+            row = conn.execute(
+                "SELECT metadata FROM chat_messages WHERE thread_id=? AND id=? AND role='assistant'",
+                (thread_id, message_id),
+            ).fetchone()
         artifacts = json.loads(row["metadata"]).get("artifacts", []) if row else []
         artifact = next((item for item in artifacts if item["name"] == name), None)
         if not artifact:
@@ -419,9 +432,20 @@ def create_app(
         path = published_file(output_folder(state_store.db_path, thread_id, message_id), name)
         if path is None:
             raise HTTPException(status_code=404, detail="Artefato não encontrado.")
-        return FileResponse(path, media_type=artifact["mime_type"], filename=name, content_disposition_type="inline",
-                            headers={"Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
-                                     "X-Content-Type-Options": "nosniff"})
+        mime = str(artifact.get("mime_type") or "application/octet-stream")
+        is_raster_image = mime.startswith("image/") and mime != "image/svg+xml"
+        csp = (
+            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+            if is_raster_image
+            else "sandbox allow-scripts; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+        )
+        return FileResponse(
+            path,
+            media_type=mime,
+            filename=name,
+            content_disposition_type="attachment" if download else "inline",
+            headers={"Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff"},
+        )
 
     @app.delete("/api/chats/{thread_id}/attachments/{attachment_id}")
     def delete_chat_attachment_file(thread_id: str, attachment_id: str) -> dict[str, Any]:

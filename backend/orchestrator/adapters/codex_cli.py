@@ -15,6 +15,7 @@ from backend.orchestrator.adapters.base import (
     BaseCLIAdapter,
     build_sanitized_env,
     compress_stdout,
+    sanitize_assistant_output,
 )
 from backend.orchestrator.adapters.codex_rpc import codex_rpc
 from backend.paths import get_user_home
@@ -220,7 +221,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
                         last_msg = str(text)
             except Exception:
                 continue
-        return last_msg if recognized_stream else last_msg or stdout.strip() or stderr.strip()
+        raw = last_msg if recognized_stream else last_msg or stdout.strip() or stderr.strip()
+        return sanitize_assistant_output(raw)
 
     def extract_progress_event(self, line: str) -> str:
         s = line.strip()

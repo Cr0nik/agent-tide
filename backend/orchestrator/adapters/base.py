@@ -131,6 +131,53 @@ def detect_rate_limit(stdout: str, stderr: str, exit_code: int) -> tuple[bool, s
     return False, ""
 
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+OPENAI_PUA_BLOCK_RE = re.compile(r"([ \t]*)\ue200([^\ue201]*)\ue201([ \t]*)")
+OPENAI_BRACKET_CITE_RE = re.compile(r"([ \t]*)【\d+(?::\d+)?†[^】]+】([ \t]*)")
+OPENAI_PUA_STRAY_RE = re.compile(r"[\ue200-\ue20f]+")
+
+
+def sanitize_assistant_output(text: str) -> str:
+    """Strip CLI ANSI escapes and OpenAI/Codex internal PUA citation/entity markers."""
+    if not text:
+        return text
+
+    cleaned = ANSI_ESCAPE_RE.sub("", text)
+    had_marker = bool(OPENAI_PUA_BLOCK_RE.search(cleaned) or OPENAI_BRACKET_CITE_RE.search(cleaned) or OPENAI_PUA_STRAY_RE.search(cleaned))
+    if not had_marker:
+        return cleaned
+
+    def _replace_pua(match: re.Match[str]) -> str:
+        lead, body, trail = match.group(1), match.group(2), match.group(3)
+        if body.startswith("entity\ue202"):
+            payload = body[len("entity\ue202") :]
+            display = ""
+            if payload.startswith("["):
+                try:
+                    parsed = json.loads(payload)
+                    if isinstance(parsed, list) and len(parsed) >= 2 and isinstance(parsed[1], str):
+                        display = parsed[1]
+                except Exception:
+                    display = ""
+            if not display:
+                parts = [p.strip() for p in payload.split("\ue202") if p.strip()]
+                display = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
+            return f"{lead}{display}{trail}"
+        # Metadata/citation blocks (cite, filecite, navlist, weather, image_group, etc.)
+        return " " if (lead and trail) else ""
+
+    def _replace_bracket_cite(match: re.Match[str]) -> str:
+        lead, trail = match.group(1), match.group(2)
+        return " " if (lead and trail) else ""
+
+    cleaned = OPENAI_PUA_BLOCK_RE.sub(_replace_pua, cleaned)
+    cleaned = OPENAI_BRACKET_CITE_RE.sub(_replace_bracket_cite, cleaned)
+    cleaned = OPENAI_PUA_STRAY_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]+(?=[.,;:!?](?:\s|$))", "", cleaned)
+    cleaned = re.sub(r"[ \t]+(?=\r?\n|$)", "", cleaned)
+    return cleaned
+
+
 def compress_stdout(text: str, max_chars: int = 8000) -> str:
     """Smart head+tail stdout compression when native RTK hook is absent or output is large."""
     if not text or len(text) <= max_chars:
@@ -366,6 +413,13 @@ class BaseCLIAdapter(ABC):
                     cache = counts.get("cache_read_input_tokens", cache)
                     # Claude reports uncached input, cache reads, and cache writes separately.
                     inp += cache + counts.get("cache_creation_input_tokens", 0)
+                elif (
+                    self.provider_name == "gemini"
+                    and "cache_read_tokens" in counts
+                    and "total_tokens" not in counts
+                ):
+                    # Antigravity CLI (`agy`) reports uncached input and cache reads separately.
+                    inp += cache + counts.get("cache_write_tokens", counts.get("cache_creation_tokens", 0))
                 total = counts.get("total_tokens", inp + out)
                 if total > 0:
                     return {
@@ -634,7 +688,7 @@ class BaseCLIAdapter(ABC):
             returncode = proc.returncode if proc.returncode is not None else -1
 
             if was_cancelled:
-                partial_parsed = self.parse_output(raw_out, raw_err)
+                partial_parsed = sanitize_assistant_output(self.parse_output(raw_out, raw_err))
                 return AdapterResult(
                     ok=False,
                     provider=self.provider_name,
@@ -652,7 +706,7 @@ class BaseCLIAdapter(ABC):
                 )
 
             if timeout_reason:
-                partial_parsed = self.parse_output(raw_out, raw_err)
+                partial_parsed = sanitize_assistant_output(self.parse_output(raw_out, raw_err))
                 return AdapterResult(
                     ok=False,
                     provider=self.provider_name,
@@ -670,7 +724,7 @@ class BaseCLIAdapter(ABC):
                 )
 
         rate_limited, rl_reason = detect_rate_limit(raw_out, raw_err, returncode)
-        parsed = self.parse_output(raw_out, raw_err)
+        parsed = sanitize_assistant_output(self.parse_output(raw_out, raw_err))
 
         if rate_limited:
             return AdapterResult(

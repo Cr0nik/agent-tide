@@ -1,6 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ChatResponse } from "./ChatResponse";
+import { downloadChatFile, ImageLightbox, type PreviewImage } from "./ImageLightbox";
+import { sanitizeAssistantMessage } from "../formatMessage";
 import {
   AlertCircle,
   Check,
@@ -148,6 +150,10 @@ function formatResponseDuration(durationMs: number): string {
   return `${hours ? `${hours} h ` : ""}${minutes} min ${Math.floor(seconds % 60)} s`;
 }
 
+function intCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 function responseMetrics(metadata: ChatMessage["metadata"]): string[] {
   const metrics: string[] = [];
   const durationMs = metadata.duration_ms;
@@ -157,10 +163,32 @@ function responseMetrics(metadata: ChatMessage["metadata"]): string[] {
   const usage = typeof metadata.usage === "object" && metadata.usage !== null
     ? metadata.usage as Record<string, unknown>
     : undefined;
-  const tokens = usage?.output_tokens;
-  const hasTokens = typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0;
-  if (hasTokens || metadata.dry_run === true) {
-    metrics.push(`${tokenNumber.format(hasTokens ? tokens : 0)} tokens de saída`);
+
+  let inp = intCount(usage?.input_tokens);
+  const out = intCount(usage?.output_tokens);
+  const cache = intCount(usage?.cache_read_tokens);
+  let total = intCount(usage?.total_tokens);
+
+  // Historical `agy` replies stored uncached input separately from cache_read_tokens.
+  if (inp !== undefined && cache !== undefined && cache > inp) {
+    inp += cache;
+    if (total !== undefined && out !== undefined && total < inp + out) {
+      total = inp + out;
+    }
+  }
+  if (total === undefined && (inp !== undefined || out !== undefined)) {
+    total = (inp ?? 0) + (out ?? 0);
+  }
+
+  if (total !== undefined && total > 0) {
+    const parts: string[] = [];
+    if (inp !== undefined && inp > 0) parts.push(`${tokenNumber.format(inp)} entrada`);
+    if (out !== undefined && out > 0) parts.push(`${tokenNumber.format(out)} saída`);
+    if (cache !== undefined && cache > 0) parts.push(`${tokenNumber.format(cache)} em cache`);
+    const detail = parts.length > 0 ? ` (${parts.join(" · ")})` : "";
+    metrics.push(`${tokenNumber.format(total)} tokens${detail}`);
+  } else if (metadata.dry_run === true) {
+    metrics.push("0 tokens");
   } else if (metrics.length || usage) {
     metrics.push("Tokens indisponíveis");
   }
@@ -205,6 +233,7 @@ const MessageAttachmentsView = memo(function MessageAttachmentsView({
 }: {
   attachments: ChatAttachment[];
 }) {
+  const [previewImage, setPreviewImage] = useState<PreviewImage | null>(null);
   if (attachments.length === 0) return null;
   const images = attachments.filter((a) => a.is_image);
   const files = attachments.filter((a) => !a.is_image);
@@ -213,13 +242,12 @@ const MessageAttachmentsView = memo(function MessageAttachmentsView({
       {images.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {images.map((img) => (
-            <a
+            <button
               key={img.id}
-              href={img.url}
-              target="_blank"
-              rel="noreferrer"
-              title={`${img.original_name} (${formatFileSize(img.size_bytes)}) — abrir imagem`}
-              className="group relative block overflow-hidden rounded-xl border border-tide-light/20 bg-abyss/80"
+              type="button"
+              onClick={() => setPreviewImage({ src: img.url, name: img.original_name })}
+              title={`${img.original_name} (${formatFileSize(img.size_bytes)}) — clique para visualizar ou baixar`}
+              className="group relative block cursor-zoom-in overflow-hidden rounded-xl border border-tide-light/20 bg-abyss/80 text-left transition-colors hover:border-tide-light/40"
             >
               <img
                 src={img.url}
@@ -230,31 +258,30 @@ const MessageAttachmentsView = memo(function MessageAttachmentsView({
               <span className="absolute inset-x-0 bottom-0 truncate bg-abyss/80 px-2 py-0.5 text-[10px] text-slate-200">
                 {img.original_name}
               </span>
-            </a>
+            </button>
           ))}
         </div>
       )}
       {files.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {files.map((f) => (
-            <a
+            <button
               key={f.id}
-              href={f.url}
-              target="_blank"
-              rel="noreferrer"
-              download={f.original_name}
+              type="button"
+              onClick={() => void downloadChatFile(f.url, f.original_name)}
               className="inline-flex max-w-[240px] items-center gap-1.5 rounded-xl border border-tide-light/18 bg-abyss/75 px-2.5 py-1.5 text-[11px] text-tide-glacial hover:border-tide-light/40 transition-colors"
-              title={`${f.original_name} (${formatFileSize(f.size_bytes)})`}
+              title={`${f.original_name} (${formatFileSize(f.size_bytes)}) — baixar`}
             >
               <FileText className="h-3.5 w-3.5 shrink-0 text-tide-light" />
               <span className="truncate">{f.original_name}</span>
               <span className="shrink-0 font-mono text-[9.5px] text-slate-400">
                 {formatFileSize(f.size_bytes)}
               </span>
-            </a>
+            </button>
           ))}
         </div>
       )}
+      <ImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />
     </div>
   );
 });
@@ -288,7 +315,8 @@ const ChatMessageItem = memo(function ChatMessageItem({
   const handleCopyMessage = async () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     try {
-      await navigator.clipboard.writeText(m.content);
+      const payload = m.role === "user" ? m.content : sanitizeAssistantMessage(m.content);
+      await navigator.clipboard.writeText(payload);
       setCopyState("copied");
       copyTimerRef.current = window.setTimeout(() => setCopyState("idle"), 1800);
     } catch {
@@ -337,7 +365,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
         <MessageAttachmentsView attachments={attachments} />
 
         {/* Body */}
-        {m.role === "assistant" ? (
+        {!isUser ? (
           editing && onReviewPlan && m.metadata.plan_review === "pending" ? null : (
             <>
               {displayMessage.content && <ChatResponse message={displayMessage} />}
@@ -503,7 +531,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
               </button>
               <button
                 type="button"
-                onClick={() => onSpeak(m.id, m.content)}
+                onClick={() => onSpeak(m.id, sanitizeAssistantMessage(m.content))}
                 className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
                   isSpeaking
                     ? "border-tide-ready/30 bg-tide-ready/12 text-tide-ready"
