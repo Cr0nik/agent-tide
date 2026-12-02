@@ -561,16 +561,33 @@ class ChatService:
                         }
                     )
 
-                last = adapter.invoke(
-                    stage=stage, prompt=prompt, model_tier="planner" if stage == "plan" else "executor_eco",
-                    project_dir=work_dir, run_id=thread["id"], db_path=self.store.db_path,
-                    model_override=model, effort_override=effort, session_id=session_id, service_tier=tier,
-                    timeout=None,
-                    inactivity_timeout=None,
-                    cancel_event=cancel_event,
-                    on_stdout_line=_on_chat_line,
-                    **attempt_options,
-                )
+                def invoke_cli(turn_prompt: str, conversation: str) -> AdapterResult:
+                    return adapter.invoke(
+                        stage=stage, prompt=turn_prompt, model_tier="planner" if stage == "plan" else "executor_eco",
+                        project_dir=work_dir, run_id=thread["id"], db_path=self.store.db_path,
+                        model_override=model, effort_override=effort, session_id=conversation, service_tier=tier,
+                        timeout=None, inactivity_timeout=None, cancel_event=cancel_event,
+                        on_stdout_line=_on_chat_line, **attempt_options,
+                    )
+
+                last = invoke_cli(prompt, session_id)
+                if (agy and stage == "plan" and last.ok and not last.output_text.strip()
+                        and "read_file" in last.denied_actions and not (cancel_event and cancel_event.is_set())):
+                    guidance = (
+                        "[Uma leitura foi bloqueada. Responda agora em texto com as informações disponíveis. "
+                        "Não repita a ação bloqueada nem tente contorná-la. Diferencie sugestões de fatos "
+                        "verificados. Se faltar material indispensável, peça o arquivo ou URL específico.]\n"
+                    )
+                    original = last
+                    last = invoke_cli(guidance if original.session_id else guidance + prompt, original.session_id)
+                    for key, count in original.usage.items():
+                        last.usage[key] = last.usage.get(key, 0) + count
+                    if last.ok and not last.output_text.strip():
+                        last.ok = False
+                        last.error_summary = (
+                            "A leitura de arquivo foi bloqueada e a retomada do plano não retornou texto. "
+                            "Cole na conversa o trecho que deseja analisar e reenvie o pedido."
+                        )
             self.engine.quota.invalidate(provider)
             if (last.cancelled or last.timed_out) and stage == "chat" and last.session_id:
                 self.store.update_chat_thread(
@@ -1090,7 +1107,7 @@ class ChatService:
                 allow_web_search=use_web_search,
                 allow_browser=use_browser,
                 has_attachments=bool(attachments),
-                permission_mode=use_perm,
+                permission_mode="review" if use_plan else use_perm,
             )
 
             if thread["project_dir"]:

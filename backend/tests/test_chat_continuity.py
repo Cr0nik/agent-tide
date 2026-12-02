@@ -72,6 +72,42 @@ def test_old_empty_reply_becomes_retryable(chat_env):
     assert [msg["role"] for msg in retried.json()["messages"]] == ["user", "assistant"]
 
 
+@pytest.mark.parametrize(("session", "answer"), [("sessao", "Proposta"), ("", "Proposta"), ("sessao", "")])
+def test_plan_recovers_from_denied_read_once(chat_env, monkeypatch, session, answer):
+    client, _, engine = chat_env
+    gemini = engine.adapters["gemini"]
+    invoke = Mock(side_effect=[
+        AdapterResult(True, "gemini", "model", denied_actions=["read_file"], session_id=session,
+                      usage={"output_tokens": 1513}),
+        AdapterResult(True, "gemini", "model", output_text=answer, usage={"output_tokens": 10}),
+    ])
+    monkeypatch.setattr(gemini, "invoke", invoke)
+    thread = client.post("/api/chats", json={
+        "provider": "gemini", "dry_run": False, "plan_mode": True, "permission_mode": "turbo",
+    }).json()["thread"]
+    sent = client.post(f"/api/chats/{thread['id']}/messages", json={"content": "Analise o site"})
+    assert sent.is_success, sent.text
+    assert invoke.call_count == 2
+    first, retry = [call.kwargs for call in invoke.call_args_list]
+    assert "somente leitura" in first["prompt"] and "Acesso livre" not in first["prompt"]
+    assert first["stage"] == retry["stage"] == "plan"
+    assert retry["session_id"] == session
+    assert ("Analise o site" in retry["prompt"]) == (not session)
+    command = gemini.build_command(executable="agy.exe", stage="plan", project_dir=retry["project_dir"],
+                                   model="model", session_id=session)
+    assert command[command.index("--mode") + 1] == "plan"
+    assert "--dangerously-skip-permissions" not in command
+    if session:
+        assert command[command.index("--conversation") + 1] == session
+    user, reply = sent.json()["messages"]
+    assert user["content"] == "Analise o site"
+    assert reply["metadata"]["usage"]["output_tokens"] == 1523
+    if answer:
+        assert reply["content"] == answer and not reply["metadata"].get("error")
+    else:
+        assert reply["metadata"]["error"] and "Cole na conversa" in reply["content"]
+
+
 @pytest.mark.parametrize(("kind", "plan"), [("normal", False), ("normal", True), ("project_branch", False), ("project_branch", True)])
 def test_chat_429_hands_off_context_and_reuses_next_session(chat_env, tmp_path, monkeypatch, kind, plan):
     client, store, engine = chat_env

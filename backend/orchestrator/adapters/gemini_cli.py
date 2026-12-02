@@ -205,8 +205,8 @@ class GeminiCLIAdapter(BaseCLIAdapter):
                     cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
                 elif allow_browser or allow_web_search:
                     cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
-                if session_id:
-                    cmd.extend(["--conversation", session_id])
+            if session_id and stage in {"chat", "plan"}:
+                cmd.extend(["--conversation", session_id])
             for d in dirs:
                 cmd.extend(["--add-dir", d])
             if mapped_model:
