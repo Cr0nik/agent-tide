@@ -1210,10 +1210,19 @@ class ChatService:
                     if res.timed_out and res.output_text.strip():
                         reply_meta["partial_text"] = res.output_text.strip()
                 else:
-                    reply_text = res.output_text or "(sem saída textual)"
                     reply_meta = {"dry_run": False, "exit_code": res.exit_code}
-                    reply_text, outputs = collect_outputs(folder, reply_text, use_browser, existing_msgs)
+                    reply_text, outputs = collect_outputs(folder, res.output_text, use_browser, existing_msgs)
                     reply_meta.update(outputs)
+                    if not reply_text.strip():
+                        if outputs.get("artifacts"):
+                            reply_text = "Arquivos disponíveis em anexo."
+                        elif outputs.get("open_tab"):
+                            reply_text = "Link disponível para abrir."
+                        else:
+                            reply_text = f"⚠️ {use_provider} encerrou a execução sem enviar uma resposta."
+                            if res.denied_actions:
+                                reply_text += " Ações bloqueadas: " + ", ".join(res.denied_actions) + "."
+                            reply_meta["error"] = True
                 if res.usage:
                     reply_meta["usage"] = res.usage
                 if res.service_tier and res.service_tier != "default":

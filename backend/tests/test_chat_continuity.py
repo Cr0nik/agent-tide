@@ -30,6 +30,48 @@ def limited(provider):
     return AdapterResult(False, provider, "", rate_limited=True, rate_limit_reason="HTTP 429")
 
 
+def test_gemini_recovers_streamed_answer_only_on_completed_turn(chat_env):
+    _, _, engine = chat_env
+    parse = engine.adapters["gemini"].parse_output
+    steps = [json.dumps({"event": "step_update", "step_update": {
+        "step_type": kind, "text_delta": text,
+    }}) for kind, text in [("tool", "interno"), ("agent_response", "Uma"), ("agent_response", " resposta.")]]
+    stream = "\n".join(steps)
+    assert parse(stream, "") == ""
+    for response, expected in [("", "Uma resposta."), ("Resposta final.", "Resposta final.")]:
+        result = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": response}})
+        assert parse(stream + "\n" + result, "") == expected
+
+
+def test_chat_marks_empty_success_as_error(chat_env, monkeypatch):
+    client, store, engine = chat_env
+    thread = client.post("/api/chats", json={"provider": "gemini", "dry_run": False}).json()["thread"]
+    monkeypatch.setattr(engine.adapters["gemini"], "invoke", lambda **kw: AdapterResult(
+        True, "gemini", kw["model_override"], output_text=" \n", denied_actions=["web"],
+        usage={"output_tokens": 1786},
+    ))
+    sent = client.post(f"/api/chats/{thread['id']}/messages", json={"content": "Pesquise referências"})
+    assert sent.is_success, sent.text
+    reply = store.list_chat_messages(thread["id"])[-1]
+    assert reply["metadata"]["error"] is True
+    assert reply["metadata"]["usage"]["output_tokens"] == 1786
+    assert "Ações bloqueadas: web" in reply["content"]
+
+
+def test_old_empty_reply_becomes_retryable(chat_env):
+    client, store, _ = chat_env
+    thread = client.post("/api/chats", json={"provider": "gemini", "dry_run": True}).json()["thread"]
+    store.add_chat_message(thread_id=thread["id"], role="user", content="Pesquise referências")
+    store.add_chat_message(thread_id=thread["id"], role="assistant", provider="gemini",
+                           content="(sem saída textual)", metadata={"dry_run": False, "exit_code": 0})
+    reply = client.get(f"/api/chats/{thread['id']}").json()["messages"][-1]
+    assert reply["metadata"]["error"] is True
+    assert "encerrou a execução" in reply["content"]
+    retried = client.post(f"/api/chats/{thread['id']}/messages/{reply['id']}/retry")
+    assert retried.is_success, retried.text
+    assert [msg["role"] for msg in retried.json()["messages"]] == ["user", "assistant"]
+
+
 @pytest.mark.parametrize(("kind", "plan"), [("normal", False), ("normal", True), ("project_branch", False), ("project_branch", True)])
 def test_chat_429_hands_off_context_and_reuses_next_session(chat_env, tmp_path, monkeypatch, kind, plan):
     client, store, engine = chat_env

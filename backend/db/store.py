@@ -952,6 +952,12 @@ class StateStore:
             d["metadata"] = json.loads(d["metadata"])
         except Exception:
             d["metadata"] = {}
+        # Older chats persisted the empty CLI response as a successful assistant turn.
+        if (d["role"] == "assistant" and d["content"] == "(sem saída textual)"
+                and d["metadata"].get("dry_run") is False and not d["metadata"].get("artifacts")
+                and not d["metadata"].get("open_tab")):
+            d["metadata"]["error"] = True
+            d["content"] = f"⚠️ {d['provider']} encerrou a execução sem enviar uma resposta."
         return d
 
     # ---- Persistent Local User Profile & App Settings (never committed to Git) ----

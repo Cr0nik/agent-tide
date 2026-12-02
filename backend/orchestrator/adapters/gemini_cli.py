@@ -281,7 +281,27 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         result = self._print_result(stdout)
         if result is None:
             return stdout.strip() or stderr.strip()
-        return str(result.get("response") or result.get("text") or result.get("result") or "")
+        answer = str(result.get("response") or result.get("text") or result.get("result") or "")
+        if answer.strip() or result.get("status") not in (None, "SUCCESS") or result.get("error"):
+            return answer
+        chunks = []
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") == "result" and isinstance(event.get("result"), dict):
+                return "".join(chunks)
+            if event.get("event") != "step_update":
+                continue
+            step = event.get("step_update")
+            if isinstance(step, dict) and step.get("step_type") == "agent_response":
+                delta = step.get("text_delta")
+                if isinstance(delta, str):
+                    chunks.append(delta)
+        return ""
 
     def extract_usage(self, stdout: str) -> dict[str, int]:
         result = self._print_result(stdout)
