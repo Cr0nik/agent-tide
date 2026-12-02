@@ -1,4 +1,4 @@
-import { Expand, X } from "lucide-react";
+import { Expand, ExternalLink, FileText, X } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -58,17 +58,32 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
     })().catch(() => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
   }, [source]);
-  if (failed) return <details><summary>Diagrama inválido · ver código</summary><pre>{source}</pre></details>;
+  if (failed) {
+    return (
+      <details className="chat-diagram-fallback">
+        <summary>Diagrama inválido · ver código</summary>
+        <pre>{source}</pre>
+      </details>
+    );
+  }
   return image ? <figure className="chat-diagram">
-    <figcaption>Diagrama
-      <button type="button" onClick={() => dialog.current?.showModal()}><Expand size={14} /> Ampliar</button>
+    <figcaption>
+      <span>Diagrama</span>
+      <button type="button" onClick={() => dialog.current?.showModal()}>
+        <Expand size={13} /> Ampliar
+      </button>
     </figcaption>
     <img src={image} alt="Diagrama da resposta" />
     <dialog ref={dialog} aria-label="Diagrama ampliado">
-      <header>Diagrama <button type="button" onClick={() => dialog.current?.close()}><X size={16} /> Fechar</button></header>
+      <header>
+        <span>Diagrama</span>
+        <button type="button" onClick={() => dialog.current?.close()}>
+          <X size={14} /> Fechar
+        </button>
+      </header>
       <div className="diagram-scroll" tabIndex={0}><img src={image} alt="Diagrama em tamanho original" /></div>
     </dialog>
-  </figure> : <span>Desenhando diagrama…</span>;
+  </figure> : <span className="text-xs text-slate-400">Desenhando diagrama…</span>;
 });
 
 const components: Components = {
@@ -110,11 +125,50 @@ export const ChatResponse = memo(function ChatResponse({ message }: { message: C
   }
   return <div className="chat-markdown">
     <Markdown remarkPlugins={plugins} components={components} urlTransform={resolveUrl} skipHtml>{message.content}</Markdown>
-    {artifacts.map(a => <a key={a.url} className="block" href={a.url} target="_blank" rel="noopener noreferrer">
-      {a.mime_type.startsWith("image/") && !message.content.includes("![") &&
-        <img src={a.url} className="max-h-64 max-w-full rounded-lg object-contain" loading="lazy" alt={a.name} />}
-      {a.name}
-    </a>)}
-    {tab && <a className="block" href={tab} target="_blank" rel="noopener noreferrer">Abrir em nova aba</a>}
+    {(artifacts.length > 0 || tab) && (
+      <div className="mt-3 flex flex-wrap items-start gap-2">
+        {artifacts.map((a) => {
+          const showThumb = a.mime_type.startsWith("image/") && !message.content.includes("![");
+          return (
+            <a
+              key={a.url}
+              href={a.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`chat-action-link group inline-flex ${
+                showThumb
+                  ? "flex-col overflow-hidden rounded-xl border border-tide-light/18 bg-abyss/80 hover:border-tide-light/40"
+                  : "items-center gap-2 rounded-xl border border-tide-light/18 bg-abyss/75 px-3 py-1.5 text-xs font-medium text-tide-glacial hover:border-tide-light/35 hover:bg-elevated/85"
+              } transition-colors`}
+            >
+              {showThumb && (
+                <img
+                  src={a.url}
+                  className="max-h-64 max-w-full object-contain transition-opacity group-hover:opacity-95"
+                  loading="lazy"
+                  alt={a.name}
+                />
+              )}
+              <span className={`inline-flex items-center gap-1.5 ${showThumb ? "px-2.5 py-1.5 text-[11px] font-medium text-tide-glacial" : ""}`}>
+                <FileText className="h-3.5 w-3.5 shrink-0 text-tide-light" />
+                <span className="truncate max-w-[260px]">{a.name}</span>
+                <ExternalLink className="h-3 w-3 shrink-0 text-slate-400 group-hover:text-tide-light transition-colors" />
+              </span>
+            </a>
+          );
+        })}
+        {tab && (
+          <a
+            href={tab}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="chat-action-link inline-flex items-center gap-1.5 rounded-xl border border-tide-action/35 bg-tide-action/12 px-3 py-1.5 text-xs font-medium text-tide-glacial hover:border-tide-action/55 hover:bg-tide-action/22 transition-colors"
+          >
+            <ExternalLink className="h-3.5 w-3.5 shrink-0 text-tide-light" />
+            Abrir em nova aba
+          </a>
+        )}
+      </div>
+    )}
   </div>;
 });

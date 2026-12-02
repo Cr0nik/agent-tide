@@ -328,7 +328,10 @@ class ChatService:
             caps.append("pesquisa na web e consulta de páginas online")
         if allow_browser:
             caps.append(
-                "abertura e automação do navegador (browser / Chrome DevTools) e execução de ferramentas"
+                "automação real em navegador visível via MCP `playwright` "
+                "(`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill_form`, "
+                "`browser_type`, `browser_tabs`, `browser_resize`, `browser_console_messages`, "
+                "`browser_network_requests`, `browser_take_screenshot`) e abertura de abas"
             )
         if has_attachments:
             caps.append("leitura direta dos arquivos anexados")
@@ -345,6 +348,17 @@ class ChatService:
             parts.append(f"[Permissões locais: {perm_line}]")
         if caps:
             parts.append(f"[Capacidades ativas nesta sessão: {'; '.join(caps)}.]")
+        if allow_browser and (permission_mode or "turbo").strip().lower() != "review":
+            parts.append(
+                "[QA em Navegador: ao testar ou validar sites/apps web, abra a URL em uma aba real usando o MCP `playwright` "
+                "(subindo o servidor local antes se necessário), navegue com `browser_navigate`, inspecione com `browser_snapshot`, "
+                "clique/preencha os fluxos reais, verifique `browser_console_messages` e `browser_network_requests`, "
+                "e salve prints (`browser_take_screenshot`) na pasta de saída do turno quando reportar bugs ou evidências visuais.]"
+            )
+        elif not allow_browser:
+            parts.append(
+                "[Navegador desativado nesta conversa: não abra nem automatize o navegador.]"
+            )
         return ("\n".join(parts) + "\n") if parts else ""
 
     def get_snapshot(self, thread_id: str) -> dict[str, Any] | None:
@@ -1243,9 +1257,9 @@ class ChatService:
                 if res.cancelled:
                     partial_out = (res.output_text or "").strip()
                     reply_text = (
-                        f"{partial_out}\n\n⏹️ Execução interrompida pelo usuário."
+                        f"{partial_out}\n\nExecução interrompida pelo usuário."
                         if partial_out
-                        else "⏹️ Execução interrompida pelo usuário."
+                        else "Execução interrompida pelo usuário."
                     )
                     reply_meta = {"stopped": True, "partial_text": partial_out}
                 elif res.rate_limited:

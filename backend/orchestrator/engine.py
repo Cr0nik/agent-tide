@@ -1179,7 +1179,11 @@ class OrchestratorEngine:
             )
             exec_perm = str((linked_thread or {}).get("permission_mode") or "")
             exec_web = bool((linked_thread or {}).get("web_search_enabled", False))
-            exec_browser = bool((linked_thread or {}).get("browser_enabled", False))
+            exec_browser = (
+                bool(linked_thread.get("browser_enabled", True))
+                if linked_thread is not None
+                else False
+            )
 
             if dry_run:
                 res = self.mock_adapter.simulate_checkpoint(
@@ -1195,6 +1199,13 @@ class OrchestratorEngine:
                 )
             else:
                 prompt = self._build_checkpoint_prompt(run, next_cp, handoff_state)
+                if exec_browser and exec_perm != "review":
+                    prompt += (
+                        "\n[QA em Navegador ativo: ao validar interface/site web, abra em uma aba real via MCP `playwright` "
+                        "(`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill_form`, "
+                        "`browser_console_messages`, `browser_network_requests`, `browser_take_screenshot`) "
+                        "e valide os fluxos reais antes de concluir o checkpoint.]\n"
+                    )
                 delivery_dirs = []
                 if linked_thread and exec_perm != "review":
                     folder = output_folder(self.store.db_path, linked_thread["id"], f"result-{run_id}")

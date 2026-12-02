@@ -61,9 +61,9 @@ try {
 Write-Host "`n[4/5] Inicializando banco SQLite WAL (data/agent_tide.db)..." -ForegroundColor Cyan
 & $VenvPython -c "from backend.db.store import StateStore; s = StateStore(); print('SQLite pronto | journal_mode =', s.get_journal_mode())"
 
-# 5. Auto-instalar e propagar stack completa de economia de tokens/contexto
-#    (@colbymchenry/codegraph, context-mode, rtk, MASTER_RULES, .agents/skills, MCPs, hooks, .codegraph)
-Write-Host "`n[5/5] Autoconfigurando stack de economia (CodeGraph, Context Mode, RTK, Skills, Regras e MCPs)..." -ForegroundColor Cyan
+# 5. Auto-instalar e propagar stack completa de economia e Browser QA
+#    (@colbymchenry/codegraph, context-mode, @playwright/mcp, rtk, MASTER_RULES, .agents/skills, MCPs, hooks, .codegraph)
+Write-Host "`n[5/5] Autoconfigurando stack (CodeGraph, Context Mode, Playwright MCP, RTK, Skills, Regras e MCPs)..." -ForegroundColor Cyan
 $BootArgs = @(
     (Join-Path $RepoRoot "backend\scripts\bootstrap_economy.py"),
     "--workspace",

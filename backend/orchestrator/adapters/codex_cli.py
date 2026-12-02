@@ -82,6 +82,16 @@ class CodexCLIAdapter(BaseCLIAdapter):
             pass
         return {}
 
+    def _has_playwright_mcp(self) -> bool:
+        toml_path = self.home_dir / ".codex" / "config.toml"
+        if not toml_path.exists():
+            return False
+        try:
+            text = toml_path.read_text(encoding="utf-8", errors="replace")
+            return "[mcp_servers.playwright]" in text
+        except OSError:
+            return False
+
     def resolve_chat_options(self, model: str, effort: str, service_tier: str) -> tuple[str, str]:
         option = self._model_catalog.get(model)
         if option is None:
@@ -129,7 +139,7 @@ class CodexCLIAdapter(BaseCLIAdapter):
             if perm == "review":
                 sandbox = "read-only"
             elif perm == "default":
-                sandbox = "workspace-write"
+                sandbox = "danger-full-access" if allow_browser else "workspace-write"
             elif perm == "auto":
                 sandbox = "danger-full-access" if allow_browser else "workspace-write"
             elif perm == "turbo":
@@ -167,6 +177,8 @@ class CodexCLIAdapter(BaseCLIAdapter):
             cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
         if re.fullmatch(r"[a-zA-Z0-9_-]+", service_tier):
             cmd.extend(["-c", f'service_tier="{service_tier}"'])
+        if not allow_browser and stage in {"chat", "execute"} and self._has_playwright_mcp():
+            cmd.extend(["-c", "mcp_servers.playwright.enabled=false"])
         if stage == "chat" and session_id:
             cmd.append("resume")
         for img in (image_paths or []):
@@ -236,6 +248,22 @@ class CodexCLIAdapter(BaseCLIAdapter):
                 return "Editando arquivos..."
             if itype == "mcp_tool_call":
                 tool = str(item.get("tool") or item.get("server") or "MCP")
+                browser_labels = {
+                    "browser_navigate": "Navegador: abrindo página...",
+                    "browser_snapshot": "Navegador: inspecionando elementos...",
+                    "browser_click": "Navegador: clicando na interface...",
+                    "browser_fill_form": "Navegador: preenchendo formulário...",
+                    "browser_type": "Navegador: digitando no campo...",
+                    "browser_select_option": "Navegador: selecionando opção...",
+                    "browser_take_screenshot": "Navegador: capturando tela...",
+                    "browser_console_messages": "Navegador: verificando erros no console...",
+                    "browser_network_requests": "Navegador: verificando requisições de rede...",
+                    "browser_resize": "Navegador: testando responsividade...",
+                    "browser_tabs": "Navegador: gerenciando abas...",
+                }
+                for key, label in browser_labels.items():
+                    if tool.endswith(key):
+                        return label
                 return f"Consultando ferramenta {tool}..."
             if itype == "web_search":
                 return "Pesquisando na web..."

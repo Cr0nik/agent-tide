@@ -198,9 +198,13 @@ class GeminiCLIAdapter(BaseCLIAdapter):
                 if perm == "review":
                     cmd.extend(["--mode", "plan"])
                 elif perm == "default":
-                    cmd.extend(["--mode", "accept-edits", "--sandbox"])
+                    cmd.extend(["--mode", "accept-edits"])
+                    if not allow_browser:
+                        cmd.append("--sandbox")
                 elif perm == "auto":
                     cmd.extend(["--mode", "auto"])
+                    if allow_browser:
+                        cmd.append("--dangerously-skip-permissions")
                 elif perm == "turbo":
                     cmd.extend(["--mode", "auto", "--dangerously-skip-permissions"])
                 elif allow_browser or allow_web_search:
@@ -227,9 +231,9 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             approval = "plan"
         elif perm == "default":
             approval = "auto_edit"
-            use_sandbox = True
+            use_sandbox = not allow_browser
         elif perm == "auto":
-            approval = "auto_edit"
+            approval = "yolo" if allow_browser else "auto_edit"
         elif perm == "turbo":
             approval = "yolo"
         else:
@@ -335,7 +339,24 @@ class GeminiCLIAdapter(BaseCLIAdapter):
         if not isinstance(step, dict) or step.get("state") != "ACTIVE":
             return ""
         if step.get("step_type") == "tool" and step.get("tool_name"):
-            return f"Executando ferramenta: {step['tool_name']}"
+            tool_name = str(step["tool_name"])
+            browser_labels = {
+                "browser_navigate": "Navegador: abrindo página...",
+                "browser_snapshot": "Navegador: inspecionando elementos...",
+                "browser_click": "Navegador: clicando na interface...",
+                "browser_fill_form": "Navegador: preenchendo formulário...",
+                "browser_type": "Navegador: digitando no campo...",
+                "browser_select_option": "Navegador: selecionando opção...",
+                "browser_take_screenshot": "Navegador: capturando tela...",
+                "browser_console_messages": "Navegador: verificando erros no console...",
+                "browser_network_requests": "Navegador: verificando requisições de rede...",
+                "browser_resize": "Navegador: testando responsividade...",
+                "browser_tabs": "Navegador: gerenciando abas...",
+            }
+            for key, label in browser_labels.items():
+                if tool_name.endswith(key):
+                    return label
+            return f"Executando ferramenta: {tool_name}"
         if step.get("step_type") == "agent_response":
             return "Gemini está processando a solicitação."
         return ""

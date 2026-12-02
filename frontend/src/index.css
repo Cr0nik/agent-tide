@@ -3,6 +3,7 @@
 @tailwind utilities;
 
 :root {
+  color-scheme: dark;
   --bg-abyss: #060b12;
   --bg-surface: #0c1420;
   --bg-elevated: #121e2f;
@@ -144,10 +145,14 @@ body,
 .chat-markdown ol { list-style: decimal; }
 .chat-markdown li + li { margin-top: 0.25em; }
 
-.chat-markdown a {
+.chat-markdown a:not(.chat-action-link) {
   color: #7dd3fc;
   text-decoration: underline;
   text-underline-offset: 0.2em;
+}
+
+.chat-markdown a.chat-action-link {
+  text-decoration: none;
 }
 
 .chat-markdown blockquote {
@@ -356,53 +361,203 @@ body,
 
 .plan-review {
   min-width: 0;
-  margin: 1.25rem 0 .75rem;
-  padding: clamp(.8rem, 2vw, 1.2rem);
-  border: 1px solid #365057;
-  border-radius: .85rem;
-  background: linear-gradient(120deg, #142b35, #111f2d 70%);
+  margin: 1rem 0 0.5rem;
+  padding: clamp(0.85rem, 1.8vw, 1.15rem);
+  border: 1px solid rgba(125, 211, 252, 0.18);
+  border-radius: 1rem;
+  background: linear-gradient(180deg, rgba(15, 25, 42, 0.94) 0%, rgba(9, 16, 28, 0.97) 100%);
+  box-shadow: inset 0 1px 0 rgba(186, 230, 253, 0.06);
 }
-.plan-review-heading, .plan-review-actions, .plan-review-actions button,
-.chat-diagram button { display: flex; align-items: center; gap: .5rem; }
-.plan-review-heading { gap: .75rem; }
+.plan-review-heading,
+.plan-review-actions,
+.plan-review-actions button,
+.chat-diagram button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.plan-review-heading {
+  display: flex;
+  gap: 0.7rem;
+}
 .plan-review-symbol {
-  display: grid; place-items: center; width: 2.4rem; height: 2.4rem;
-  border: 1px solid #365e61; border-radius: .65rem; color: #99e4d9; background: #19383e;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  flex-shrink: 0;
+  border: 1px solid rgba(125, 211, 252, 0.2);
+  border-radius: 0.75rem;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
 }
-.plan-review-heading h3 { color: #edf7fa; font-size: 1rem; font-weight: 650; }
-.plan-review-heading p { color: #a6bbc5; font-size: .78rem; }
-.plan-review-actions { flex-wrap: wrap; margin-top: 1rem; }
+.plan-review-heading h3 {
+  color: #f1f5f9;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.plan-review-heading p {
+  color: #94a3b8;
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+.plan-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+}
 .plan-review-actions button {
-  justify-content: center; min-height: 2.6rem; padding: .45rem .85rem;
-  border: 1px solid #48616e; border-radius: .55rem; background: #192c39;
-  color: #e4edf1; font-size: .83rem; font-weight: 600;
+  justify-content: center;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid rgba(125, 211, 252, 0.16);
+  border-radius: 0.75rem;
+  background: rgba(18, 30, 47, 0.9);
+  color: #e2e8f0;
+  font-size: 0.75rem;
+  font-weight: 500;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
 }
-.plan-review-actions .plan-primary { background: #93e5d6; color: #102a2c; border-color: transparent; }
-.plan-review-actions .plan-reject { margin-inline-start: auto; color: #e0b6b8; background: transparent; border-color: transparent; }
-.plan-review-actions button:enabled:hover { filter: brightness(1.14); border-color: currentColor; }
-.plan-review-actions button:disabled { opacity: .48; }
+.plan-review-actions button:enabled:hover {
+  border-color: rgba(125, 211, 252, 0.32);
+  background: rgba(24, 40, 62, 0.95);
+  color: #f8fafc;
+}
+.plan-review-actions .plan-primary {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.22);
+  color: #bae6fd;
+  font-weight: 600;
+  box-shadow: 0 0 24px -8px rgba(56, 189, 248, 0.45);
+}
+.plan-review-actions .plan-primary:enabled:hover {
+  border-color: rgba(125, 211, 252, 0.65);
+  background: rgba(56, 189, 248, 0.32);
+  color: #f0f9ff;
+}
+.plan-review-actions .plan-reject {
+  margin-inline-start: auto;
+  border-color: rgba(251, 113, 133, 0.26);
+  background: rgba(244, 63, 94, 0.1);
+  color: #fda4af;
+}
+.plan-review-actions .plan-reject:enabled:hover {
+  border-color: rgba(251, 113, 133, 0.48);
+  background: rgba(244, 63, 94, 0.2);
+  color: #ffe4e6;
+}
+.plan-review-actions button:disabled {
+  opacity: 0.45;
+  box-shadow: none;
+}
 .plan-review textarea {
-  display: block; width: 100%; min-height: min(45vh, 24rem); margin-top: 1rem; resize: vertical;
-  padding: .85rem; border: 1px solid #537580; border-radius: .55rem; background: #0a1520;
-  color: #e4edf1; font: .84rem/1.65 ui-monospace, monospace;
+  display: block;
+  width: 100%;
+  min-height: min(42vh, 22rem);
+  margin-top: 0.85rem;
+  resize: vertical;
+  padding: 0.8rem;
+  border: 1px solid rgba(125, 211, 252, 0.2);
+  border-radius: 0.75rem;
+  background: rgba(6, 11, 18, 0.88);
+  color: #e2e8f0;
+  font: 0.8rem/1.6 "JetBrains Mono", ui-monospace, monospace;
 }
-.plan-review :focus-visible, .chat-diagram :focus-visible { outline: 2px solid #93e5d6; outline-offset: 2px; }
-.chat-diagram { border: 1px solid #314552; border-radius: .7rem; background: #101a25; overflow: hidden; }
-.chat-diagram figcaption, .chat-diagram dialog header {
-  display: flex; align-items: center; justify-content: space-between; padding: .45rem .8rem;
-  color: #b8cbd5; border-bottom: 1px solid #293b49; font-size: .8rem; font-weight: 600;
+.plan-review textarea:focus {
+  outline: none;
+  border-color: rgba(56, 189, 248, 0.55);
 }
-.chat-diagram button { color: #b5e5df; padding: .4rem; border-radius: .35rem; }
-.chat-diagram button:hover { background: #223941; }
-.chat-diagram > img { display: block; width: auto; height: auto; max-width: 100%; max-height: min(17rem, 36vh); margin: .7rem auto; }
+.plan-review :focus-visible,
+.chat-diagram :focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 2px;
+}
+.chat-diagram-fallback {
+  border: 1px solid rgba(252, 211, 77, 0.25);
+  border-radius: 0.75rem;
+  background: rgba(6, 11, 18, 0.72);
+  padding: 0.55rem 0.8rem;
+  font-size: 0.75rem;
+  color: #cbd5e1;
+}
+.chat-diagram-fallback summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: #fcd34d;
+}
+.chat-diagram-fallback pre {
+  margin-top: 0.5rem;
+}
+.chat-diagram {
+  border: 1px solid rgba(125, 211, 252, 0.15);
+  border-radius: 0.875rem;
+  background: rgba(12, 20, 32, 0.9);
+  overflow: hidden;
+}
+.chat-diagram figcaption,
+.chat-diagram dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0.8rem;
+  color: #bae6fd;
+  border-bottom: 1px solid rgba(125, 211, 252, 0.11);
+  background: rgba(18, 30, 47, 0.55);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.chat-diagram button {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid rgba(125, 211, 252, 0.16);
+  border-radius: 0.5rem;
+  background: rgba(6, 11, 18, 0.65);
+  color: #bae6fd;
+  font-size: 0.72rem;
+  font-weight: 500;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.chat-diagram button:hover {
+  border-color: rgba(125, 211, 252, 0.35);
+  background: rgba(18, 30, 47, 0.95);
+  color: #f0f9ff;
+}
+.chat-diagram > img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: min(17rem, 36vh);
+  margin: 0.75rem auto;
+}
 .chat-diagram dialog {
-  margin: auto; width: max-content; max-width: 94vw; padding: 0;
-  border: 1px solid #405965; border-radius: .75rem; color: #dce8ee; background: #111c28;
+  margin: auto;
+  width: max-content;
+  max-width: 94vw;
+  padding: 0;
+  border: 1px solid rgba(125, 211, 252, 0.22);
+  border-radius: 1rem;
+  color: #e2e8f0;
+  background: #0c1420;
+  box-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.92);
 }
-.chat-diagram dialog::backdrop { background: rgb(2 8 14 / .84); }
-.diagram-scroll { max-height: 77vh; overflow: auto; padding: .8rem; }
-.diagram-scroll img { display: block; max-width: none; }
+.chat-diagram dialog::backdrop {
+  background: rgba(2, 8, 14, 0.84);
+}
+.diagram-scroll {
+  max-height: 77vh;
+  overflow: auto;
+  padding: 0.9rem;
+}
+.diagram-scroll img {
+  display: block;
+  max-width: none;
+}
 @media (max-width: 600px) {
-  .plan-review-actions .plan-primary { width: 100%; }
-  .plan-review-actions .plan-reject { margin-inline-start: 0; }
+  .plan-review-actions .plan-primary {
+    width: 100%;
+  }
+  .plan-review-actions .plan-reject {
+    margin-inline-start: 0;
+  }
 }

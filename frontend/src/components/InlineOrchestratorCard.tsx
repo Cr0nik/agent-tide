@@ -175,7 +175,7 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
             <button
               type="button"
               onClick={() => void onFailover()}
-              className="inline-flex items-center gap-1 rounded-lg border border-tide-light/15 bg-abyss/70 px-2.5 py-1.5 text-[11px] text-tide-light hover:bg-elevated"
+              className="inline-flex items-center gap-1 rounded-lg border border-tide-light/15 bg-abyss/70 px-2.5 py-1.5 text-[11px] font-medium text-tide-light hover:border-tide-light/30 hover:bg-elevated transition-colors"
             >
               <Shuffle className="h-3 w-3" /> Trocar assinatura
             </button>
@@ -199,9 +199,9 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
               window.localStorage.setItem(storageKey, collapsed ? "0" : "1");
               setCollapsed(!collapsed);
             }}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-300 hover:bg-elevated"
+            className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-tide-light/15 hover:bg-elevated hover:text-slate-100 transition-colors"
           >
-            <ChevronDown className={`h-3.5 w-3.5 ${collapsed ? "" : "rotate-180"}`} />
+            <ChevronDown className={`h-3.5 w-3.5 transition-transform ${collapsed ? "" : "rotate-180"}`} />
             {collapsed ? "Expandir" : "Minimizar"}
           </button>
         </div>
@@ -465,7 +465,7 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
                     setFeedback("");
                     setShowAdjust(false);
                   }}
-                  className="rounded-xl border border-tide-light/25 bg-tide-light/15 px-3.5 py-2 text-xs font-medium text-tide-glacial"
+                  className="rounded-xl border border-tide-light/25 bg-tide-light/15 px-3.5 py-2 text-xs font-medium text-tide-glacial hover:border-tide-light/40 hover:bg-tide-light/25 transition-colors disabled:opacity-45"
                 >
                   Replanejar
                 </button>

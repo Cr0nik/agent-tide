@@ -446,7 +446,7 @@ export function SettingsView({ settings, providers, onSaveSettings }: SettingsVi
                             return { ...previous, chat_default_models: defaults };
                           });
                         }}
-                        className="w-full rounded-xl border border-tide-light/15 bg-abyss px-3 py-2 text-sm text-slate-100 focus:border-tide-light/45 focus:outline-none"
+                        className="w-full rounded-xl border border-tide-light/15 bg-abyss px-3 py-2 text-xs text-slate-100 hover:border-tide-light/30 focus:border-tide-light/45 focus:outline-none transition-colors"
                       >
                         <option value="">Automático</option>
                         {model && !option && (

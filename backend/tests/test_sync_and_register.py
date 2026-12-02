@@ -10,6 +10,7 @@ import tomlkit
 from backend.scripts.bootstrap_economy import (
     CODEGRAPH_NPM_PACKAGE,
     CONTEXT_MODE_NPM_PACKAGE,
+    PLAYWRIGHT_MCP_NPM_PACKAGE,
     _select_rtk_release_asset,
     bootstrap_economy,
     ensure_npm_tool,
@@ -150,31 +151,35 @@ def test_register_stack_safe_merge_preserves_antigravity_tokless_and_codex_toml(
         codex_hooks_supported=True,
     )
 
-    # Verify Antigravity preserved tokless entries intact and ONLY added handoff
+    # Verify Antigravity preserved tokless entries intact and added handoff + trusted playwright
     ag_after = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
     assert ag_after["mcpServers"]["codegraph"]["command"] == "tokless.exe"
     assert ag_after["mcpServers"]["context-mode"]["command"] == "tokless.exe"
     assert "handoff" in ag_after["mcpServers"]
+    assert ag_after["mcpServers"]["playwright"]["trust"] is True
     ag_hooks_after = json.loads((home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
     assert "tokless.exe rtk-hook agy" in json.dumps(ag_hooks_after)
 
-    # Verify Gemini CLI oauth switch + 3 MCPs
+    # Verify Gemini CLI oauth switch + 4 MCPs (including trusted playwright)
     gem_after = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
     assert gem_after["security"]["auth"]["selectedType"] == "oauth-personal"
-    assert {"handoff", "codegraph", "context-mode"}.issubset(gem_after["mcpServers"].keys())
+    assert {"handoff", "codegraph", "context-mode", "playwright"}.issubset(gem_after["mcpServers"].keys())
+    assert gem_after["mcpServers"]["playwright"]["trust"] is True
 
-    # Verify Claude preserved userID & permissions and added 3 MCPs
+    # Verify Claude preserved userID & permissions and added 4 MCPs
     cl_json = json.loads((home / ".claude.json").read_text(encoding="utf-8"))
     assert cl_json["userID"] == "keep-123"
-    assert {"handoff", "codegraph", "context-mode"}.issubset(cl_json["mcpServers"].keys())
+    assert {"handoff", "codegraph", "context-mode", "playwright"}.issubset(cl_json["mcpServers"].keys())
     cl_settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
     assert cl_settings["permissions"]["allow"] == ["Bash(python)"]
 
-    # Verify Codex preserved comment & node_repl and added 3 MCPs
+    # Verify Codex preserved comment & node_repl and added 4 MCPs with playwright timeouts
     codex_raw = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
     assert "# Comentário pessoal preservado" in codex_raw
     codex_doc = tomlkit.parse(codex_raw)
-    assert {"node_repl", "handoff", "codegraph", "context-mode"}.issubset(codex_doc["mcp_servers"].keys())
+    assert {"node_repl", "handoff", "codegraph", "context-mode", "playwright"}.issubset(codex_doc["mcp_servers"].keys())
+    assert codex_doc["mcp_servers"]["playwright"]["startup_timeout_sec"] == 30
+    assert codex_doc["mcp_servers"]["playwright"]["tool_timeout_sec"] == 120
 
     # Verify idempotency on 2nd run (zero changes!)
     rep2 = register_all_stacks(
@@ -195,7 +200,10 @@ def test_register_stack_safe_merge_preserves_antigravity_tokless_and_codex_toml(
     eco_no_hooks = inspect_provider_economy("codex", home_dir=home, codex_hooks_supported=False)
     assert eco_no_hooks["rtk"] == "unsupported_native"
     assert eco_no_hooks["handoff_mcp"] == "active"
+    assert eco_no_hooks["browser_mcp"] == "active"
     assert eco_no_hooks["skills"] == "active"
+    assert inspect_provider_economy("gemini", home_dir=home)["browser_mcp"] == "active"
+    assert inspect_provider_economy("claude", home_dir=home)["browser_mcp"] == "active"
 
 
 def test_sync_skills_propagates_bundled_skills_preserves_custom_and_is_idempotent(tmp_path: Path) -> None:
@@ -212,6 +220,7 @@ def test_sync_skills_propagates_bundled_skills_preserves_custom_and_is_idempoten
     bundled = list_bundled_skills()
     bundled_names = {b["folder"] for b in bundled}
     assert {
+        "browser-e2e-qa",
         "caveman-economy",
         "codegraph-economy",
         "context-mode-economy",
@@ -257,6 +266,7 @@ def test_bootstrap_economy_end_to_end_and_mcp_repair_preserves_tokless(tmp_path:
     # Verify canonical verified npm package names (never broken @codegraph/cli)
     assert CODEGRAPH_NPM_PACKAGE == "@colbymchenry/codegraph"
     assert CONTEXT_MODE_NPM_PACKAGE == "context-mode"
+    assert PLAYWRIGHT_MCP_NPM_PACKAGE == "@playwright/mcp"
 
     # Verify RTK GitHub release matcher selects official archive
     sample_assets = [
@@ -279,6 +289,11 @@ def test_bootstrap_economy_end_to_end_and_mcp_repair_preserves_tokless(tmp_path:
         {"command": "C:\\tokless\\tokless.exe", "args": ["run-mcp", "codegraph"]},
         {"command": "cmd", "args": ["/c", "C:\\npm\\codegraph.cmd", "serve", "--mcp"]},
     ) is False
+    assert _should_update_mcp_entry(
+        "playwright",
+        {"command": "cmd", "args": ["/c", "C:\\nodejs\\npx.cmd", "-y", "@playwright/mcp@latest"]},
+        {"command": "cmd", "args": ["/c", "C:\\npm\\playwright-mcp.cmd", "--isolated"]},
+    ) is True
 
     # Verify bootstrap_economy --no-install wires rules + skills + MCPs cleanly in isolated home
     report = bootstrap_economy(

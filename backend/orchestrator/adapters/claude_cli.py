@@ -132,21 +132,29 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
                 cmd.extend(["--permission-mode", "bypassPermissions", "--no-session-persistence"])
             else:
                 cmd.extend(["--permission-mode", "acceptEdits", "--no-session-persistence"])
+            if not allow_browser:
+                cmd.extend(["--disallowedTools", "mcp__playwright__*"])
         else:
             if perm == "review":
                 cmd.extend(["--permission-mode", "plan"])
             elif perm == "default":
                 cmd.extend(["--permission-mode", "acceptEdits"])
+                if allow_browser:
+                    cmd.extend(["--allowedTools", "mcp__playwright__*"])
+                else:
+                    cmd.extend(["--disallowedTools", "mcp__playwright__*"])
             elif perm == "auto":
                 if allow_browser:
-                    cmd.append("--chrome")
+                    cmd.extend(["--allowedTools", "mcp__playwright__*"])
+                else:
+                    cmd.extend(["--disallowedTools", "mcp__playwright__*"])
                 cmd.extend(["--permission-mode", "auto"])
             elif perm == "turbo":
-                if allow_browser:
-                    cmd.append("--chrome")
                 cmd.extend(["--permission-mode", "bypassPermissions"])
+                if not allow_browser:
+                    cmd.extend(["--disallowedTools", "mcp__playwright__*"])
             elif allow_browser:
-                cmd.extend(["--chrome", "--permission-mode", "bypassPermissions"])
+                cmd.extend(["--permission-mode", "bypassPermissions"])
             elif allow_web_search:
                 cmd.extend(
                     [
@@ -156,6 +164,8 @@ class ClaudeCLIAdapter(BaseCLIAdapter):
                         "WebSearch",
                         "WebFetch",
                         "Read",
+                        "--disallowedTools",
+                        "mcp__playwright__*",
                     ]
                 )
             elif dirs:

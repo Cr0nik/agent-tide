@@ -158,7 +158,7 @@ def discover_mcps(home_dir: Path | None = None) -> list[dict[str, Any]]:
                 "surfaces": [],
                 "command": command,
                 "args_preview": " ".join(str(a) for a in (args or []))[:120],
-                "is_economy_core": name in {"handoff", "codegraph", "context-mode"},
+                "is_economy_core": name in {"handoff", "codegraph", "context-mode", "playwright"},
             },
         )
         if surface not in entry["surfaces"]:

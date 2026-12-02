@@ -704,7 +704,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 Navegador
                               </div>
                               <div className="text-[10.5px] text-slate-400">
-                                Controle de Chrome e automação
+                                Abrir aba real, clicar e testar sites (Playwright MCP)
                               </div>
                             </div>
                           </div>
@@ -923,7 +923,7 @@ export const ChatComposer = memo(function ChatComposer({
                                     title={activeSpeed.description}
                                     value={activeSpeed.id}
                                     onChange={(event) => void onUpdateThread({ service_tier: event.currentTarget.value })}
-                                    className="max-w-[60%] rounded-md border border-tide-light/20 bg-abyss px-2 py-1 text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-tide-light"
+                                    className="max-w-[60%] rounded-lg border border-tide-light/20 bg-abyss px-2.5 py-1 text-xs text-slate-100 hover:border-tide-light/35 focus-visible:outline focus-visible:outline-2 focus-visible:outline-tide-light transition-colors"
                                   >
                                     {speedOptions.map((tier) => (
                                       <option key={tier.id} value={tier.id}>{tier.label}</option>

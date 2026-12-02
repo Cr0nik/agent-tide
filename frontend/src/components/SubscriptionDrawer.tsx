@@ -567,6 +567,7 @@ export const SubscriptionDrawer = memo(function SubscriptionDrawer({
               <EconomyRow label="Regras Unificadas" status={provider.economy.rules} />
               <EconomyRow label="Skills de Economia (Global)" status={provider.economy.skills} />
               <EconomyRow label="Handoff MCP" status={provider.economy.handoff_mcp} />
+              <EconomyRow label="Browser QA (Playwright MCP)" status={provider.economy.browser_mcp} />
               <EconomyRow label="Context Mode" status={provider.economy.context_mode} />
               <EconomyRow label="CodeGraph" status={provider.economy.codegraph} />
               <EconomyRow label="RTK (Compressão Terminal)" status={provider.economy.rtk} />

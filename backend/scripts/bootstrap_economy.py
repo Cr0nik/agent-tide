@@ -44,6 +44,7 @@ from backend.scripts.sync_skills import sync_all_skills
 
 CODEGRAPH_NPM_PACKAGE = "@colbymchenry/codegraph"
 CONTEXT_MODE_NPM_PACKAGE = "context-mode"
+PLAYWRIGHT_MCP_NPM_PACKAGE = "@playwright/mcp"
 RTK_WINGET_ID = "rtk-ai.rtk"
 RTK_RELEASES_API = "https://api.github.com/repos/rtk-ai/rtk/releases/latest"
 
@@ -408,6 +409,13 @@ def bootstrap_economy(
         "context-mode": ensure_npm_tool(
             "context-mode",
             CONTEXT_MODE_NPM_PACKAGE,
+            home_dir=home,
+            tools_dir=tdir,
+            allow_install=install_missing,
+        ),
+        "playwright-mcp": ensure_npm_tool(
+            "playwright-mcp",
+            PLAYWRIGHT_MCP_NPM_PACKAGE,
             home_dir=home,
             tools_dir=tdir,
             allow_install=install_missing,

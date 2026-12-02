@@ -66,7 +66,7 @@ echo "[4/5] Inicializando banco SQLite WAL (data/agent_tide.db)..."
 "$VENV_PYTHON" -c "from backend.db.store import StateStore; s = StateStore(); print('SQLite pronto | journal_mode =', s.get_journal_mode())"
 
 echo ""
-echo "[5/5] Autoconfigurando stack de economia (CodeGraph, Context Mode, RTK, Skills, Regras e MCPs)..."
+echo "[5/5] Autoconfigurando stack (CodeGraph, Context Mode, Playwright MCP, RTK, Skills, Regras e MCPs)..."
 BOOT_ARGS=("$REPO_ROOT/backend/scripts/bootstrap_economy.py" "--workspace" "$REPO_ROOT")
 [ "$FIX_GEMINI_OAUTH" -eq 1 ] && BOOT_ARGS+=("--fix-gemini-oauth")
 [ "$SKIP_TOOL_INSTALL" -eq 1 ] && BOOT_ARGS+=("--no-install")

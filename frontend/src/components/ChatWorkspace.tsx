@@ -2,8 +2,10 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ChatResponse } from "./ChatResponse";
 import {
+  AlertCircle,
   Check,
   ClipboardList,
+  Copy,
   FileText,
   Pencil,
   X,
@@ -276,8 +278,31 @@ const ChatMessageItem = memo(function ChatMessageItem({
 }: ChatMessageItemProps) {
   const [editing, setEditing] = useState(false);
   const [edited, setEdited] = useState("");
-  const [copyLabel, setCopyLabel] = useState("Copiar");
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+  const handleCopyMessage = async () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    try {
+      await navigator.clipboard.writeText(m.content);
+      setCopyState("copied");
+      copyTimerRef.current = window.setTimeout(() => setCopyState("idle"), 1800);
+    } catch {
+      setCopyState("error");
+      copyTimerRef.current = window.setTimeout(() => setCopyState("idle"), 2400);
+    }
+  };
   const isUser = m.role === "user";
+  const isStoppedMessage = !isUser && Boolean(m.metadata?.stopped);
+  const displayMessage = useMemo(() => {
+    if (!isStoppedMessage) return m;
+    const stripped = m.content.replace(/(?:^|\n\n)⏹️?\s*Execução interrompida pelo usuário\.\s*$/, "").trim();
+    return stripped === m.content ? m : { ...m, content: stripped };
+  }, [isStoppedMessage, m]);
   const attachments = extractMessageAttachments(m.metadata);
   const metrics = m.role === "assistant" ? responseMetrics(m.metadata) : [];
   return (
@@ -313,31 +338,87 @@ const ChatMessageItem = memo(function ChatMessageItem({
 
         {/* Body */}
         {m.role === "assistant" ? (
-          editing && onReviewPlan && m.metadata.plan_review === "pending" ? null : <ChatResponse message={m} />
+          editing && onReviewPlan && m.metadata.plan_review === "pending" ? null : (
+            <>
+              {displayMessage.content && <ChatResponse message={displayMessage} />}
+              {isStoppedMessage && (
+                <div
+                  className={`${displayMessage.content ? "mt-2.5 " : ""}inline-flex items-center gap-2 rounded-xl border border-tide-amber/25 bg-tide-amber/10 px-3 py-1.5 text-xs font-medium text-tide-amber`}
+                >
+                  <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
+                  <span>Execução interrompida pelo usuário.</span>
+                </div>
+              )}
+            </>
+          )
         ) : editing ? (
-          <div className="space-y-2">
-            <textarea aria-label="Editar mensagem enviada" autoFocus rows={3} value={edited}
-              className="w-full min-w-40 rounded-lg bg-abyss p-2" onChange={e => setEdited(e.target.value)} />
-            <p className="text-xs text-slate-400">Reenviar substitui as mensagens seguintes. Arquivos já alterados permanecem no disco.</p>
-            <button type="button" className="mr-3 text-tide-ready" disabled={!onEdit || (!edited.trim() && !attachments.length)}
-              onClick={async () => { if (await onEdit?.(m.id, edited.trim())) setEditing(false); }}>Reenviar</button>
-            <button type="button" onClick={() => setEditing(false)}>Cancelar</button>
+          <div className="space-y-2.5">
+            <textarea
+              aria-label="Editar mensagem enviada"
+              autoFocus
+              rows={3}
+              value={edited}
+              className="w-full min-w-[240px] rounded-xl border border-tide-light/20 bg-abyss/90 px-3 py-2 text-[13px] leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-tide-action/60 focus:outline-none"
+              onChange={(e) => setEdited(e.target.value)}
+            />
+            <p className="text-[11px] leading-snug text-slate-400">
+              Reenviar substitui as mensagens seguintes. Arquivos já alterados permanecem no disco.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditing(false)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-tide-light/15 bg-surface/80 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-tide-light/30 hover:bg-elevated hover:text-slate-100 transition-colors"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!onEdit || (!edited.trim() && !attachments.length)}
+                onClick={async () => {
+                  if (await onEdit?.(m.id, edited.trim())) setEditing(false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-tide-action/50 bg-tide-action/25 px-3.5 py-1.5 text-xs font-semibold text-tide-glacial shadow-tideGlow hover:bg-tide-action/35 transition-colors disabled:opacity-45 disabled:shadow-none"
+              >
+                <Check className="h-3.5 w-3.5" />
+                Reenviar
+              </button>
+            </div>
           </div>
         ) : (
           <div className="whitespace-pre-wrap break-words">{m.content}</div>
         )}
-        {isUser && !editing && onEdit && <button type="button" className="mt-2 text-xs text-tide-light"
-          onClick={() => { setEdited(m.content); setEditing(true); }}>Editar</button>}
+        {isUser && !editing && onEdit && (
+          <div className="mt-2 flex justify-end border-t border-tide-light/10 pt-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setEdited(m.content);
+                setEditing(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-0.5 text-[10.5px] font-medium text-slate-400 hover:border-tide-light/15 hover:bg-abyss/70 hover:text-tide-light transition-colors"
+              title="Editar e reenviar esta mensagem"
+            >
+              <Pencil className="h-3 w-3" />
+              Editar
+            </button>
+          </div>
+        )}
 
-        {m.metadata.plan_review === "rejected" && <p className="mt-3 text-sm text-slate-400">Plano reprovado</p>}
+        {m.metadata.plan_review === "rejected" && (
+          <div className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-rose-400/25 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-300">
+            <X className="h-3 w-3" />
+            Plano reprovado
+          </div>
+        )}
         {onReviewPlan && m.metadata.plan_review === "pending" && (
           <fieldset disabled={!onEdit} className="plan-review">
             <legend className="sr-only">Revisão do plano</legend>
             <div className="plan-review-heading">
-              <span className="plan-review-symbol"><ClipboardList size={18} /></span>
+              <span className="plan-review-symbol"><ClipboardList size={16} /></span>
               <div>
                 <h3>{editing ? "Editar plano" : "Revisão do plano"}</h3>
-                <p>{editing ? "Edite o texto em Markdown." : "Aguardando sua decisão"}</p>
+                <p>{editing ? "Edite o texto em Markdown antes de executar." : "Aguardando sua decisão"}</p>
               </div>
             </div>
             {editing && <textarea aria-label="Texto do plano" autoFocus value={edited}
@@ -346,18 +427,18 @@ const ChatMessageItem = memo(function ChatMessageItem({
               {editing ? <>
                 <button type="button" className="plan-primary" disabled={!edited.trim()}
                   onClick={async () => { if (await onReviewPlan(m.id, edited.trim(), "save")) setEditing(false); }}>
-                  <Check size={16} /> Salvar alterações
+                  <Check size={14} /> Salvar alterações
                 </button>
                 <button type="button" onClick={() => setEditing(false)}>Cancelar</button>
               </> : <>
                 <button type="button" className="plan-primary" onClick={() => void onReviewPlan(m.id, undefined, "approve")}>
-                  <Check size={16} /> Aprovar e executar
+                  <Check size={14} /> Aprovar e executar
                 </button>
                 <button type="button" onClick={() => { setEdited(m.content); setEditing(true); }}>
-                  <Pencil size={15} /> Editar plano
+                  <Pencil size={13} /> Editar plano
                 </button>
                 <button type="button" className="plan-reject" onClick={() => void onReviewPlan(m.id, undefined, "reject")}>
-                  <X size={16} /> Reprovar
+                  <X size={14} /> Reprovar
                 </button>
               </>}
             </div>
@@ -368,16 +449,16 @@ const ChatMessageItem = memo(function ChatMessageItem({
           <button
             type="button"
             onClick={() => void onRetry(m.id)}
-            className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-tide-ready/30 bg-tide-ready/10 px-2.5 py-1 text-xs font-medium text-tide-ready hover:bg-tide-ready/20"
+            className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl border border-tide-ready/35 bg-tide-ready/12 px-3 py-1.5 text-xs font-medium text-tide-ready hover:border-tide-ready/55 hover:bg-tide-ready/20 transition-colors"
           >
-            <RotateCcw aria-hidden="true" className="h-3 w-3" />
+            <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
             Tentar novamente
           </button>
         )}
 
-        {/* Bottom Footer: Model & Provider metadata + Replay Jarvis voice */}
+        {/* Bottom Footer: Model & Provider metadata + Copy & Replay Jarvis voice */}
         {!isUser && (
-          <div className="mt-2.5 flex items-center justify-between gap-4 border-t border-tide-light/10 pt-2">
+          <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-tide-light/10 pt-2">
             <div className="min-w-0 break-words font-mono text-[10px] text-slate-400">
               {m.provider}
               {(!m.metadata?.orchestrated_run_id || Boolean(m.metadata.planner_attempt)) && (
@@ -392,31 +473,55 @@ const ChatMessageItem = memo(function ChatMessageItem({
               )}
               {metrics.length > 0 && <div className="mt-0.5">{metrics.join(" · ")}</div>}
             </div>
-            <button type="button" className="ml-auto text-xs text-tide-light" aria-live="polite"
-              onClick={async () => {
-                try { await navigator.clipboard.writeText(m.content); setCopyLabel("Copiado"); }
-                catch { setCopyLabel("Falha ao copiar"); }
-              }}>{copyLabel}</button>
-            <button
-              type="button"
-              onClick={() => onSpeak(m.id, m.content)}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] transition-colors ${
-                isSpeaking
-                  ? "bg-tide-ready/15 text-tide-ready"
-                  : "text-slate-500 hover:bg-elevated hover:text-tide-light"
-              }`}
-              title={isSpeaking ? "Parar leitura" : "Ouvir na voz do J.A.R.V.I.S"}
-            >
-              {isSpeaking ? (
-                <>
-                  <VolumeX className="h-3 w-3" /> Parar
-                </>
-              ) : (
-                <>
-                  <Volume2 className="h-3 w-3" /> Ouvir
-                </>
-              )}
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                aria-live="polite"
+                onClick={() => void handleCopyMessage()}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
+                  copyState === "copied"
+                    ? "border-tide-ready/30 bg-tide-ready/12 text-tide-ready"
+                    : copyState === "error"
+                    ? "border-tide-amber/30 bg-tide-amber/12 text-tide-amber"
+                    : "border-transparent text-slate-400 hover:border-tide-light/15 hover:bg-elevated hover:text-tide-light"
+                }`}
+                title="Copiar resposta"
+              >
+                {copyState === "copied" ? (
+                  <>
+                    <Check className="h-3 w-3" /> Copiado
+                  </>
+                ) : copyState === "error" ? (
+                  <>
+                    <AlertCircle className="h-3 w-3" /> Erro
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" /> Copiar
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => onSpeak(m.id, m.content)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
+                  isSpeaking
+                    ? "border-tide-ready/30 bg-tide-ready/12 text-tide-ready"
+                    : "border-transparent text-slate-400 hover:border-tide-light/15 hover:bg-elevated hover:text-tide-light"
+                }`}
+                title={isSpeaking ? "Parar leitura" : "Ouvir na voz do J.A.R.V.I.S"}
+              >
+                {isSpeaking ? (
+                  <>
+                    <VolumeX className="h-3 w-3" /> Parar
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3 w-3" /> Ouvir
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         )}
       </div>

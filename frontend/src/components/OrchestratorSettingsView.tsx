@@ -265,9 +265,11 @@ export function OrchestratorSettingsView({
                     type="button"
                     aria-pressed={profileProvider.provider === provider.provider}
                     onClick={() => setProviderId(provider.provider)}
-                    className={profileProvider.provider === provider.provider
-                      ? "rounded-lg bg-tide-action/20 px-3 py-1.5 text-xs font-semibold text-tide-glacial"
-                      : "rounded-lg bg-abyss/70 px-3 py-1.5 text-xs text-slate-400 hover:text-slate-100"}
+                    className={`rounded-xl border px-3 py-1.5 text-xs transition-colors ${
+                      profileProvider.provider === provider.provider
+                        ? "border-tide-action/45 bg-tide-action/18 font-semibold text-tide-glacial"
+                        : "border-tide-light/10 bg-abyss/70 text-slate-400 hover:border-tide-light/25 hover:text-slate-100"
+                    }`}
                   >
                     {provider.display_name}
                   </button>
@@ -286,7 +288,7 @@ export function OrchestratorSettingsView({
                       </label>
                       <select
                         id={`profile-${role.id}`}
-                        className="w-full rounded-lg border border-tide-light/20 bg-abyss px-2 py-2 text-xs text-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-tide-light"
+                        className="w-full rounded-xl border border-tide-light/18 bg-abyss px-2.5 py-2 text-xs text-slate-100 hover:border-tide-light/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-tide-light transition-colors"
                         value={model?.id ?? choice?.model ?? ""}
                         onChange={(event) => {
                           const nextModel = findModel(models, event.currentTarget.value);

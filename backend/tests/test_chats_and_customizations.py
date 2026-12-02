@@ -452,7 +452,7 @@ def test_adapter_web_browser_and_attachment_flags(tmp_path: Path) -> None:
     assert "--approval-mode" in gem_cmd and "yolo" in gem_cmd
     assert "--include-directories" in gem_cmd and str(att_dir) in gem_cmd
 
-    # 3. Claude Code (`claude.cmd`): browser mode vs search-only mode
+    # 3. Claude Code (`claude.cmd`): Playwright MCP browser mode vs search-only mode
     cl_browser = engine.adapters["claude"].build_command(
         executable="claude.cmd",
         stage="chat",
@@ -464,8 +464,9 @@ def test_adapter_web_browser_and_attachment_flags(tmp_path: Path) -> None:
         allow_browser=True,
         extra_dirs=[att_dir],
     )
-    assert "--chrome" in cl_browser
+    assert "--chrome" not in cl_browser
     assert "--permission-mode" in cl_browser and "bypassPermissions" in cl_browser
+    assert "--disallowedTools" not in cl_browser
     assert "--tools" not in cl_browser
     assert "--add-dir" in cl_browser and str(att_dir) in cl_browser
 
@@ -480,6 +481,7 @@ def test_adapter_web_browser_and_attachment_flags(tmp_path: Path) -> None:
     )
     assert "--chrome" not in cl_web_only
     assert "--allowedTools" in cl_web_only and "WebSearch" in cl_web_only
+    assert "--disallowedTools" in cl_web_only and "mcp__playwright__*" in cl_web_only
 
     # 4. Codex (`codex.exe`): --search before exec, full-access for browser, --add-dir & -i image
     cx_cmd = engine.adapters["codex"].build_command(
@@ -631,14 +633,24 @@ def test_chat_permission_modes_cli_flags_and_api(tmp_path: Path) -> None:
         executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="auto", allow_browser=True
     )
     assert "--permission-mode" in cl_auto and cl_auto[cl_auto.index("--permission-mode") + 1] == "auto"
-    assert "--chrome" in cl_auto
+    assert "--allowedTools" in cl_auto and "mcp__playwright__*" in cl_auto
 
     cl_turbo = engine.adapters["claude"].build_command(
         executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="turbo", allow_browser=True
     )
     assert "--permission-mode" in cl_turbo and cl_turbo[cl_turbo.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "--disallowedTools" not in cl_turbo
 
-    # 3. Codex flag mapping
+    cl_turbo_no_browser = engine.adapters["claude"].build_command(
+        executable="claude.cmd", stage="chat", model="opus", project_dir=tmp_path, permission_mode="turbo", allow_browser=False
+    )
+    assert "--disallowedTools" in cl_turbo_no_browser and "mcp__playwright__*" in cl_turbo_no_browser
+
+    # 3. Codex flag mapping (including browser disable toggle when playwright MCP is configured)
+    codex_cfg = tmp_path / "home" / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+    codex_cfg.write_text('[mcp_servers.playwright]\ncommand = "playwright-mcp"\n', encoding="utf-8")
+
     cx_review = engine.adapters["codex"].build_command(
         executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="review"
     )
@@ -648,6 +660,13 @@ def test_chat_permission_modes_cli_flags_and_api(tmp_path: Path) -> None:
         executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="default"
     )
     assert cx_default[cx_default.index("-s") + 1] == "workspace-write"
+    assert "mcp_servers.playwright.enabled=false" in cx_default
+
+    cx_default_browser = engine.adapters["codex"].build_command(
+        executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="default", allow_browser=True
+    )
+    assert cx_default_browser[cx_default_browser.index("-s") + 1] == "danger-full-access"
+    assert "mcp_servers.playwright.enabled=false" not in cx_default_browser
 
     cx_turbo = engine.adapters["codex"].build_command(
         executable="codex.exe", stage="chat", model="gpt-5.6-terra", project_dir=tmp_path, permission_mode="turbo"

@@ -28,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from backend.paths import (
     get_backup_dir,
+    get_data_dir,
     get_handoff_server_path,
     get_master_rules_path,
     get_tools_dir,
@@ -236,6 +237,51 @@ def resolve_npm_tool_executable(
     return resolve_executable(name, extra_candidates=candidates)
 
 
+def detect_playwright_browser(home_dir: Path | None = None) -> str | None:
+    """Detect an installed Chromium-family system browser so Playwright MCP runs headed without extra downloads."""
+    home = Path(home_dir) if home_dir else get_user_home()
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        program_files = [
+            Path(p)
+            for p in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"))
+            if p
+        ]
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        chrome_paths = [
+            *(pf / "Google" / "Chrome" / "Application" / "chrome.exe" for pf in program_files),
+            *(
+                [Path(local_appdata) / "Google" / "Chrome" / "Application" / "chrome.exe"]
+                if local_appdata
+                else []
+            ),
+            home / "AppData" / "Local" / "Google" / "Chrome" / "Application" / "chrome.exe",
+        ]
+        if any(p.exists() for p in chrome_paths) or shutil.which("chrome"):
+            return "chrome"
+        edge_paths = [
+            *(pf / "Microsoft" / "Edge" / "Application" / "msedge.exe" for pf in program_files),
+            home / "AppData" / "Local" / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        ]
+        if any(p.exists() for p in edge_paths) or shutil.which("msedge"):
+            return "msedge"
+        return None
+    if sys_name == "darwin":
+        if (
+            Path("/Applications/Google Chrome.app").exists()
+            or (home / "Applications" / "Google Chrome.app").exists()
+        ):
+            return "chrome"
+        if Path("/Applications/Microsoft Edge.app").exists():
+            return "msedge"
+        return None
+    if any(shutil.which(b) for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")):
+        return "chrome"
+    if shutil.which("microsoft-edge") or shutil.which("microsoft-edge-stable"):
+        return "msedge"
+    return None
+
+
 def _rtk_hook_command(rtk_bin: str, agent: str) -> str:
     """Use short `rtk hook <agent>` when on PATH, or absolute POSIX-safe path if installed outside PATH."""
     if shutil.which("rtk") or shutil.which("rtk.exe"):
@@ -279,9 +325,27 @@ def _should_update_mcp_entry(name: str, existing: Any, desired: dict[str, Any]) 
                 return True
         return False
 
-    # For codegraph / context-mode: repair bare unresolved commands once a real binary path is available
-    is_bare_existing = ex_cmd.lower() in {name.lower(), f"{name.lower()}.cmd", f"{name.lower()}.exe"}
-    des_is_resolved = des_cmd.lower() == "cmd" or Path(des_cmd).is_absolute()
+    # For codegraph / context-mode / playwright: repair bare or npx fallback commands once a local binary exists
+    is_bare_existing = ex_cmd.lower() in {
+        name.lower(),
+        f"{name.lower()}.cmd",
+        f"{name.lower()}.exe",
+        "playwright-mcp",
+        "playwright-mcp.cmd",
+        "npx",
+        "npx.cmd",
+    } or (
+        ex_cmd.lower() == "cmd"
+        and len(ex_args) >= 2
+        and Path(ex_args[1]).stem.lower() == "npx"
+    )
+    des_is_resolved = (
+        des_cmd.lower() == "cmd"
+        and len(des_args) >= 2
+        and Path(des_args[1]).stem.lower() != "npx"
+    ) or (Path(des_cmd).is_absolute() and Path(des_cmd).stem.lower() != "npx")
+    if name == "playwright" and "--output-dir" in des_args and "--output-dir" not in ex_args:
+        return True
     if is_bare_existing and des_is_resolved:
         return True
     return False
@@ -321,13 +385,35 @@ def build_mcp_entries(
     home_dir: Path | None = None,
     tools_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Build portable stdio MCP definitions for handoff, codegraph, and context-mode."""
+    """Build portable stdio MCP definitions for handoff, codegraph, context-mode, and playwright."""
     py = str(python_exe or get_venv_python())
     handoff = str(handoff_script or get_handoff_server_path())
     is_win = platform.system().lower() == "windows"
 
     codegraph_bin = resolve_npm_tool_executable("codegraph", home_dir=home_dir, tools_dir=tools_dir)
     context_mode_bin = resolve_npm_tool_executable("context-mode", home_dir=home_dir, tools_dir=tools_dir)
+    playwright_bin = resolve_npm_tool_executable("playwright-mcp", home_dir=home_dir, tools_dir=tools_dir)
+    browser_channel = detect_playwright_browser(home_dir=home_dir)
+
+    pw_output_dir = (Path(tools_dir).parent if tools_dir else get_data_dir()) / "playwright-mcp"
+    pw_args: list[str] = []
+    if browser_channel:
+        pw_args.extend(["--browser", browser_channel])
+    pw_args.extend(
+        [
+            "--isolated",
+            "--ignore-https-errors",
+            "--caps",
+            "vision",
+            "--allow-unrestricted-file-access",
+            "--output-dir",
+            str(pw_output_dir),
+            "--viewport-size",
+            "1280x800",
+            "--timeout-action",
+            "10000",
+        ]
+    )
 
     def _cmd_spec(bin_path: str | None, fallback_name: str, extra_args: list[str]) -> dict[str, Any]:
         resolved = bin_path or fallback_name
@@ -341,6 +427,12 @@ def build_mcp_entries(
             "args": list(extra_args),
         }
 
+    playwright_spec = (
+        _cmd_spec(playwright_bin, "playwright-mcp", pw_args)
+        if playwright_bin
+        else _cmd_spec(resolve_executable("npx"), "npx", ["-y", "@playwright/mcp@latest", *pw_args])
+    )
+
     entries: dict[str, dict[str, Any]] = {
         "handoff": {
             "command": py,
@@ -348,6 +440,7 @@ def build_mcp_entries(
         },
         "codegraph": _cmd_spec(codegraph_bin, "codegraph", ["serve", "--mcp"]),
         "context-mode": _cmd_spec(context_mode_bin, "context-mode", []),
+        "playwright": playwright_spec,
     }
     return entries
 
@@ -424,7 +517,7 @@ def _register_antigravity(
     mcp_dirty = False
     for name, spec in mcp_entries.items():
         if _should_update_mcp_entry(name, servers.get(name), spec):
-            servers[name] = {**spec, "trust": True} if name == "handoff" else dict(spec)
+            servers[name] = {**spec, "trust": True} if name in {"handoff", "playwright"} else dict(spec)
             changes.append(f"mcp:{name}")
             mcp_dirty = True
     if mcp_dirty:
@@ -474,7 +567,10 @@ def _register_gemini_cli(
     servers = data.setdefault("mcpServers", {})
     for name, spec in mcp_entries.items():
         if _should_update_mcp_entry(name, servers.get(name), spec):
-            servers[name] = {"type": "stdio", **spec}
+            entry_data = {"type": "stdio", **spec}
+            if name in {"handoff", "playwright"}:
+                entry_data["trust"] = True
+            servers[name] = entry_data
             changes.append(f"mcp:{name}")
             dirty = True
 
@@ -580,6 +676,9 @@ def _register_codex_cli(
             entry = tomlkit.table()
             entry["command"] = spec["command"]
             entry["args"] = spec["args"]
+            if name == "playwright":
+                entry["startup_timeout_sec"] = 30
+                entry["tool_timeout_sec"] = 120
             mcp_table[name] = entry
             changes.append(f"mcp:{name}")
             toml_dirty = True
@@ -686,6 +785,7 @@ def inspect_provider_economy(
             "rules": "active" if rule_ok else "pending",
             "skills": skills_status,
             "handoff_mcp": "active" if ("handoff" in servers and (not ag_exists or "handoff" in ag_mcp)) else "pending",
+            "browser_mcp": "active" if ("playwright" in servers and (not ag_exists or "playwright" in ag_mcp)) else "pending",
             "context_mode": "active" if ("context-mode" in servers or "context-mode" in ag_mcp) else "pending",
             "codegraph": "active" if ("codegraph" in servers or "codegraph" in ag_mcp) else "pending",
             "rtk": "active" if (rtk_cli_ok or rtk_ag_ok) else "pending",
@@ -701,6 +801,7 @@ def inspect_provider_economy(
             "rules": "active" if rule_ok else "pending",
             "skills": skills_status,
             "handoff_mcp": "active" if "handoff" in servers else "pending",
+            "browser_mcp": "active" if "playwright" in servers else "pending",
             "context_mode": "active" if "context-mode" in servers else "pending",
             "codegraph": "active" if "codegraph" in servers else "pending",
             "rtk": "active" if rtk_ok else "pending",
@@ -732,6 +833,7 @@ def inspect_provider_economy(
             "rules": "active" if rule_ok else "pending",
             "skills": skills_status,
             "handoff_mcp": "active" if "handoff" in servers else "pending",
+            "browser_mcp": "active" if "playwright" in servers else "pending",
             "context_mode": "active" if "context-mode" in servers else "pending",
             "codegraph": "active" if "codegraph" in servers else "pending",
             "rtk": rtk_status,
@@ -741,6 +843,7 @@ def inspect_provider_economy(
         "rules": "pending",
         "skills": "pending",
         "handoff_mcp": "pending",
+        "browser_mcp": "pending",
         "context_mode": "pending",
         "codegraph": "pending",
         "rtk": "pending",

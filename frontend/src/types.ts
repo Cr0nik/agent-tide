@@ -14,6 +14,7 @@ export interface EconomyChecklist {
   rules: EconomyItemStatus;
   skills: EconomyItemStatus;
   handoff_mcp: EconomyItemStatus;
+  browser_mcp: EconomyItemStatus;
   context_mode: EconomyItemStatus;
   codegraph: EconomyItemStatus;
   rtk: EconomyItemStatus;
