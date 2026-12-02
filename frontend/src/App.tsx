@@ -22,6 +22,7 @@ import type {
   AppUserSettings,
   BranchInfo,
   ChatPermissionMode,
+  PlanReviewAction,
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
@@ -1075,13 +1076,13 @@ export default function App() {
     [ensurePersistedChat, refreshActiveChat, refreshChats, refreshProviders, setChatBusy]
   );
 
-  const regenerateMessage = useCallback(async (messageId: string, content?: string) => {
+  const updateMessage = useCallback(async (messageId: string, content?: string, action?: PlanReviewAction) => {
     const threadId = activeChatRef.current?.thread.id;
     if (!threadId || threadId === DRAFT_CHAT_ID) return false;
     setChatBusy(threadId, true);
     setErrorBanner(null);
     try {
-      const snapshot = content === undefined
+      const snapshot = action ? await api.reviewChatPlan(threadId, messageId, action, content) : content === undefined
         ? await api.retryChatMessage(threadId, messageId)
         : await api.editChatMessage(threadId, messageId, content);
       if (activeChatIdRef.current === threadId) {
@@ -1115,8 +1116,8 @@ export default function App() {
   }, [refreshActiveChat, refreshChats, refreshProviders, setChatBusy]);
 
   const handleRetryChatMessage = useCallback(async (messageId: string) => {
-    await regenerateMessage(messageId);
-  }, [regenerateMessage]);
+    await updateMessage(messageId);
+  }, [updateMessage]);
 
   const handleStopChat = useCallback(async () => {
     const cur = activeChatRef.current;
@@ -1336,7 +1337,8 @@ export default function App() {
             liveTurn={liveTurnByThread[activeChat.thread.id]}
             onSendMessage={handleSendChatMessage}
             onRetryMessage={handleRetryChatMessage}
-            onEditMessage={regenerateMessage}
+            onEditMessage={updateMessage}
+            onReviewPlan={updateMessage}
             onStopChat={handleStopChat}
             onEnsureThread={handleEnsureThreadId}
             onRefreshAfterVoiceTurn={handleRefreshAfterVoiceTurn}

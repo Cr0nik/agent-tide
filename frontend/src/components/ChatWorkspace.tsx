@@ -18,6 +18,7 @@ import type {
   ChatAttachment,
   ChatMessage,
   ChatPermissionMode,
+  PlanReviewAction,
   ChatSnapshot,
   ExecutionMode,
   GitDiffSummary,
@@ -75,6 +76,7 @@ interface ChatWorkspaceProps {
     attachmentIds?: string[],
     localFiles?: File[]
   ) => Promise<string | null>;
+  onReviewPlan: (id: string, content: string | undefined, action: PlanReviewAction) => Promise<boolean>;
   onRetryMessage: (messageId: string) => Promise<void>;
   onEditMessage: (messageId: string, content: string) => Promise<boolean>;
   onStopChat: () => Promise<void>;
@@ -429,6 +431,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   liveActivity = "",
   liveTurn,
   onSendMessage,
+  onReviewPlan,
   onRetryMessage,
   onEditMessage,
   onStopChat,
@@ -451,6 +454,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   onCallOpenChange,
 }: ChatWorkspaceProps) {
   const busy = busySince !== undefined;
+  const [planEdit, setPlanEdit] = useState<{ id: string; text: string } | null>(null);
   const [draft, setDraft] = useState("");
   const previousUserId = useRef<string | undefined>(undefined);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
@@ -1160,6 +1164,26 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 onRetryLatest={canRetryLatest ? onRetryMessage : undefined}
                 onEdit={!busy && !stopping && !hasPendingTurn && !callOpen && !isRunActive ? onEditMessage : undefined}
               />
+
+              {latest?.metadata.plan_review === "rejected" && <p className="text-sm text-slate-400">Plano reprovado.</p>}
+              {latest?.metadata.plan_review === "pending" && (
+                <fieldset disabled={busy || stopping || hasPendingTurn || callOpen || isRunActive}
+                  className="ml-12 space-y-2 text-sm disabled:opacity-60">
+                  <legend className="mb-2 font-semibold">Revisão do plano</legend>
+                  {planEdit?.id === latest.id ? <>
+                    <textarea autoFocus aria-label="Texto do plano" rows={12} value={planEdit.text}
+                      className="w-full rounded-lg border border-tide-light/30 bg-abyss p-3"
+                      onChange={e => setPlanEdit({ id: latest.id, text: e.target.value })} />
+                    <button className="mr-4 text-tide-ready" disabled={!planEdit.text.trim()}
+                      onClick={async () => { if (await onReviewPlan(latest.id, planEdit.text, "save")) setPlanEdit(null); }}>Salvar alterações</button>
+                    <button onClick={() => setPlanEdit(null)}>Cancelar</button>
+                  </> : <div className="flex flex-wrap gap-4">
+                    <button className="text-tide-ready" onClick={() => void onReviewPlan(latest.id, undefined, "approve")}>Aprovar e executar</button>
+                    <button onClick={() => setPlanEdit({ id: latest.id, text: latest.content })}>Editar plano</button>
+                    <button onClick={() => void onReviewPlan(latest.id, undefined, "reject")}>Reprovar</button>
+                  </div>}
+                </fieldset>
+              )}
 
               {/* Optimistic User Bubble while awaiting response */}
               <AnimatePresence>

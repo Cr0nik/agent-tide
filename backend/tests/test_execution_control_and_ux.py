@@ -714,3 +714,25 @@ def test_image_generation_fallback(tmp_path: Path, monkeypatch, available: bool)
     else:
         assert attempted == ["codex", "gemini", "claude"]
         assert "Nenhuma assinatura disponível conseguiu gerar" in reply["content"]
+
+@pytest.mark.parametrize("reject", [True, False])
+def test_direct_plan_review(tmp_path, monkeypatch, reject):
+    client, _, _ = _make_env(tmp_path, monkeypatch)
+    thread = client.post("/api/chats", json={
+        "kind": "project_branch", "project_dir": str(tmp_path), "plan_mode": True, "dry_run": True,
+    }).json()["thread"]
+    path = f"/api/chats/{thread['id']}/messages"
+    plan = client.post(path, json={"content": "Planeje a mudança"}).json()["messages"][-1]
+    assert plan["metadata"]["plan_review"] == "pending"
+    review = f"{path}/{plan['id']}/review"
+    edited = client.post(review, json={"action": "save", "content": "Versão revisada"}).json()
+    assert edited["messages"][-1]["content"] == "Versão revisada"
+    result = client.post(review, json={"action": "reject" if reject else "approve"}).json()
+    assert result["thread"]["plan_mode"]
+    if reject:
+        assert len(result["messages"]) == 2
+        assert result["messages"][-1]["metadata"]["plan_review"] == "rejected"
+    else:
+        assert result["messages"][-2]["content"].endswith("Versão revisada")
+        assert "plan_review" not in result["messages"][-1]["metadata"]
+    assert client.post(review, json={"action": "approve"}).status_code == 400

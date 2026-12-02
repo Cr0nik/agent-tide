@@ -322,7 +322,7 @@ class BaseCLIAdapter(ABC):
         import json as _json
 
         raw = (stdout or "").strip()
-        for line in reversed(raw.splitlines()):
+        for line in (raw, *reversed(raw.splitlines())):
             s = line.strip()
             if not s.startswith("{"):
                 continue

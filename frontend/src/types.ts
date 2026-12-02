@@ -342,6 +342,8 @@ export interface ChatThread {
   updated_at: string;
 }
 
+export type PlanReviewAction = "approve" | "save" | "reject";
+
 export interface ChatMessage {
   id: string;
   thread_id: string;

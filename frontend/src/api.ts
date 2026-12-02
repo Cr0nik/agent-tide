@@ -3,6 +3,7 @@ import type {
   BranchInfo,
   ChatAttachment,
   ChatPermissionMode,
+  PlanReviewAction,
   ChatSnapshot,
   ChatThread,
   CustomizationsOverview,
@@ -251,6 +252,11 @@ export const api = {
     req<ChatSnapshot>(`/chats/${threadId}/messages`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  reviewChatPlan: (threadId: string, messageId: string, action: PlanReviewAction, content?: string) =>
+    req<ChatSnapshot>(`/chats/${threadId}/messages/${messageId}/review`, {
+      method: "POST", body: JSON.stringify({ action, content }),
     }),
 
   retryChatMessage: (threadId: string, messageId: string) =>

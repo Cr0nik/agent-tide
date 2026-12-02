@@ -707,6 +707,27 @@ class ChatService:
         )
         return self.get_snapshot(thread["id"])  # type: ignore[return-value]
 
+    def review_plan(self, thread_id: str, message_id: str, action: str, content: str) -> dict[str, Any]:
+        messages = self.store.list_chat_messages(thread_id, limit=1)
+        if not messages or messages[0]["id"] != message_id or messages[0]["metadata"].get("plan_review") != "pending":
+            raise ValueError("Este plano já mudou. Atualize a conversa.")
+        msg = messages[0]
+        if action == "approve":
+            return self.send_message(thread_id, content="Plano aprovado. Execute o plano abaixo.\n\n" + msg["content"],
+                                     approved_plan=True)
+        if action == "save" and not content.strip():
+            raise ValueError("O plano precisa ter conteúdo.")
+        meta = dict(msg["metadata"])
+        if action == "reject":
+            meta["plan_review"] = "rejected"
+        self.store.add_chat_message(
+            thread_id=thread_id, message_id=message_id, role="assistant",
+            content=content.strip() if action == "save" else msg["content"],
+            provider=msg["provider"], model=msg["model"], effort=msg["effort"], metadata=meta,
+        )
+        self.engine._emit("chat.updated", payload={"thread_id": thread_id})
+        return self.get_snapshot(thread_id)
+
     def send_message(
         self,
         thread_id: str,
@@ -724,6 +745,7 @@ class ChatService:
         browser_enabled: bool | None = None,
         retry_message_id: str | None = None,
         edit_message_id: str | None = None,
+        approved_plan: bool = False,
         started_at: float | None = None,
     ) -> dict[str, Any]:
         start = time.monotonic() if started_at is None else started_at
@@ -774,6 +796,7 @@ class ChatService:
                 latest = existing_msgs.pop()
             if latest["role"] != "user" or latest["metadata"].get("voice_call"):
                 raise ValueError("A última mensagem não tem uma tentativa pendente.")
+            approved_plan = bool(latest["metadata"].get("approved_plan"))
             content = latest["content"]
             attachment_ids = [
                 a["id"] for a in self.store.list_chat_attachments(thread_id)
@@ -860,9 +883,15 @@ class ChatService:
             self.engine._emit("chat.updated", payload={"thread_id": thread_id})
         self.store.update_chat_thread(thread_id, **updates)
 
+        if approved_plan:
+            use_plan = use_orch = False
+            if use_perm == "review":
+                use_perm = "default"
         if retry_message_id is None and edit_message_id is None:
             public_attachments = [_public_attachment(a) for a in attachments]
             user_meta = {"attachments": public_attachments} if public_attachments else {}
+            if approved_plan:
+                user_meta["approved_plan"] = True
             user_meta.update(orchestrator_enabled=use_orch, plan_mode=use_plan)
             user_msg = self.store.add_chat_message(
                 thread_id=thread_id, role="user", content=clean_content, provider=use_provider,
@@ -1089,7 +1118,7 @@ class ChatService:
 
             # ---- Branch B: Direct Conversation Mode (NO /plan mode; reuse CLI session for prompt cache) ----
             reply_id = retry_reply["id"] if retry_reply else f"msg-{uuid.uuid4().hex[:10]}"
-            is_normal_chat = thread["kind"] == "normal"
+            is_normal_chat = thread["kind"] == "normal" and not approved_plan
             app_settings = self.store.get_app_settings()
             profile_bits: list[str] = []
             if app_settings.get("user_name"):
@@ -1194,6 +1223,7 @@ class ChatService:
                     ) + "\n"
                     extra_dirs.append(folder)
                 else:
+                    caps_prefix += "[Apresente o plano completo em Markdown nesta resposta para revisão e edição no chat.]\n"
                     caps_prefix += "[Para diagramas, responda com um bloco de código mermaid.]\n"
                     if use_browser:
                         caps_prefix += BROWSER_INSTRUCTION
@@ -1230,6 +1260,18 @@ class ChatService:
                     reply_meta = {"dry_run": False, "exit_code": res.exit_code}
                     reply_text, outputs = collect_outputs(folder, res.output_text, use_browser, existing_msgs)
                     reply_meta.update(outputs)
+                    if ((use_plan or use_perm == "review") and use_provider == "gemini"
+                            and re.fullmatch(r"[0-9a-fA-F-]{36}", res.session_id or "")):
+                        native_plan = Path.home() / ".gemini" / "antigravity-cli" / "brain" / res.session_id / "implementation_plan.md"
+                        if native_plan.as_uri() in reply_text and native_plan.resolve() == native_plan and native_plan.is_file():
+                            try:
+                                full_plan = native_plan.read_text(encoding="utf-8-sig").strip()
+                                if full_plan:
+                                    reply_text = full_plan + "\n\n---\n\n" + reply_text.replace(
+                                        f"[implementation_plan.md]({native_plan.as_uri()})", "Markdown acima"
+                                    )
+                            except (OSError, UnicodeError):
+                                pass
                     if not reply_text.strip():
                         if outputs.get("artifacts"):
                             reply_text = "Arquivos disponíveis em anexo."
@@ -1245,6 +1287,9 @@ class ChatService:
                 if res.service_tier and res.service_tier != "default":
                     reply_meta["service_tier"] = res.service_tier
 
+            if ((use_plan or use_perm == "review") and
+                    not any(reply_meta.get(k) for k in ("error", "stopped", "rate_limited"))):
+                reply_meta["plan_review"] = "pending"
             assistant_msg = self.store.add_chat_message(
                 thread_id=thread_id,
                 role="assistant",

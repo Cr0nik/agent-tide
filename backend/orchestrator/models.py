@@ -123,6 +123,11 @@ class EditChatMessageRequest(BaseModel):
     content: str
 
 
+class ReviewPlanRequest(BaseModel):
+    action: Literal["save", "approve", "reject"]
+    content: str = ""
+
+
 class SendChatMessageRequest(BaseModel):
     content: str = Field(default="")
     attachment_ids: list[str] = Field(default_factory=list)

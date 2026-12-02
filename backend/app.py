@@ -49,6 +49,7 @@ from backend.orchestrator.models import (
     ResumeFlawRequest,
     ResumeRunRequest,
     RevalidateRequest,
+    ReviewPlanRequest,
     SendChatMessageRequest,
     SwitchBranchRequest,
     UpdateChatRequest,
@@ -450,6 +451,14 @@ def create_app(
             msg = str(exc)
             status = 404 if "não encontrada" in msg else 400
             raise HTTPException(status_code=status, detail=msg)
+
+    @app.post("/api/chats/{thread_id}/messages/{message_id}/review")
+    def review_chat_plan(thread_id: str, message_id: str, body: ReviewPlanRequest) -> dict[str, Any]:
+        try:
+            with chats.turn_lock(thread_id):
+                return chats.review_plan(thread_id, message_id, body.action, body.content)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/chats/{thread_id}/messages/{message_id}")
     def edit_chat_message(thread_id: str, message_id: str, body: EditChatMessageRequest) -> dict[str, Any]:
