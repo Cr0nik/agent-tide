@@ -1,4 +1,11 @@
-import type { ChatPermissionMode, ExecutionMode, ModelOption, ModelProfiles, ProviderInfo } from "./types";
+import type {
+  ChatPermissionMode,
+  ExecutionMode,
+  ModelOption,
+  ModelProfiles,
+  ProfileChoice,
+  ProviderInfo,
+} from "./types";
 
 export const ORCHESTRATOR_MODE_LABELS: Record<ExecutionMode, string> = {
   eco: "Eco",
@@ -67,7 +74,24 @@ export function preferredChatModel(provider: ProviderInfo | undefined, modelId?:
 }
 
 export function profileForMode(provider: ProviderInfo, mode: ExecutionMode, profiles: ModelProfiles) {
-  return { ...provider.profiles?.[mode], ...profiles[provider.provider]?.[mode] };
+  const raw = { ...provider.profiles?.[mode], ...profiles[provider.provider]?.[mode] };
+  const catalog = provider.available_models ?? [];
+  if (catalog.length === 0) return raw;
+  const fallback = catalog[0];
+  const normalize = (choice?: ProfileChoice): ProfileChoice | undefined => {
+    if (!choice) return choice;
+    const option = findModel(catalog, choice.model) ?? fallback;
+    return modelChoice(
+      option,
+      selectedEffort(reasoningOptions(provider, option), option, choice.effort, choice.model)
+    );
+  };
+  return {
+    ...raw,
+    ...(raw.planner ? { planner: normalize(raw.planner) } : {}),
+    ...(raw.executor ? { executor: normalize(raw.executor) } : {}),
+    ...(raw.escalation ? { escalation: normalize(raw.escalation) } : {}),
+  };
 }
 
 export function resolveSpeedOptions(model?: ModelOption, serviceTier = "") {

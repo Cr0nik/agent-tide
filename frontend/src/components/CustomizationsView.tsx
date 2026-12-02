@@ -166,7 +166,7 @@ export function CustomizationsView({
                       </span>
                       {s.is_economy_core ? (
                         <span className="shrink-0 rounded-full border border-tide-ready/30 bg-tide-ready/10 px-2 py-0.5 text-[10px] font-medium text-tide-ready">
-                          Core Economia
+                          {s.folder === "browser-e2e-qa" ? "Browser QA" : "Core Economia"}
                         </span>
                       ) : (
                         <span className="shrink-0 rounded-full border border-tide-light/15 bg-abyss px-2 py-0.5 text-[10px] text-tide-light">
@@ -238,7 +238,7 @@ export function CustomizationsView({
                   </span>
                   {m.is_economy_core && (
                     <span className="rounded-full border border-tide-ready/30 bg-tide-ready/10 px-2 py-0.5 text-[10px] font-medium text-tide-ready">
-                      Core Economia
+                      {m.name === "playwright" ? "Browser QA" : "Core Economia"}
                     </span>
                   )}
                 </div>

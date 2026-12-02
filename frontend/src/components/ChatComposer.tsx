@@ -354,7 +354,7 @@ export const ChatComposer = memo(function ChatComposer({
   const fileAttachments = stagedAttachments.filter((a) => !a.is_image);
 
   return (
-    <div className="px-6 pb-4 pt-1">
+    <div className="px-3 sm:px-6 pb-4 pt-1">
       {(dictationError || uploadError) && (
         <div
           className={`mx-auto mb-2 ${chatWidthClass} text-center text-[11px] text-tide-amber`}
@@ -593,13 +593,13 @@ export const ChatComposer = memo(function ChatComposer({
             />
           </div>
 
-          {/* Single-Row Minimal Action Bar */}
+          {/* Responsive Action Bar (single-row on desktop, clean wrap on narrow mobile) */}
           <div
             ref={toolbarRef}
-            className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1"
+            className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 pb-2.5 pt-1"
           >
             {/* Left: [+] Attach & Tools + Unified [Model · Effort] Picker */}
-            <div className="flex items-center gap-1 min-w-0">
+            <div className="flex min-w-0 flex-1 items-center gap-1">
               {/* [+] Tools & Attachments Menu */}
               <div className="relative">
                 <Tooltip
@@ -942,7 +942,7 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
 
             {/* Right: Workflow Mode + Local Permissions Mode + Mic + Voice Call + Send */}
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
               {/* Workflow Mode Trigger (Chat / Plan / Orquestrador) */}
               <div className="relative">
                 <button
@@ -952,7 +952,7 @@ export const ChatComposer = memo(function ChatComposer({
                   onClick={() =>
                     setOpenMenu((m) => (m === "workflow" ? "none" : "workflow"))
                   }
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors select-none ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-2 sm:px-2.5 py-1.5 text-xs font-medium transition-colors select-none ${
                     openMenu === "workflow"
                       ? "bg-elevated text-slate-50"
                       : workflowSpec.triggerClass
@@ -1031,7 +1031,7 @@ export const ChatComposer = memo(function ChatComposer({
                   onClick={() =>
                     setOpenMenu((m) => (m === "permissions" ? "none" : "permissions"))
                   }
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-colors select-none ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-2 sm:px-2.5 py-1.5 text-xs font-medium transition-colors select-none ${
                     openMenu === "permissions"
                       ? "bg-elevated text-slate-50"
                       : "text-slate-300 hover:bg-elevated/80 hover:text-slate-100"
@@ -1110,7 +1110,7 @@ export const ChatComposer = memo(function ChatComposer({
                 </AnimatePresence>
               </div>
 
-              <div className="mx-0.5 h-4 w-px bg-tide-light/10" />
+              <div className="mx-0.5 hidden h-4 w-px bg-tide-light/10 sm:block" />
 
               {/* Microphone Dictation */}
               <Tooltip

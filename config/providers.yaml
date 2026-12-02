@@ -64,7 +64,7 @@ providers:
       planner: "gemini-4-neon-xhigh"
       executor_power: "gemini-4-hydrogen-high"
       executor_standard: "gemini-4-hydrogen-high"
-      executor_eco: "gemini-3.8-flash-medium"
+      executor_eco: "gemini-4-hydrogen-medium"
       escalation: "gemini-4-neon-xhigh"
     efforts:
       planner: "xhigh"
@@ -75,7 +75,7 @@ providers:
     profiles:
       eco:
         planner: { model: "gemini-4-neon-high", effort: "high" }
-        executor: { model: "gemini-3.8-flash-medium", effort: "medium" }
+        executor: { model: "gemini-4-hydrogen-medium", effort: "medium" }
         escalation: { model: "gemini-4-neon-xhigh", effort: "xhigh" }
       standard:
         planner: { model: "gemini-4-neon-xhigh", effort: "xhigh" }

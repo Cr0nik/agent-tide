@@ -243,48 +243,12 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
         </div>
       )}
 
-      <div id={`run-details-${run.id}`} hidden={collapsed} className="max-h-[32vh] overflow-y-auto overscroll-contain p-5 space-y-4">
+      <div id={`run-details-${run.id}`} hidden={collapsed} className="max-h-[30vh] overflow-y-auto overscroll-contain p-5 space-y-4">
         {run.status === "paused" && checkpoints.length > 0 && !replanning && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-tide-light/20 bg-tide-action/10 px-4 py-3 text-xs text-slate-200">
             <span>
               Execução pausada em <span className="font-mono text-tide-light">{completed}/{total}</span> checkpoints. Envie outra mensagem abaixo para ajustar o rumo e continuar de onde parou, ou clique em Retomar.
             </span>
-          </div>
-        )}
-        {/* Human Decision Box when paused by flag_premise_flaw */}
-        {run.status === "paused_flaw" && (
-          <div className="rounded-xl border border-tide-amber/35 bg-tide-amber/10 p-4 space-y-3">
-            <div className="flex items-center gap-2 text-xs font-semibold text-tide-amber">
-              <AlertTriangle className="h-4 w-4" />
-              Premissa quebrada detectada — sua decisão é necessária
-            </div>
-            <p className="text-xs text-slate-200 leading-relaxed">{run.last_error}</p>
-            <textarea
-              rows={2}
-              value={flawNote}
-              onChange={(e) => setFlawNote(e.target.value)}
-              className="w-full rounded-xl border border-tide-amber/30 bg-abyss/80 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-tide-amber"
-            />
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={busy || !flawNote.trim()}
-                onClick={() => void onResumeFlaw(flawNote.trim(), "continue")}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-tide-amber/20 border border-tide-amber/45 px-4 py-2 text-xs font-semibold text-tide-amber hover:bg-tide-amber/30 disabled:opacity-50"
-              >
-                <Play className="h-3.5 w-3.5" />
-                Resolver e Continuar
-              </button>
-              <button
-                type="button"
-                disabled={busy || !flawNote.trim()}
-                onClick={() => void onResumeFlaw(flawNote.trim(), "replan")}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-tide-light/15 bg-elevated px-3.5 py-2 text-xs text-slate-200 hover:bg-elevated/80 disabled:opacity-50"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Replanejar
-              </button>
-            </div>
           </div>
         )}
 
@@ -425,55 +389,6 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
           </div>
         )}
 
-        {/* Approval Action Bar */}
-        {run.status === "awaiting_approval" && !replanning && (
-          <div className="space-y-2.5 pt-1">
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setShowAdjust((v) => !v)}
-                className="rounded-xl border border-tide-light/15 bg-elevated px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-elevated/80 transition-colors"
-              >
-                Ajustar plano
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void onApprove(feedback)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action/25 border border-tide-action/50 px-4 py-2 text-xs font-semibold text-tide-glacial shadow-tideGlow hover:bg-tide-action/35 transition-colors disabled:opacity-50"
-              >
-                <Check className="h-3.5 w-3.5" />
-                Aprovar e Executar
-              </button>
-            </div>
-
-            {showAdjust && (
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={feedback}
-                  onChange={(e) => setFeedback(e.target.value)}
-                  placeholder="O que deseja ajustar no plano?"
-                  className="flex-1 rounded-xl border border-tide-light/15 bg-abyss/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-tide-action"
-                />
-                <button
-                  type="button"
-                  disabled={busy || !feedback.trim()}
-                  onClick={async () => {
-                    await onAdjust(feedback.trim());
-                    setFeedback("");
-                    setShowAdjust(false);
-                  }}
-                  className="rounded-xl border border-tide-light/25 bg-tide-light/15 px-3.5 py-2 text-xs font-medium text-tide-glacial hover:border-tide-light/40 hover:bg-tide-light/25 transition-colors disabled:opacity-45"
-                >
-                  Replanejar
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Progressive Disclosure Technical Details (Hidden by default -> Zero Clutter!) */}
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-tide-light/10">
           <button
@@ -547,6 +462,91 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
           </div>
         )}
       </div>
+
+      {/* Pinned Decision / Approval Footer (never hidden below scroll fold) */}
+      {!collapsed && run.status === "paused_flaw" && (
+        <div className="border-t border-tide-amber/25 bg-tide-amber/10 px-5 py-3.5 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-semibold text-tide-amber">
+            <AlertTriangle className="h-4 w-4" />
+            Premissa quebrada detectada — sua decisão é necessária
+          </div>
+          <p className="text-xs text-slate-200 leading-relaxed">{run.last_error}</p>
+          <textarea
+            rows={2}
+            value={flawNote}
+            onChange={(e) => setFlawNote(e.target.value)}
+            className="w-full rounded-xl border border-tide-amber/30 bg-abyss/80 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-tide-amber"
+          />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy || !flawNote.trim()}
+              onClick={() => void onResumeFlaw(flawNote.trim(), "continue")}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-tide-amber/20 border border-tide-amber/45 px-4 py-2 text-xs font-semibold text-tide-amber hover:bg-tide-amber/30 transition-colors disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Resolver e Continuar
+            </button>
+            <button
+              type="button"
+              disabled={busy || !flawNote.trim()}
+              onClick={() => void onResumeFlaw(flawNote.trim(), "replan")}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-tide-light/15 bg-elevated px-3.5 py-2 text-xs text-slate-200 hover:bg-elevated/80 transition-colors disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Replanejar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!collapsed && run.status === "awaiting_approval" && !replanning && (
+        <div className="border-t border-tide-light/12 bg-elevated/35 px-5 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setShowAdjust((v) => !v)}
+              className="rounded-xl border border-tide-light/15 bg-elevated px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-tide-light/30 hover:bg-elevated/80 transition-colors"
+            >
+              Ajustar plano
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onApprove(feedback)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-tide-action/25 border border-tide-action/50 px-4 py-2 text-xs font-semibold text-tide-glacial shadow-tideGlow hover:bg-tide-action/35 transition-colors disabled:opacity-50"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Aprovar e Executar
+            </button>
+          </div>
+
+          {showAdjust && (
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={feedback}
+                onChange={(e) => setFeedback(e.target.value)}
+                placeholder="O que deseja ajustar no plano?"
+                className="flex-1 rounded-xl border border-tide-light/15 bg-abyss/80 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-tide-action"
+              />
+              <button
+                type="button"
+                disabled={busy || !feedback.trim()}
+                onClick={async () => {
+                  await onAdjust(feedback.trim());
+                  setFeedback("");
+                  setShowAdjust(false);
+                }}
+                className="rounded-xl border border-tide-light/25 bg-tide-light/15 px-3.5 py-2 text-xs font-medium text-tide-glacial hover:border-tide-light/40 hover:bg-tide-light/25 transition-colors disabled:opacity-45"
+              >
+                Replanejar
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </motion.div>
   );
 });

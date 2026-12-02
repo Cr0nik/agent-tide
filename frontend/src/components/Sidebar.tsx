@@ -452,10 +452,10 @@ export const Sidebar = memo(function Sidebar({
               e.stopPropagation();
               openThreadMenu(t.id, e.currentTarget.getBoundingClientRect());
             }}
-            className={`rounded-md p-0.5 text-slate-400 hover:bg-abyss hover:text-tide-light transition-colors ${
+            className={`rounded-md p-0.5 text-slate-400 hover:bg-abyss hover:text-tide-light transition-colors inline-flex ${
               menuState?.threadId === t.id
-                ? "inline-flex bg-abyss text-tide-light"
-                : "hidden group-hover:inline-flex group-focus-within:inline-flex"
+                ? "bg-abyss text-tide-light opacity-100"
+                : "opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
             }`}
             title="Opções da conversa (fixar, cor, renomear, reordenar)"
             aria-label={`Opções da conversa ${t.title}`}
@@ -1034,7 +1034,10 @@ export const Sidebar = memo(function Sidebar({
         (() => {
           const targetThread = threads.find((x) => x.id === menuState.threadId);
           if (!targetThread) return null;
-          const sameGroup = threads.filter((x) => x.pinned === targetThread.pinned);
+          const targetKey = projectKey(targetThread.project_dir);
+          const sameGroup = visibleThreads.filter(
+            (x) => projectKey(x.project_dir) === targetKey && x.pinned === targetThread.pinned
+          );
           const groupIdx = sameGroup.findIndex((x) => x.id === targetThread.id);
           const canMoveUp = groupIdx > 0;
           const canMoveDown = groupIdx >= 0 && groupIdx < sameGroup.length - 1;

@@ -138,7 +138,7 @@ class OrchestratorEngine:
         defaults = {
             "mode": "power",
             "cross_review": True,
-            "dry_run": True,
+            "dry_run": False,
             "default_project_dir": str(get_repo_root()),
             "model_profiles": {},
         }

@@ -13,12 +13,37 @@ from pathlib import Path
 from typing import Any
 
 import tomlkit
+import yaml
 
 from backend.paths import get_bundled_skills_dir, get_master_rules_path, get_user_home
 from backend.scripts.sync_rules import compute_rules_hash, inspect_rule_file
 from backend.scripts.sync_skills import compute_skill_hash, list_bundled_skills
 
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
+_SECRET_FLAG_RE = re.compile(r"^--?(?:api[-_]?key|token|secret|password|auth[-_]?token|key)$", re.I)
+_SECRET_ASSIGN_RE = re.compile(r"^(--?[\w-]*(?:key|token|secret|password)[\w-]*=)(.+)$", re.I)
+
+
+def _redact_mcp_args(args: list[Any] | None) -> str:
+    """Render MCP CLI args while masking sensitive API keys/tokens before exposing in UI."""
+    redacted: list[str] = []
+    mask_next = False
+    for raw in args or []:
+        token = str(raw)
+        if mask_next:
+            redacted.append("••••")
+            mask_next = False
+            continue
+        if _SECRET_FLAG_RE.match(token):
+            redacted.append(token)
+            mask_next = True
+            continue
+        assign = _SECRET_ASSIGN_RE.match(token)
+        if assign:
+            redacted.append(f"{assign.group(1)}••••")
+            continue
+        redacted.append(token)
+    return " ".join(redacted)[:140]
 
 
 def _parse_skill_frontmatter(skill_md: Path) -> tuple[str, str]:
@@ -28,11 +53,24 @@ def _parse_skill_frontmatter(skill_md: Path) -> tuple[str, str]:
     m = FRONTMATTER_RE.match(text)
     if m:
         block = m.group(1)
-        for line in block.splitlines():
-            if line.lower().startswith("name:"):
-                name = line.split(":", 1)[1].strip().strip('"\'')
-            elif line.lower().startswith("description:"):
-                desc = line.split(":", 1)[1].strip().strip('"\'')
+        parsed: Any = None
+        try:
+            parsed = yaml.safe_load(block)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            if parsed.get("name"):
+                name = str(parsed["name"]).strip()
+            if parsed.get("description"):
+                desc = " ".join(str(parsed["description"]).split())
+        else:
+            for line in block.splitlines():
+                if line.lower().startswith("name:"):
+                    name = line.split(":", 1)[1].strip().strip('"\'')
+                elif line.lower().startswith("description:"):
+                    val = line.split(":", 1)[1].strip().strip('"\'')
+                    if val not in {">", ">-", "|", "|-"}:
+                        desc = val
     if not desc:
         for line in text.splitlines():
             clean = line.strip().lstrip("# ").strip()
@@ -157,7 +195,7 @@ def discover_mcps(home_dir: Path | None = None) -> list[dict[str, Any]]:
                 "name": name,
                 "surfaces": [],
                 "command": command,
-                "args_preview": " ".join(str(a) for a in (args or []))[:120],
+                "args_preview": _redact_mcp_args(args),
                 "is_economy_core": name in {"handoff", "codegraph", "context-mode", "playwright"},
             },
         )

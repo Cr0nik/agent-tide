@@ -163,13 +163,16 @@ def create_app(
 
     @app.put("/api/settings/orchestrator")
     def put_orchestrator_settings(body: OrchestratorSettingsRequest) -> dict[str, Any]:
-        return orch.update_orchestrator_settings(
+        updated = orch.update_orchestrator_settings(
             mode=body.mode,
             cross_review=body.cross_review,
             dry_run=body.dry_run,
             default_project_dir=body.default_project_dir,
             model_profiles=body.model_dump(exclude_none=True).get("model_profiles"),
         )
+        if body.dry_run is not None:
+            state_store.update_app_settings({"default_dry_run": bool(body.dry_run)})
+        return updated
 
     @app.get("/api/usage/summary")
     def get_usage_summary(refresh: bool = False) -> dict[str, Any]:
@@ -574,6 +577,8 @@ def create_app(
     def put_app_settings(body: AppSettingsUpdateRequest) -> dict[str, Any]:
         patch = body.model_dump(exclude_none=True)
         updated = state_store.update_app_settings(patch)
+        if "default_dry_run" in patch:
+            orch.update_orchestrator_settings(dry_run=bool(patch["default_dry_run"]))
         if "voice_pronunciation" in patch or "voice_custom_greeting" in patch or "user_name" in patch:
             clear_tts_cache()
         return updated

@@ -43,7 +43,7 @@ function openResponseTab(snapshot: ChatSnapshot) {
 const DEFAULT_SETTINGS: OrchestratorSettings = {
   mode: "power",
   cross_review: true,
-  dry_run: true,
+  dry_run: false,
   default_project_dir: "",
   provider_order: ["gemini", "claude", "codex"],
   model_profiles: {},
@@ -645,7 +645,16 @@ export default function App() {
       .then(() => api.updateOrchestratorSettings(patch));
     pendingSettingsUpdate.current = request;
     try {
-      setSettings(await request);
+      const saved = await request;
+      setSettings(saved);
+      if (patch.dry_run !== undefined) {
+        setAppSettings((prev) => ({ ...prev, default_dry_run: saved.dry_run }));
+        setActiveChat((current) =>
+          current && current.thread.id === DRAFT_CHAT_ID
+            ? { ...current, thread: { ...current.thread, dry_run: saved.dry_run } }
+            : current
+        );
+      }
     } catch (error) {
       setErrorBanner(error instanceof Error ? error.message : "Erro ao salvar o perfil do orquestrador.");
     }
@@ -688,6 +697,14 @@ export default function App() {
     try {
       const saved = await api.updateAppSettings(patch);
       setAppSettings({ ...DEFAULT_APP_SETTINGS, ...saved });
+      if (patch.default_dry_run !== undefined) {
+        setSettings((prev) => ({ ...prev, dry_run: saved.default_dry_run }));
+        setActiveChat((current) =>
+          current && current.thread.id === DRAFT_CHAT_ID
+            ? { ...current, thread: { ...current.thread, dry_run: saved.default_dry_run } }
+            : current
+        );
+      }
       if (patch.chat_default_models) {
         const currentProviders = providersRef.current;
         const currentSettings = settingsRef.current;

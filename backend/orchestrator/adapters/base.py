@@ -258,23 +258,28 @@ class BaseCLIAdapter(ABC):
 
     def resolve_profile(self, mode: str, role: str) -> tuple[str, str]:
         """Resolve `(model, effort)` for a given execution mode (`eco`|`standard`|`power`)
-        and role (`planner`|`executor`|`escalation`)."""
+        and role (`planner`|`executor`|`escalation`), validating against live discovered models."""
         profiles = self.config.get("profiles") or {}
         profile = profiles.get(mode) or profiles.get("standard") or {}
         spec = profile.get(role)
         if isinstance(spec, dict) and spec.get("model"):
-            return str(spec["model"]), str(spec.get("effort") or "")
+            model, effort = str(spec["model"]), str(spec.get("effort") or "")
+        else:
+            tier_map = {
+                ("eco", "planner"): "planner",
+                ("eco", "executor"): "executor_eco",
+                ("standard", "planner"): "planner",
+                ("standard", "executor"): "executor_standard",
+                ("power", "planner"): "planner",
+                ("power", "executor"): "executor_power",
+            }
+            tier = "escalation" if role == "escalation" else tier_map.get((mode, role), "executor_standard")
+            model, effort = self.get_model(tier), self.get_effort(tier)
 
-        tier_map = {
-            ("eco", "planner"): "planner",
-            ("eco", "executor"): "executor_eco",
-            ("standard", "planner"): "planner",
-            ("standard", "executor"): "executor_standard",
-            ("power", "planner"): "planner",
-            ("power", "executor"): "executor_power",
-        }
-        tier = "escalation" if role == "escalation" else tier_map.get((mode, role), "executor_standard")
-        return self.get_model(tier), self.get_effort(tier)
+        if self._model_catalog and model not in self._model_catalog:
+            fallback_opt = next(iter(self._model_catalog.values()))
+            return self.resolve_model_choice(str(fallback_opt["id"]), effort)
+        return self.resolve_model_choice(model, effort)
 
     @abstractmethod
     def resolve_binary(self) -> str | None:

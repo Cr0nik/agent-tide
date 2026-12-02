@@ -119,6 +119,17 @@ def _public_attachment(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _truncate_title(text: str, limit: int = 56) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    clipped = clean[:limit]
+    cut = clipped.rfind(" ")
+    if cut >= 28:
+        clipped = clipped[:cut]
+    return clipped.rstrip(" ,;:-([") + "…"
+
+
 def _derive_chat_title(clean_content: str, attachments: list[dict[str, Any]]) -> str:
     """Derive a clean conversation title from the first user message or attachment."""
     if clean_content:
@@ -132,11 +143,11 @@ def _derive_chat_title(clean_content: str, attachments: list[dict[str, Any]]) ->
             candidates.append(stripped)
         for line in candidates:
             if line.lower().rstrip(":") not in generic_headings:
-                return line[:56]
+                return _truncate_title(line, 56)
         if candidates:
-            return candidates[0][:56]
+            return _truncate_title(candidates[0], 56)
     if attachments:
-        return f"Anexo: {attachments[0]['original_name']}"[:56]
+        return _truncate_title(f"Anexo: {attachments[0]['original_name']}", 56)
     return ""
 
 

@@ -141,12 +141,17 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     skill_dir = fake_home / ".agents" / "skills" / "demo-skill"
     skill_dir.mkdir(parents=True)
     (skill_dir / "SKILL.md").write_text(
-        "---\nname: demo-skill\ndescription: Skill de teste isolada\n---\n# Demo\nCorpo da skill.\n",
+        "---\nname: demo-skill\ndescription: >-\n  Skill de teste isolada\n  com descrição multiline.\n---\n# Demo\nCorpo da skill.\n",
         encoding="utf-8",
     )
     (fake_home / ".gemini" / "config").mkdir(parents=True)
     (fake_home / ".gemini" / "config" / "mcp_config.json").write_text(
-        json.dumps({"mcpServers": {"handoff": {"command": "python", "args": ["server.py"]}}}),
+        json.dumps({
+            "mcpServers": {
+                "handoff": {"command": "python", "args": ["server.py"]},
+                "secret-mcp": {"command": "npx", "args": ["-y", "demo-mcp", "--api-key", "sk-secret-12345"]},
+            }
+        }),
         encoding="utf-8",
     )
 
@@ -171,12 +176,16 @@ def test_chats_project_branches_and_customizations_api(tmp_path: Path) -> None:
     app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
     client = TestClient(app)
 
-    # 1. Customizations overview discovers skills + MCPs + rules
+    # 1. Customizations overview discovers skills (multiline YAML descriptions) + MCPs (redacted secrets) + rules
     ov = client.get(f"/api/customizations/overview?project_dir={repo}")
     assert ov.status_code == 200
     ov_data = ov.json()
-    assert any(s["name"] == "demo-skill" for s in ov_data["skills"])
+    demo_skill = next(s for s in ov_data["skills"] if s["name"] == "demo-skill")
+    assert "Skill de teste isolada com descrição multiline." == demo_skill["description"]
     assert any(m["name"] == "handoff" for m in ov_data["mcps"])
+    secret_mcp = next(m for m in ov_data["mcps"] if m["name"] == "secret-mcp")
+    assert "sk-secret-12345" not in secret_mcp["args_preview"]
+    assert "--api-key ••••" in secret_mcp["args_preview"]
 
     skill_path = next(s["path"] for s in ov_data["skills"] if s["name"] == "demo-skill")
     sk = client.get("/api/customizations/skill", params={"path": skill_path})
@@ -698,3 +707,53 @@ def test_chat_permission_modes_cli_flags_and_api(tmp_path: Path) -> None:
     assert snap["thread"]["permission_mode"] == "auto"
     assert snap["messages"][1]["metadata"]["permission_mode"] == "auto"
     assert "Auto" in snap["messages"][1]["content"]
+
+
+def test_dry_run_sync_retired_profile_fallback_and_title_truncation(tmp_path: Path) -> None:
+    from backend.orchestrator.chat_service import _derive_chat_title
+
+    store = StateStore(db_path=tmp_path / "sync_test.db")
+    engine = OrchestratorEngine(store=store, home_dir=tmp_path, dry_run_step_delay_s=0.0)
+    app = create_app(store=store, engine=engine, dry_run_step_delay_s=0.0)
+    client = TestClient(app)
+
+    # 1. Both settings start with dry_run=False and stay synced bi-directionally
+    assert client.get("/api/settings/orchestrator").json()["dry_run"] is False
+    assert client.get("/api/settings/app").json()["default_dry_run"] is False
+
+    assert client.put("/api/settings/orchestrator", json={"dry_run": True}).json()["dry_run"] is True
+    assert client.get("/api/settings/app").json()["default_dry_run"] is True
+
+    assert client.put("/api/settings/app", json={"default_dry_run": False}).json()["default_dry_run"] is False
+    assert client.get("/api/settings/orchestrator").json()["dry_run"] is False
+
+    # 2. Retired profile model falls back to live catalog model when catalog is populated
+    adapter = engine.adapters["gemini"]
+    orig_profiles = adapter.config.get("profiles")
+    try:
+        adapter.config["profiles"] = {
+            "eco": {"executor": {"model": "gemini-3.8-retired-model", "effort": "medium"}}
+        }
+        adapter._model_catalog = {
+            "gemini-4-hydrogen-medium": {
+                "id": "gemini-4-hydrogen-medium",
+                "label": "Gemini 4 Hydrogen",
+                "default_effort": "medium",
+                "supported_efforts": ["low", "medium", "high"],
+                "effort_models": {"medium": "gemini-4-hydrogen-medium"},
+            }
+        }
+        resolved_model, resolved_effort = adapter.resolve_profile("eco", "executor")
+    finally:
+        adapter.config["profiles"] = orig_profiles
+    assert resolved_model == "gemini-4-hydrogen-medium"
+    assert resolved_effort == "medium"
+
+    # 3. Auto-derived chat title truncates cleanly on word boundary with ellipsis
+    long_prompt = "Critique a arquitetura atual e liste riscos e pontos [NÃO VERIFICADO] antes de alterar código."
+    title = _derive_chat_title(long_prompt, [])
+    assert title.endswith("…")
+    assert len(title) <= 57
+    assert not title.endswith("[NÃ")
+    assert "pontos…" in title
+    assert _derive_chat_title("Curto", []) == "Curto"
