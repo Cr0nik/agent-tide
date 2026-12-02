@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, subscribeTideEvents } from "./api";
 import { ChatWorkspace, type LiveTurnInfo } from "./components/ChatWorkspace";
+import { requestedTab } from "./components/ChatResponse";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SubscriptionDrawer } from "./components/SubscriptionDrawer";
 import { WaveCanvas } from "./components/WaveCanvas";
@@ -31,6 +32,12 @@ import type {
   ProviderInfo,
   TideEvent,
 } from "./types";
+
+function openResponseTab(snapshot: ChatSnapshot) {
+  const last = snapshot.messages.at(-1);
+  const url = snapshot.thread.browser_enabled && requestedTab(last);
+  if (url && document.visibilityState === "visible") window.open(url, "_blank", "noopener,noreferrer");
+}
 
 const DEFAULT_SETTINGS: OrchestratorSettings = {
   mode: "power",
@@ -170,6 +177,8 @@ export default function App() {
   const pendingSettingsUpdate = useRef<Promise<unknown>>(Promise.resolve());
   activeChatRef.current = activeChat;
   const activeChatIdRef = useRef<string | null>(null);
+  const chatRevision = useRef(0);
+  const browserRun = useRef<string | null>(null);
   const providersRef = useRef<ProviderInfo[]>(providers);
   providersRef.current = providers;
   const appSettingsRef = useRef<AppUserSettings>(appSettings);
@@ -223,11 +232,18 @@ export default function App() {
   }, []);
 
   const refreshActiveChat = useCallback(async (threadId: string) => {
+    const request = ++chatRevision.current;
     try {
       const snap = await api.getChat(threadId);
       // Guard against stale async fetch overwriting a newly opened conversation
-      if (activeChatIdRef.current === threadId) {
+      if (activeChatIdRef.current === threadId && request === chatRevision.current) {
         setActiveChat(snap);
+        const last = snap.messages.at(-1);
+        if (browserRun.current && last?.metadata.execution_report &&
+            last.metadata.orchestrated_run_id === browserRun.current && requestedTab(last)) {
+          browserRun.current = null;
+          openResponseTab(snap);
+        }
       }
     } catch {
       // ignore
@@ -509,7 +525,9 @@ export default function App() {
           if (evtThreadId && toProvider) {
             setThreadLiveActivity(
               evtThreadId,
-              fromProvider
+              evt.payload?.image_fallback
+                ? `Tentando gerar a imagem com ${providerDisplayName(toProvider)}...`
+                : fromProvider
                 ? `Cota esgotada em ${providerDisplayName(fromProvider)} — continuando em ${providerDisplayName(toProvider)}...`
                 : `Continuando em ${providerDisplayName(toProvider)}...`
             );
@@ -1019,7 +1037,11 @@ export default function App() {
           web_search_enabled: thread.web_search_enabled ?? true,
           browser_enabled: thread.browser_enabled ?? true,
         });
-        if (activeChatIdRef.current === thread.id) setActiveChat(updated);
+        if (activeChatIdRef.current === thread.id) {
+          chatRevision.current++;
+          setActiveChat(updated);
+          openResponseTab(updated);
+        }
         void Promise.all([refreshChats(), refreshProviders()]);
         const lastAssistant = [...updated.messages]
           .reverse()
@@ -1053,20 +1075,28 @@ export default function App() {
     [ensurePersistedChat, refreshActiveChat, refreshChats, refreshProviders, setChatBusy]
   );
 
-  const handleRetryChatMessage = useCallback(async (messageId: string) => {
+  const regenerateMessage = useCallback(async (messageId: string, content?: string) => {
     const threadId = activeChatRef.current?.thread.id;
-    if (!threadId || threadId === DRAFT_CHAT_ID) return;
+    if (!threadId || threadId === DRAFT_CHAT_ID) return false;
     setChatBusy(threadId, true);
     setErrorBanner(null);
     try {
-      const snapshot = await api.retryChatMessage(threadId, messageId);
-      if (activeChatIdRef.current === threadId) setActiveChat(snapshot);
+      const snapshot = content === undefined
+        ? await api.retryChatMessage(threadId, messageId)
+        : await api.editChatMessage(threadId, messageId, content);
+      if (activeChatIdRef.current === threadId) {
+        chatRevision.current++;
+        setActiveChat(snapshot);
+        openResponseTab(snapshot);
+      }
       void Promise.all([refreshChats(), refreshProviders()]);
+      return true;
     } catch (err) {
       if (activeChatIdRef.current === threadId) {
         setErrorBanner(err instanceof Error ? err.message : "Erro ao tentar novamente.");
       }
       await refreshActiveChat(threadId);
+      return false;
     } finally {
       setChatBusy(threadId, false);
       setLiveActivityByThread((prev) => {
@@ -1083,6 +1113,10 @@ export default function App() {
       });
     }
   }, [refreshActiveChat, refreshChats, refreshProviders, setChatBusy]);
+
+  const handleRetryChatMessage = useCallback(async (messageId: string) => {
+    await regenerateMessage(messageId);
+  }, [regenerateMessage]);
 
   const handleStopChat = useCallback(async () => {
     const cur = activeChatRef.current;
@@ -1123,6 +1157,7 @@ export default function App() {
     setChatBusy(cur.thread.id, true);
     try {
       await api.resumeRun(runId);
+      browserRun.current = runId;
       await refreshActiveChat(cur.thread.id);
     } finally {
       setChatBusy(cur.thread.id, false);
@@ -1148,6 +1183,7 @@ export default function App() {
       setChatBusy(cur.thread.id, true);
       try {
         await api.approveRun(runId, note);
+        browserRun.current = runId;
         await refreshActiveChat(cur.thread.id);
       } finally {
         setChatBusy(cur.thread.id, false);
@@ -1180,6 +1216,7 @@ export default function App() {
       setChatBusy(cur.thread.id, true);
       try {
         await api.resumeFlaw(runId, note, action);
+        browserRun.current = runId;
         await refreshActiveChat(cur.thread.id);
       } finally {
         setChatBusy(cur.thread.id, false);
@@ -1299,6 +1336,7 @@ export default function App() {
             liveTurn={liveTurnByThread[activeChat.thread.id]}
             onSendMessage={handleSendChatMessage}
             onRetryMessage={handleRetryChatMessage}
+            onEditMessage={regenerateMessage}
             onStopChat={handleStopChat}
             onEnsureThread={handleEnsureThreadId}
             onRefreshAfterVoiceTurn={handleRefreshAfterVoiceTurn}

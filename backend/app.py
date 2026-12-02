@@ -20,6 +20,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from backend.db.store import StateStore
+from backend.orchestrator.artifacts import output_folder, published_file
 from backend.orchestrator.chat_service import ChatService
 from backend.orchestrator.customizations import (
     create_git_worktree,
@@ -40,6 +41,7 @@ from backend.orchestrator.models import (
     CreateChatRequest,
     CreateRunRequest,
     CreateWorktreeRequest,
+    EditChatMessageRequest,
     OrchestratorSettingsRequest,
     PromoteChatRequest,
     ProviderOrderRequest,
@@ -401,6 +403,22 @@ def create_app(
             filename=original_name,
         )
 
+    @app.get("/api/chats/{thread_id}/artifacts/{message_id}/{name}")
+    def open_artifact(thread_id: str, message_id: str, name: str) -> FileResponse:
+        with state_store.connect() as conn:
+            row = conn.execute("SELECT metadata FROM chat_messages WHERE thread_id=? AND id=? AND role='assistant'",
+                               (thread_id, message_id)).fetchone()
+        artifacts = json.loads(row["metadata"]).get("artifacts", []) if row else []
+        artifact = next((item for item in artifacts if item["name"] == name), None)
+        if not artifact:
+            raise HTTPException(status_code=404, detail="Artefato não encontrado.")
+        path = published_file(output_folder(state_store.db_path, thread_id, message_id), name)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Artefato não encontrado.")
+        return FileResponse(path, media_type=artifact["mime_type"], filename=name, content_disposition_type="inline",
+                            headers={"Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+                                     "X-Content-Type-Options": "nosniff"})
+
     @app.delete("/api/chats/{thread_id}/attachments/{attachment_id}")
     def delete_chat_attachment_file(thread_id: str, attachment_id: str) -> dict[str, Any]:
         ok = chats.delete_attachment(thread_id, attachment_id)
@@ -432,6 +450,18 @@ def create_app(
             msg = str(exc)
             status = 404 if "não encontrada" in msg else 400
             raise HTTPException(status_code=status, detail=msg)
+
+    @app.patch("/api/chats/{thread_id}/messages/{message_id}")
+    def edit_chat_message(thread_id: str, message_id: str, body: EditChatMessageRequest) -> dict[str, Any]:
+        lock = chats.turn_lock(thread_id)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="Aguarde a resposta atual terminar.")
+        try:
+            return chats.send_message(thread_id, content=body.content, edit_message_id=message_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404 if "não encontrada" in str(exc) else 409, detail=str(exc))
+        finally:
+            lock.release()
 
     @app.post("/api/chats/{thread_id}/messages/{message_id}/retry")
     def retry_chat_message(thread_id: str, message_id: str) -> dict[str, Any]:

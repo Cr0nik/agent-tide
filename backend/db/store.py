@@ -875,6 +875,35 @@ class StateStore:
             ).fetchone()
         return self._row_to_message(row)  # type: ignore[arg-type]
 
+    def rewind_chat(self, thread_id: str, message_id: str, content: str, *, restart_plan: bool) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT rowid, created_at FROM chat_messages WHERE thread_id=? AND id=? AND role='user'",
+                (thread_id, message_id),
+            ).fetchone()
+            if not target:
+                raise ValueError("Mensagem enviada não encontrada.")
+            run = conn.execute(
+                "SELECT r.id, r.status FROM runs r JOIN chat_threads t ON t.linked_run_id=r.id WHERE t.id=?",
+                (thread_id,),
+            ).fetchone()
+            if run and run["status"] in {"planning", "critique_gate", "cross_review", "executing", "failover"}:
+                raise ValueError("Pause o Orquestrador antes de editar a conversa.")
+            later = "SELECT id FROM chat_messages WHERE thread_id=? AND (created_at, rowid) > (?, ?)"
+            args = (thread_id, target["created_at"], target["rowid"])
+            if run and (restart_plan or conn.execute(
+                f"SELECT 1 FROM chat_messages WHERE id IN ({later}) AND json_extract(metadata,'$.orchestrated_run_id')=? LIMIT 1",
+                (*args, run["id"]),
+            ).fetchone()):
+                conn.execute("UPDATE runs SET chat_thread_id='' WHERE id=?", (run["id"],))
+                conn.execute("UPDATE chat_threads SET linked_run_id='' WHERE id=?", (thread_id,))
+            conn.execute(f"DELETE FROM chat_attachments WHERE thread_id=? AND message_id IN ({later})", (thread_id, *args))
+            conn.execute(f"DELETE FROM chat_messages WHERE id IN ({later})", args)
+            conn.execute("UPDATE chat_messages SET content=? WHERE id=?", (content, message_id))
+            conn.execute("UPDATE chat_threads SET cli_session_id='', updated_at=? WHERE id=?",
+                         (utc_now(), thread_id))
+
     def list_chat_messages(self, thread_id: str, limit: int = 200) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(

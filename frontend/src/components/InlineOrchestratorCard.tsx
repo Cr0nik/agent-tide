@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
@@ -54,30 +54,7 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
 }: InlineOrchestratorCardProps) {
   const { run, checkpoints, critiques, decisions, events } = snapshot;
   const storageKey = `agent-tide:run-collapsed:${run.id}`;
-  const [collapsed, setCollapsed] = useState(() => {
-    if (run.status === "awaiting_approval" || run.status === "paused_flaw") return false;
-    return window.localStorage.getItem(storageKey) === "1";
-  });
-  const prevStateRef = useRef<{ status: string; updatedAt: string }>({
-    status: run.status,
-    updatedAt: run.updated_at,
-  });
-
-  // Automatically reveal the card whenever a plan/replan finishes awaiting approval or needs a flaw decision
-  useEffect(() => {
-    const prev = prevStateRef.current;
-    const statusChanged = prev.status !== run.status;
-    const replanUpdated =
-      run.status === "awaiting_approval" && prev.updatedAt !== run.updated_at;
-    prevStateRef.current = { status: run.status, updatedAt: run.updated_at };
-    if (
-      (statusChanged && (run.status === "awaiting_approval" || run.status === "paused_flaw")) ||
-      replanUpdated
-    ) {
-      setCollapsed(false);
-      window.localStorage.removeItem(storageKey);
-    }
-  }, [run.status, run.updated_at, storageKey]);
+  const [collapsed, setCollapsed] = useState(() => window.localStorage.getItem(storageKey) === "1");
   const [showCritiqueDetails, setShowCritiqueDetails] = useState(true);
   const [showAdjust, setShowAdjust] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -257,7 +234,7 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
         )}
       </div>
 
-      {isRunning && latestLogMessage && (
+      {!collapsed && isRunning && latestLogMessage && (
         <div className="flex items-center gap-2 border-b border-tide-light/10 bg-abyss/55 px-5 py-2 text-[11px] text-slate-300">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-tide-ready animate-pulse" />
           <span className="truncate font-mono text-[10.5px] text-tide-glacial">
@@ -266,7 +243,7 @@ export const InlineOrchestratorCard = memo(function InlineOrchestratorCard({
         </div>
       )}
 
-      <div id={`run-details-${run.id}`} hidden={collapsed} className="p-5 space-y-4">
+      <div id={`run-details-${run.id}`} hidden={collapsed} className="max-h-[32vh] overflow-y-auto overscroll-contain p-5 space-y-4">
         {run.status === "paused" && checkpoints.length > 0 && !replanning && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-tide-light/20 bg-tide-action/10 px-4 py-3 text-xs text-slate-200">
             <span>

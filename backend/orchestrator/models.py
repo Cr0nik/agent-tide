@@ -119,6 +119,10 @@ class ReorderChatsRequest(BaseModel):
     thread_ids: list[str] = Field(..., min_length=1)
 
 
+class EditChatMessageRequest(BaseModel):
+    content: str
+
+
 class SendChatMessageRequest(BaseModel):
     content: str = Field(default="")
     attachment_ids: list[str] = Field(default_factory=list)

@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import Markdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { ChatResponse } from "./ChatResponse";
 import {
   FileText,
   GitBranch,
@@ -77,6 +76,7 @@ interface ChatWorkspaceProps {
     localFiles?: File[]
   ) => Promise<string | null>;
   onRetryMessage: (messageId: string) => Promise<void>;
+  onEditMessage: (messageId: string, content: string) => Promise<boolean>;
   onStopChat: () => Promise<void>;
   onEnsureThread?: () => Promise<string | null>;
   onRefreshAfterVoiceTurn: () => Promise<void>;
@@ -128,15 +128,6 @@ const STARTER_PROMPTS = [
   },
 ];
 
-const markdownPlugins = [remarkGfm];
-const markdownComponents: Components = {
-  table: ({ children }) => (
-    <div className="chat-markdown-table" role="region" aria-label="Tabela da resposta" tabIndex={0}>
-      <table>{children}</table>
-    </div>
-  ),
-  img: ({ src, alt }) => src ? <a href={src}>{alt || "Abrir imagem"}</a> : alt,
-};
 const tokenNumber = new Intl.NumberFormat("pt-BR");
 const secondNumber = new Intl.NumberFormat("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const CHAT_ORB_SIZE = 38;
@@ -158,10 +149,10 @@ function responseMetrics(metadata: ChatMessage["metadata"]): string[] {
   const usage = typeof metadata.usage === "object" && metadata.usage !== null
     ? metadata.usage as Record<string, unknown>
     : undefined;
-  const tokens = usage?.total_tokens;
+  const tokens = usage?.output_tokens;
   const hasTokens = typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens > 0;
   if (hasTokens || metadata.dry_run === true) {
-    metrics.push(`${tokenNumber.format(hasTokens ? tokens : 0)} tokens`);
+    metrics.push(`${tokenNumber.format(hasTokens ? tokens : 0)} tokens de saída`);
   } else if (metrics.length || usage) {
     metrics.push("Tokens indisponíveis");
   }
@@ -265,6 +256,7 @@ interface ChatMessageItemProps {
   isSpeaking: boolean;
   onSpeak: (msgId: string, content: string) => void;
   onRetry?: (messageId: string) => Promise<void>;
+  onEdit?: ChatWorkspaceProps["onEditMessage"];
 }
 
 const ChatMessageItem = memo(function ChatMessageItem({
@@ -272,7 +264,11 @@ const ChatMessageItem = memo(function ChatMessageItem({
   isSpeaking,
   onSpeak,
   onRetry,
+  onEdit,
 }: ChatMessageItemProps) {
+  const [editing, setEditing] = useState(false);
+  const [edited, setEdited] = useState("");
+  const [copyLabel, setCopyLabel] = useState("Copiar");
   const isUser = m.role === "user";
   const attachments = extractMessageAttachments(m.metadata);
   const metrics = m.role === "assistant" ? responseMetrics(m.metadata) : [];
@@ -308,15 +304,20 @@ const ChatMessageItem = memo(function ChatMessageItem({
         <MessageAttachmentsView attachments={attachments} />
 
         {/* Body */}
-        {m.content && (m.role === "assistant" ? (
-          <div className="chat-markdown">
-            <Markdown remarkPlugins={markdownPlugins} components={markdownComponents} skipHtml>
-              {m.content}
-            </Markdown>
+        {m.role === "assistant" ? <ChatResponse message={m} /> : editing ? (
+          <div className="space-y-2">
+            <textarea aria-label="Editar mensagem enviada" autoFocus rows={3} value={edited}
+              className="w-full min-w-40 rounded-lg bg-abyss p-2" onChange={e => setEdited(e.target.value)} />
+            <p className="text-xs text-slate-400">Reenviar substitui as mensagens seguintes. Arquivos já alterados permanecem no disco.</p>
+            <button type="button" className="mr-3 text-tide-ready" disabled={!onEdit || (!edited.trim() && !attachments.length)}
+              onClick={async () => { if (await onEdit?.(m.id, edited.trim())) setEditing(false); }}>Reenviar</button>
+            <button type="button" onClick={() => setEditing(false)}>Cancelar</button>
           </div>
         ) : (
           <div className="whitespace-pre-wrap break-words">{m.content}</div>
-        ))}
+        )}
+        {isUser && !editing && onEdit && <button type="button" className="mt-2 text-xs text-tide-light"
+          onClick={() => { setEdited(m.content); setEditing(true); }}>Editar</button>}
 
         {onRetry && (
           <button
@@ -346,6 +347,11 @@ const ChatMessageItem = memo(function ChatMessageItem({
               )}
               {metrics.length > 0 && <div className="mt-0.5">{metrics.join(" · ")}</div>}
             </div>
+            <button type="button" className="ml-auto text-xs text-tide-light" aria-live="polite"
+              onClick={async () => {
+                try { await navigator.clipboard.writeText(m.content); setCopyLabel("Copiado"); }
+                catch { setCopyLabel("Falha ao copiar"); }
+              }}>{copyLabel}</button>
             <button
               type="button"
               onClick={() => onSpeak(m.id, m.content)}
@@ -384,11 +390,13 @@ const ChatMessageList = memo(function ChatMessageList({
   speakingMsgId,
   onSpeak,
   onRetryLatest,
+  onEdit,
 }: {
   messages: ChatMessage[];
   speakingMsgId: string | null;
   onSpeak: (msgId: string, content: string) => void;
   onRetryLatest?: (messageId: string) => Promise<void>;
+  onEdit?: ChatWorkspaceProps["onEditMessage"];
 }) {
   return (
     <>
@@ -398,6 +406,7 @@ const ChatMessageList = memo(function ChatMessageList({
           message={m}
           isSpeaking={speakingMsgId === m.id}
           onSpeak={onSpeak}
+          onEdit={onEdit}
           onRetry={index === messages.length - 1 ? onRetryLatest : undefined}
         />
       ))}
@@ -421,6 +430,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   liveTurn,
   onSendMessage,
   onRetryMessage,
+  onEditMessage,
   onStopChat,
   onEnsureThread,
   onRefreshAfterVoiceTurn,
@@ -442,6 +452,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 }: ChatWorkspaceProps) {
   const busy = busySince !== undefined;
   const [draft, setDraft] = useState("");
+  const previousUserId = useRef<string | undefined>(undefined);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [pendingUserAttachments, setPendingUserAttachments] = useState<ChatAttachment[]>([]);
 
@@ -464,7 +475,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [callOpen, setCallOpen] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
 
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const historyRef = useRef<HTMLDivElement | null>(null);
+  const followHistory = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prevThreadIdRef = useRef<string>(snapshot.thread.id);
@@ -576,8 +588,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   useEffect(() => {
     const switchedThread = prevThreadIdRef.current !== thread.id;
     prevThreadIdRef.current = thread.id;
-    endRef.current?.scrollIntoView({ behavior: switchedThread ? "auto" : "smooth" });
-  }, [thread.id, messages.length, pendingUserText, busy, linked_run?.run.status, linked_run?.checkpoints.length]);
+    if (switchedThread) followHistory.current = true;
+    const history = historyRef.current;
+    if (history && followHistory.current) history.scrollTop = history.scrollHeight;
+  }, [thread.id, messages.length, pendingUserText]);
 
   useEffect(() => {
     return () => {
@@ -691,6 +705,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setDraft("");
     setStagedAttachments([]);
     setUploadError(null);
+    followHistory.current = true;
+    previousUserId.current = messages.filter(m => m.role === "user").at(-1)?.id;
     setPendingUserText(text);
     setPendingUserAttachments(attachmentsToSend);
     try {
@@ -949,6 +965,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       : "J.A.R.V.I.S está pensando...");
 
   const hasPendingTurn = pendingUserText !== null || pendingUserAttachments.length > 0;
+  const latestUser = messages.filter(m => m.role === "user").at(-1);
+  const showPendingBubble = hasPendingTurn && (!latestUser || latestUser.id === previousUserId.current);
   const latest = messages[messages.length - 1];
   const latestMeta = latest?.metadata;
   const planRetryAllowed = !latestMeta?.orchestrated_run_id || (
@@ -972,7 +990,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const headerWin7d = headerPrimaryWins.find((w) => w.kind === "weekly" && w.group !== "secondary");
 
   return (
-    <div className="relative z-10 flex h-screen flex-1 flex-col">
+    <div className="relative z-10 flex h-screen min-w-0 flex-1 flex-col">
       {/* Ultra-Clean Minimal Header */}
       <header className="flex items-center justify-between gap-4 px-6 py-3 border-b border-tide-light/10 bg-[#080E18]/85">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -1073,7 +1091,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       </header>
 
       {/* Main Centered Conversation Canvas */}
-      <div className="flex-1 overflow-y-auto px-6 py-8">
+      <div ref={historyRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-8"
+        onScroll={e => {
+          const history = e.currentTarget;
+          followHistory.current = history.scrollHeight - history.scrollTop - history.clientHeight < 64;
+        }}>
         <div className={`mx-auto ${chatWidthClass} space-y-6 transition-[max-width] duration-200`}>
           {showEmptyHero ? (
             <motion.div
@@ -1136,11 +1158,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 speakingMsgId={speakingMsgId}
                 onSpeak={handleSpeakMessage}
                 onRetryLatest={canRetryLatest ? onRetryMessage : undefined}
+                onEdit={!busy && !stopping && !hasPendingTurn && !callOpen && !isRunActive ? onEditMessage : undefined}
               />
 
               {/* Optimistic User Bubble while awaiting response */}
               <AnimatePresence>
-                {hasPendingTurn && (
+                {showPendingBubble && (
                   <motion.div
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -1163,7 +1186,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
               {/* Alive Fluid Jarvis Loading Indicator (never looks frozen!) */}
               <AnimatePresence>
-                {(busy || hasPendingTurn) && (
+                {(busy || hasPendingTurn) && !(linked_run && isReplanning) && (
                   <motion.div
                     initial={{ opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -1241,28 +1264,30 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 )}
               </AnimatePresence>
 
-              {linked_run && (
-                <InlineOrchestratorCard
-                  key={linked_run.run.id}
-                  snapshot={linked_run}
-                  diffSummary={diffSummary}
-                  busy={busy}
-                  replanning={isReplanning}
-                  liveActivity={liveActivity}
-                  onApprove={onApproveRun}
-                  onAdjust={onAdjustRun}
-                  onResumeFlaw={onResumeFlaw}
-                  onPause={onPauseRun}
-                  onResume={onResumeRun}
-                  onFailover={onFailoverRun}
-                  onRefreshDiff={onRefreshDiff}
-                />
-              )}
             </>
           )}
-          <div ref={endRef} />
         </div>
       </div>
+
+      {linked_run && (
+        <div className={`mx-auto w-full shrink-0 px-6 ${chatWidthClass}`}>
+          <InlineOrchestratorCard
+            key={linked_run.run.id}
+            snapshot={linked_run}
+            diffSummary={diffSummary}
+            busy={busy}
+            replanning={isReplanning}
+            liveActivity={liveActivity}
+            onApprove={onApproveRun}
+            onAdjust={onAdjustRun}
+            onResumeFlaw={onResumeFlaw}
+            onPause={onPauseRun}
+            onResume={onResumeRun}
+            onFailover={onFailoverRun}
+            onRefreshDiff={onRefreshDiff}
+          />
+        </div>
+      )}
 
       {/* Unified Clean Floating Composer with Modes & Local Permissions */}
       <ChatComposer

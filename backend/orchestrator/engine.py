@@ -18,6 +18,7 @@ from backend.orchestrator.adapters.claude_cli import ClaudeCLIAdapter
 from backend.orchestrator.adapters.codex_cli import CodexCLIAdapter
 from backend.orchestrator.adapters.gemini_cli import GeminiCLIAdapter
 from backend.orchestrator.adapters.mock_cli import MockCLIAdapter
+from backend.orchestrator.artifacts import collect_outputs, output_folder, output_instructions
 from backend.orchestrator.cooldown import CooldownManager
 from backend.orchestrator.critique_gate import CritiqueGateResult, validate_and_parse_plan
 from backend.orchestrator.git_guard import GitGuard
@@ -850,7 +851,7 @@ class OrchestratorEngine:
             "run.awaiting_approval",
             run_id=run_id,
             provider=planner,
-            payload={"checkpoints": len(cps), "thread_id": thread_id},
+            payload={"checkpoints": len(cps), "thread_id": thread_id, "usage": res.usage},
         )
         return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
@@ -1033,16 +1034,19 @@ class OrchestratorEngine:
             self._emit("run.failed", run_id=run_id, payload={"error": error})
             snapshot = self.store.get_run_snapshot(run_id)
         thread_id = run.get("chat_thread_id")
-        if thread_id and snapshot and self.store.get_chat_thread(thread_id):
+        thread = self.store.get_chat_thread(thread_id) if thread_id else None
+        if thread and snapshot and thread["linked_run_id"] == run_id:
             report = self.execution_report(snapshot)
             if report:
+                folder = output_folder(self.store.db_path, thread_id, f"result-{run_id}")
+                report, outputs = collect_outputs(folder, report, thread["browser_enabled"])
                 workspace_changes = self.git_guard.changed_files(run["project_dir"]) if not run["dry_run"] else []
                 if workspace_changes:
                     report += "\n\nAlterações locais no workspace ao finalizar · " + ", ".join(workspace_changes)
                 message = self.store.add_chat_message(
                     thread_id=thread_id, role="assistant", content=report,
                     provider=snapshot["run"].get("active_provider") or "",
-                    metadata={"orchestrated_run_id": run_id, "execution_report": True},
+                    metadata={"orchestrated_run_id": run_id, "execution_report": True, **outputs},
                     message_id=f"result-{run_id}",
                 )
                 self._emit("chat.message_created", run_id=run_id, payload={"thread_id": thread_id, "message_id": message["id"]})
@@ -1191,6 +1195,11 @@ class OrchestratorEngine:
                 )
             else:
                 prompt = self._build_checkpoint_prompt(run, next_cp, handoff_state)
+                delivery_dirs = []
+                if linked_thread and exec_perm != "review":
+                    folder = output_folder(self.store.db_path, linked_thread["id"], f"result-{run_id}")
+                    prompt += "\n" + output_instructions(folder, exec_browser)
+                    delivery_dirs.append(folder)
                 on_line = self._make_progress_callback(
                     run_id=run_id,
                     provider=active,
@@ -1216,6 +1225,7 @@ class OrchestratorEngine:
                     permission_mode=exec_perm,
                     allow_web_search=exec_web,
                     allow_browser=exec_browser,
+                    extra_dirs=delivery_dirs,
                 )
 
             if res.cancelled or pause_ev.is_set():

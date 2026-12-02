@@ -361,6 +361,66 @@ def test_retry_reuses_chat_session_message_and_attachment(tmp_path: Path, monkey
     assert client.post(f"{path}/messages/{reply_id}/retry").status_code == 409
 
 
+def test_edit_rewinds_session_and_publishes_only_the_replacement_artifact(tmp_path: Path, monkeypatch) -> None:
+    client, store, engine = _make_env(tmp_path, monkeypatch)
+    thread = client.post("/api/chats", json={"provider": "codex", "dry_run": False}).json()["thread"]["id"]
+    root = f"/api/chats/{thread}"
+    calls = []
+
+    def invoke(**options):
+        calls.append(options)
+        folder = next(d for d in options["extra_dirs"] if d.parent.name == "outputs")
+        (folder / "entrega final.txt").write_text("entrega", encoding="utf-8")
+        return AdapterResult(True, "codex", options["model_override"], session_id="sessao",
+                             output_text="Pronto.\n[[abrir-aba:entrega final.txt]]")
+
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", invoke)
+    client.post(f"{root}/messages", json={"content": "contexto mantido"})
+    attachment = client.post(f"{root}/attachments", files={"files": ("foto.png", b"sample", "image/png")}).json()["attachments"][0]
+    before = client.post(f"{root}/messages", json={"content": "substituir", "attachment_ids": [attachment["id"]]}).json()
+    target, old_reply = before["messages"][-2:]
+    old_url = old_reply["metadata"]["open_tab"]
+    assert client.get(old_url).text == "entrega"
+    client.post(f"{root}/messages", json={"content": "futuro descartado"})
+    with client.app.state.chats.turn_lock(thread):
+        assert client.patch(f"{root}/messages/{target['id']}", json={"content": "editar"}).status_code == 409
+    result = client.patch(f"{root}/messages/{target['id']}", json={"content": "texto corrigido"})
+    assert result.status_code == 200
+    messages = result.json()["messages"]
+    assert len(messages) == 4 and messages[2]["id"] == target["id"]
+    assert messages[2]["content"] == "texto corrigido" and calls[-1]["session_id"] == ""
+    prompt = calls[-1]["prompt"]
+    assert "contexto mantido" in prompt and "substituir" not in prompt and "futuro descartado" not in prompt
+    assert calls[-1]["image_paths"] and attachment["id"] == messages[2]["metadata"]["attachments"][0]["id"]
+    assert client.get(old_url).status_code == 404
+    delivered = client.get(messages[-1]["metadata"]["open_tab"])
+    assert delivered.text == "entrega" and delivered.headers["content-disposition"].startswith("inline")
+    assert client.get(messages[-1]["metadata"]["open_tab"].replace(thread, "other-thread")).status_code == 404
+    monkeypatch.setattr(engine.adapters["codex"], "invoke", lambda **kw: AdapterResult(
+        True, "codex", kw["model_override"], output_text="[[abrir-aba:entrega final.txt]]",
+    ))
+    reopened = client.post(f"{root}/messages", json={"content": "Abra o arquivo anterior"}).json()
+    assert reopened["messages"][-1]["metadata"]["open_tab"] == messages[-1]["metadata"]["open_tab"]
+    disabled = client.post(f"{root}/messages", json={"content": "Abra novamente", "browser_enabled": False}).json()
+    assert "open_tab" not in disabled["messages"][-1]["metadata"]
+
+
+def test_edit_orchestrated_feedback_starts_at_previous_plan(tmp_path: Path, monkeypatch) -> None:
+    client, store, _ = _make_env(tmp_path, monkeypatch)
+    thread = client.post("/api/chats", json={"dry_run": True, "orchestrator_enabled": True}).json()["thread"]["id"]
+    path = f"/api/chats/{thread}/messages"
+    first = client.post(path, json={"content": "Preparar o catálogo"}).json()
+    second = client.post(path, json={"content": "Alternativa descartada"}).json()
+    target = second["messages"][-2]["id"]
+    revised = client.patch(f"{path}/{target}", json={"content": "Nova diretriz"}).json()
+    revised_run = revised["linked_run"]["run"]
+    assert revised_run["id"] != first["linked_run"]["run"]["id"]
+    assert store.get_run(first["linked_run"]["run"]["id"])["chat_thread_id"] == ""
+    assert "Preparar o catálogo" in revised_run["goal"] and "Nova diretriz" in revised_run["goal"]
+    assert "Alternativa descartada" not in revised_run["goal"]
+    assert revised["messages"][-2]["id"] == target and len(revised["messages"]) == 4
+
+
 def test_retry_recovers_persisted_message_without_response(tmp_path: Path, monkeypatch) -> None:
     client, store, engine = _make_env(tmp_path, monkeypatch)
     thread_id = client.post("/api/chats", json={"provider": "codex", "dry_run": False}).json()["thread"]["id"]
@@ -625,3 +685,30 @@ def test_adapter_default_invoke_has_no_timeout_and_voice_has_no_kill_timer(
     assert events and events[-1]["type"] == "done"
     assert events[-1]["text"] == "Pronto"
 
+
+@pytest.mark.parametrize("available", [True, False])
+def test_image_generation_fallback(tmp_path: Path, monkeypatch, available: bool) -> None:
+    client, _, engine = _make_env(tmp_path, monkeypatch)
+    thread = client.post("/api/chats", json={"provider": "codex", "dry_run": False}).json()["thread"]["id"]
+    attempted = []
+
+    def invoke(provider, **options):
+        attempted.append(provider)
+        if provider == "gemini" and available:
+            folder = next(d for d in options["extra_dirs"] if d.parent.name == "outputs")
+            (folder / "teste.png").write_bytes(b"image fixture")
+            response = "Imagem entregue."
+        else:
+            response = "AGENT_TIDE_IMAGE_UNAVAILABLE"
+        return AdapterResult(True, provider, options["model_override"], output_text=response)
+
+    from functools import partial
+    for provider, adapter in engine.adapters.items():
+        monkeypatch.setattr(adapter, "invoke", partial(invoke, provider))
+    reply = client.post(f"/api/chats/{thread}/messages", json={"content": "Gere uma imagem"}).json()["messages"][-1]
+    if available:
+        assert attempted == ["codex", "gemini"]
+        assert reply["provider"] == "gemini" and reply["metadata"]["artifacts"][0]["name"] == "teste.png"
+    else:
+        assert attempted == ["codex", "gemini", "claude"]
+        assert "Nenhuma assinatura disponível conseguiu gerar" in reply["content"]

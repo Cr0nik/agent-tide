@@ -18,6 +18,7 @@ from backend.db.store import utc_now
 from backend.orchestrator.adapters.base import AdapterResult
 from backend.orchestrator.adapters.codex_cli import CodexCLIAdapter
 from backend.orchestrator.adapters.gemini_cli import GeminiCLIAdapter
+from backend.orchestrator.artifacts import BROWSER_INSTRUCTION, collect_outputs, output_folder, output_instructions
 from backend.orchestrator.customizations import inspect_git_branches
 from backend.orchestrator.engine import OrchestratorEngine
 from backend.orchestrator.voice import build_jarvis_voice_prompt, stream_agy_voice_turn
@@ -391,6 +392,7 @@ class ChatService:
                 continue
             role = "Usuário" if message["role"] == "user" else "Assistente"
             attached = files_by_message.get(message["id"], [])
+            attached = [*attached, *(a["url"] for a in meta.get("artifacts", []))]
             if meta.get("stopped"):
                 body = (
                     f"[Execução interrompida pelo usuário. Saída parcial: {partial}]"
@@ -399,6 +401,8 @@ class ChatService:
                 )
             else:
                 body = partial or message["content"]
+                if meta.get("plan_markdown"):
+                    body += "\n" + meta["plan_markdown"]
             turns.append(f"{role}: {body}" + ("\nAnexos: " + " | ".join(attached) if attached else ""))
         dirs = [self._get_thread_attachments_dir(thread_id)] if attachments else []
         recent = []
@@ -444,6 +448,7 @@ class ChatService:
                              error_summary="Nenhuma assinatura disponível para continuar esta conversa.")
         cold_history: tuple[str, list[Path]] | None = None
         spoken = ""
+        image_unavailable = False
         for provider in order:
             if cancel_event is not None and cancel_event.is_set():
                 return AdapterResult(
@@ -490,6 +495,7 @@ class ChatService:
                     "to_model": model,
                     "to_effort": effort,
                     "reason": last.rate_limit_reason or last.error_summary,
+                    "image_fallback": image_unavailable,
                 })
             if not session_id and cold_history is None:
                 cold_history = self._history_context(thread["id"], history, min(10000, max(0, 20000 - len(payload))))
@@ -497,6 +503,8 @@ class ChatService:
             resumed = ""
             if last.rate_limited:
                 resumed = "[A assinatura anterior atingiu a cota. Confira o estado atual antes de repetir ações que possam ter sido executadas.]\n"
+            if image_unavailable:
+                resumed += "[O pedido original requer geração de imagem. Use a ferramenta nativa da assinatura ou retorne AGENT_TIDE_IMAGE_UNAVAILABLE.]\n"
             if spoken:
                 resumed += f"[Trecho já falado nesta vez: {spoken[-2400:]}. Continue de onde parou, sem repetir o trecho.]\n"
             prompt = ("" if session_id else profile_prefix) + caps_prefix + context + resumed + payload
@@ -577,6 +585,11 @@ class ChatService:
             if last.rate_limited:
                 self.engine.cooldown.trigger_cooldown(provider, last.rate_limit_reason)
                 continue
+            if (last.ok and stage == "chat" and not voice_emit and options["permission_mode"] != "review"
+                    and last.output_text.strip() == "AGENT_TIDE_IMAGE_UNAVAILABLE"):
+                image_unavailable = True
+                last.error_summary = "Geração de imagem indisponível nesta assinatura."
+                continue
             if last.ok:
                 if voice_emit and spoken == previous_spoken and last.output_text:
                     voice_emit({"type": "delta", "text": (" " if previous_spoken else "") + last.output_text})
@@ -595,6 +608,9 @@ class ChatService:
             elif voice_emit and spoken:
                 last.output_text = spoken
             return last
+        if image_unavailable:
+            return AdapterResult(False, last.provider, last.model, effort=last.effort,
+                                 error_summary="Nenhuma assinatura disponível conseguiu gerar a imagem solicitada.")
         if last.rate_limited:
             self.engine._emit("tide.failover_exhausted", provider=last.provider, payload={"thread_id": thread["id"]})
         if voice_emit and spoken:
@@ -684,6 +700,7 @@ class ChatService:
         web_search_enabled: bool | None = None,
         browser_enabled: bool | None = None,
         retry_message_id: str | None = None,
+        edit_message_id: str | None = None,
         started_at: float | None = None,
     ) -> dict[str, Any]:
         start = time.monotonic() if started_at is None else started_at
@@ -695,7 +712,23 @@ class ChatService:
         if not thread:
             raise ValueError(f"Conversa '{thread_id}' não encontrada.")
 
-        existing_msgs = self.store.list_chat_messages(thread_id)
+        existing_msgs = self.store.list_chat_messages(thread_id, limit=-1 if edit_message_id else 200)
+        if edit_message_id:
+            index = next((i for i, msg in enumerate(existing_msgs)
+                          if msg["id"] == edit_message_id and msg["role"] == "user"), None)
+            if index is None:
+                raise ValueError("Mensagem enviada não encontrada.")
+            original = existing_msgs[index]
+            following = existing_msgs[index + 1] if index + 1 < len(existing_msgs) else None
+            reply_meta_before_edit = following["metadata"] if following and following["role"] == "assistant" else {}
+            orchestrator_enabled = original["metadata"].get(
+                "orchestrator_enabled",
+                bool(reply_meta_before_edit.get("orchestrated_run_id")) if following else thread["orchestrator_enabled"],
+            )
+            plan_mode = original["metadata"].get("plan_mode", reply_meta_before_edit.get("plan_mode", thread["plan_mode"]))
+            attachment_ids = [a["id"] for a in self.store.list_chat_attachments(thread_id)
+                              if a["message_id"] == edit_message_id]
+            existing_msgs = existing_msgs[:index]
         retry_reply: dict[str, Any] | None = None
         retry_context = ""
         if retry_message_id is not None:
@@ -796,11 +829,18 @@ class ChatService:
             derived = _derive_chat_title(clean_content, attachments)
             if derived:
                 updates["title"] = derived
+        if edit_message_id:
+            self.store.rewind_chat(thread_id, edit_message_id, clean_content, restart_plan=use_orch)
+            transcript = self._get_thread_attachments_dir(thread_id) / "historico-da-conversa.txt"
+            transcript.unlink(missing_ok=True)
+            thread = {**thread, "cli_session_id": "", "linked_run_id": ""}
+            self.engine._emit("chat.updated", payload={"thread_id": thread_id})
         self.store.update_chat_thread(thread_id, **updates)
 
-        if retry_message_id is None:
+        if retry_message_id is None and edit_message_id is None:
             public_attachments = [_public_attachment(a) for a in attachments]
             user_meta = {"attachments": public_attachments} if public_attachments else {}
+            user_meta.update(orchestrator_enabled=use_orch, plan_mode=use_plan)
             user_msg = self.store.add_chat_message(
                 thread_id=thread_id, role="user", content=clean_content, provider=use_provider,
                 model=use_model, effort=use_effort, metadata=user_meta,
@@ -937,6 +977,9 @@ class ChatService:
                     )
                 else:
                     # Case A4: Brand-new orchestrated run
+                    if edit_message_id and existing_msgs:
+                        history, _ = self._history_context(thread_id, existing_msgs, 10000)
+                        user_payload_with_files = history + user_payload_with_files
                     run = self.store.create_run(
                         goal=user_payload_with_files,
                         project_dir=proj,
@@ -989,7 +1032,12 @@ class ChatService:
                     reply_meta = {
                         "orchestrated_run_id": run["id"],
                         "planner_attempt": planner_details.get("attempt"),
+                        "plan_markdown": run_snap["run"]["plan_markdown"],
                     }
+                    ready = next((e for e in reversed(run_snap["events"])
+                                  if e["event_type"] == "run.awaiting_approval"), None)
+                    if ready and ready["payload"].get("usage"):
+                        reply_meta["usage"] = ready["payload"]["usage"]
                 else:
                     reply_text = f"Status do planejamento: {run_snap['run']['status']} — {run_snap['run'].get('last_error') or run_snap['run'].get('plan_summary')}"
                     reply_meta = {
@@ -1017,6 +1065,7 @@ class ChatService:
                 return self.get_snapshot(thread_id)  # type: ignore[return-value]
 
             # ---- Branch B: Direct Conversation Mode (NO /plan mode; reuse CLI session for prompt cache) ----
+            reply_id = retry_reply["id"] if retry_reply else f"msg-{uuid.uuid4().hex[:10]}"
             is_normal_chat = thread["kind"] == "normal"
             app_settings = self.store.get_app_settings()
             profile_bits: list[str] = []
@@ -1111,6 +1160,20 @@ class ChatService:
                             if p.exists():
                                 image_paths.append(p)
                 cli_stage = "plan" if use_plan else "chat"
+                folder = output_folder(self.store.db_path, thread_id, reply_id)
+                publish = not use_plan and use_perm != "review"
+                if publish:
+                    caps_prefix += output_instructions(folder, use_browser)
+                    caps_prefix += (
+                        "Se a ferramenta estiver ausente ou negar acesso pelo plano, responda somente AGENT_TIDE_IMAGE_UNAVAILABLE "
+                        "para que o chat tente outra assinatura. Use esse sinal apenas para indisponibilidade da ferramenta, "
+                        "preservando recusas de conteúdo. Para diagramas Mermaid prossiga normalmente. "
+                    ) + "\n"
+                    extra_dirs.append(folder)
+                else:
+                    caps_prefix += "[Para diagramas, responda com um bloco de código mermaid.]\n"
+                    if use_browser:
+                        caps_prefix += BROWSER_INSTRUCTION
                 res = self._invoke_chat_turn(
                     thread, existing_msgs, selection=(use_provider, use_model, use_effort),
                     profile_mode=thread["orchestrator_mode"] or settings["mode"], stage=cli_stage,
@@ -1143,6 +1206,8 @@ class ChatService:
                 else:
                     reply_text = res.output_text or "(sem saída textual)"
                     reply_meta = {"dry_run": False, "exit_code": res.exit_code}
+                    reply_text, outputs = collect_outputs(folder, reply_text, use_browser, existing_msgs)
+                    reply_meta.update(outputs)
                 if res.usage:
                     reply_meta["usage"] = res.usage
                 if res.service_tier and res.service_tier != "default":
@@ -1156,7 +1221,7 @@ class ChatService:
                 model=use_model,
                 effort=use_effort,
                 metadata={**reply_meta, "duration_ms": elapsed_ms()},
-                message_id=retry_reply["id"] if retry_reply else None,
+                message_id=reply_id,
             )
             self.engine._emit(
                 "chat.message_created",
