@@ -585,8 +585,14 @@ class ChatService:
             if last.rate_limited:
                 self.engine.cooldown.trigger_cooldown(provider, last.rate_limit_reason)
                 continue
+            # Agy can end a successful print turn with only its image subagent's waiting notice.
+            pending_image = provider == "gemini" and re.fullmatch(
+                r"(?:Invoked `?image-generator`?(?: subagent)?|`?image-generator`? invoked)[.;, ]+"
+                r"(?:awaiting result|waiting for (?:the )?generated image)[. …]*",
+                last.output_text.strip(), re.IGNORECASE,
+            )
             if (last.ok and stage == "chat" and not voice_emit and options["permission_mode"] != "review"
-                    and last.output_text.strip() == "AGENT_TIDE_IMAGE_UNAVAILABLE"):
+                    and (last.output_text.strip() == "AGENT_TIDE_IMAGE_UNAVAILABLE" or pending_image)):
                 image_unavailable = True
                 last.error_summary = "Geração de imagem indisponível nesta assinatura."
                 continue

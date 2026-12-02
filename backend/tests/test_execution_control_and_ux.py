@@ -698,6 +698,8 @@ def test_image_generation_fallback(tmp_path: Path, monkeypatch, available: bool)
             folder = next(d for d in options["extra_dirs"] if d.parent.name == "outputs")
             (folder / "teste.png").write_bytes(b"image fixture")
             response = "Imagem entregue."
+        elif provider == "gemini":
+            response = "`image-generator` invoked; waiting for generated image."
         else:
             response = "AGENT_TIDE_IMAGE_UNAVAILABLE"
         return AdapterResult(True, provider, options["model_override"], output_text=response)
