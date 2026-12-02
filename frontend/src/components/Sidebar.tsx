@@ -611,7 +611,7 @@ export const Sidebar = memo(function Sidebar({
 
   return (
     <>
-      <aside className="relative z-30 flex h-screen w-[276px] shrink-0 flex-col border-r border-tide-light/10 bg-[linear-gradient(180deg,rgba(11,20,34,0.97)_0%,rgba(9,16,27,0.985)_36%,rgba(8,14,24,0.99)_100%)]">
+      <aside className="max-[600px]:absolute relative z-30 flex h-screen w-[276px] shrink-0 flex-col border-r border-tide-light/10 bg-[linear-gradient(180deg,rgba(11,20,34,0.97)_0%,rgba(9,16,27,0.985)_36%,rgba(8,14,24,0.99)_100%)]">
         {/* Top Brand */}
         <div className="flex items-center justify-between px-4 py-4">
           <div className="flex items-center gap-2.5">

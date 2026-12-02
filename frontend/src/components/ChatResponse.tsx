@@ -1,4 +1,5 @@
-import { memo, useEffect, useState } from "react";
+import { Expand, X } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage } from "../types";
@@ -33,6 +34,7 @@ export function requestedTab(message?: ChatMessage): string | undefined {
 
 let nextDiagram = 0;
 const Diagram = memo(function Diagram({ source }: { source: string }) {
+  const dialog = useRef<HTMLDialogElement>(null);
   const [image, setImage] = useState("");
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -45,12 +47,28 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
       mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "dark",
         flowchart: { htmlLabels: false }, suppressErrorRendering: true });
       const { svg } = await mermaid.render(`tide-diagram-${++nextDiagram}`, source);
-      if (!cancelled) setImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg));
+      if (cancelled) return;
+      const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement as unknown as SVGSVGElement;
+      const { width, height } = root.viewBox.baseVal;
+      if (width > 0 && height > 0) {
+        root.setAttribute("width", String(width));
+        root.setAttribute("height", String(height));
+      }
+      setImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(root)));
     })().catch(() => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
   }, [source]);
   if (failed) return <details><summary>Diagrama inválido · ver código</summary><pre>{source}</pre></details>;
-  return image ? <img src={image} alt="Diagrama da resposta" className="max-w-full" /> : <span>Desenhando diagrama…</span>;
+  return image ? <figure className="chat-diagram">
+    <figcaption>Diagrama
+      <button type="button" onClick={() => dialog.current?.showModal()}><Expand size={14} /> Ampliar</button>
+    </figcaption>
+    <img src={image} alt="Diagrama da resposta" />
+    <dialog ref={dialog} aria-label="Diagrama ampliado">
+      <header>Diagrama <button type="button" onClick={() => dialog.current?.close()}><X size={16} /> Fechar</button></header>
+      <div className="diagram-scroll" tabIndex={0}><img src={image} alt="Diagrama em tamanho original" /></div>
+    </dialog>
+  </figure> : <span>Desenhando diagrama…</span>;
 });
 
 const components: Components = {

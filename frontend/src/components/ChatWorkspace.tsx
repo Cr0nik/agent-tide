@@ -2,7 +2,11 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ChatResponse } from "./ChatResponse";
 import {
+  Check,
+  ClipboardList,
   FileText,
+  Pencil,
+  X,
   GitBranch,
   Loader2,
   RotateCcw,
@@ -259,6 +263,7 @@ interface ChatMessageItemProps {
   onSpeak: (msgId: string, content: string) => void;
   onRetry?: (messageId: string) => Promise<void>;
   onEdit?: ChatWorkspaceProps["onEditMessage"];
+  onReviewPlan?: ChatWorkspaceProps["onReviewPlan"];
 }
 
 const ChatMessageItem = memo(function ChatMessageItem({
@@ -267,6 +272,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
   onSpeak,
   onRetry,
   onEdit,
+  onReviewPlan,
 }: ChatMessageItemProps) {
   const [editing, setEditing] = useState(false);
   const [edited, setEdited] = useState("");
@@ -287,7 +293,7 @@ const ChatMessageItem = memo(function ChatMessageItem({
       )}
 
       <div
-        className={`min-w-0 max-w-[84%] rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
+        className={`min-w-0 max-w-[84%] ${onReviewPlan && m.metadata.plan_review === "pending" ? "w-full" : ""} rounded-2xl px-4 py-3 text-[13.5px] leading-relaxed ${
           isUser
             ? "bg-elevated border border-tide-light/18 text-slate-100"
             : "tide-panel text-slate-200"
@@ -306,7 +312,9 @@ const ChatMessageItem = memo(function ChatMessageItem({
         <MessageAttachmentsView attachments={attachments} />
 
         {/* Body */}
-        {m.role === "assistant" ? <ChatResponse message={m} /> : editing ? (
+        {m.role === "assistant" ? (
+          editing && onReviewPlan && m.metadata.plan_review === "pending" ? null : <ChatResponse message={m} />
+        ) : editing ? (
           <div className="space-y-2">
             <textarea aria-label="Editar mensagem enviada" autoFocus rows={3} value={edited}
               className="w-full min-w-40 rounded-lg bg-abyss p-2" onChange={e => setEdited(e.target.value)} />
@@ -320,6 +328,41 @@ const ChatMessageItem = memo(function ChatMessageItem({
         )}
         {isUser && !editing && onEdit && <button type="button" className="mt-2 text-xs text-tide-light"
           onClick={() => { setEdited(m.content); setEditing(true); }}>Editar</button>}
+
+        {m.metadata.plan_review === "rejected" && <p className="mt-3 text-sm text-slate-400">Plano reprovado</p>}
+        {onReviewPlan && m.metadata.plan_review === "pending" && (
+          <fieldset disabled={!onEdit} className="plan-review">
+            <legend className="sr-only">Revisão do plano</legend>
+            <div className="plan-review-heading">
+              <span className="plan-review-symbol"><ClipboardList size={18} /></span>
+              <div>
+                <h3>{editing ? "Editar plano" : "Revisão do plano"}</h3>
+                <p>{editing ? "Edite o texto em Markdown." : "Aguardando sua decisão"}</p>
+              </div>
+            </div>
+            {editing && <textarea aria-label="Texto do plano" autoFocus value={edited}
+              onChange={e => setEdited(e.target.value)} />}
+            <div className="plan-review-actions">
+              {editing ? <>
+                <button type="button" className="plan-primary" disabled={!edited.trim()}
+                  onClick={async () => { if (await onReviewPlan(m.id, edited.trim(), "save")) setEditing(false); }}>
+                  <Check size={16} /> Salvar alterações
+                </button>
+                <button type="button" onClick={() => setEditing(false)}>Cancelar</button>
+              </> : <>
+                <button type="button" className="plan-primary" onClick={() => void onReviewPlan(m.id, undefined, "approve")}>
+                  <Check size={16} /> Aprovar e executar
+                </button>
+                <button type="button" onClick={() => { setEdited(m.content); setEditing(true); }}>
+                  <Pencil size={15} /> Editar plano
+                </button>
+                <button type="button" className="plan-reject" onClick={() => void onReviewPlan(m.id, undefined, "reject")}>
+                  <X size={16} /> Reprovar
+                </button>
+              </>}
+            </div>
+          </fieldset>
+        )}
 
         {onRetry && (
           <button
@@ -393,12 +436,14 @@ const ChatMessageList = memo(function ChatMessageList({
   onSpeak,
   onRetryLatest,
   onEdit,
+  onReviewPlan,
 }: {
   messages: ChatMessage[];
   speakingMsgId: string | null;
   onSpeak: (msgId: string, content: string) => void;
   onRetryLatest?: (messageId: string) => Promise<void>;
   onEdit?: ChatWorkspaceProps["onEditMessage"];
+  onReviewPlan?: ChatWorkspaceProps["onReviewPlan"];
 }) {
   return (
     <>
@@ -408,6 +453,7 @@ const ChatMessageList = memo(function ChatMessageList({
           message={m}
           isSpeaking={speakingMsgId === m.id}
           onSpeak={onSpeak}
+          onReviewPlan={index === messages.length - 1 ? onReviewPlan : undefined}
           onEdit={onEdit}
           onRetry={index === messages.length - 1 ? onRetryLatest : undefined}
         />
@@ -454,7 +500,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   onCallOpenChange,
 }: ChatWorkspaceProps) {
   const busy = busySince !== undefined;
-  const [planEdit, setPlanEdit] = useState<{ id: string; text: string } | null>(null);
   const [draft, setDraft] = useState("");
   const previousUserId = useRef<string | undefined>(undefined);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
@@ -1095,7 +1140,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       </header>
 
       {/* Main Centered Conversation Canvas */}
-      <div ref={historyRef} className="min-h-0 flex-1 overflow-y-auto px-6 py-8"
+      <div ref={historyRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-8 sm:px-6"
         onScroll={e => {
           const history = e.currentTarget;
           followHistory.current = history.scrollHeight - history.scrollTop - history.clientHeight < 64;
@@ -1161,29 +1206,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 messages={messages}
                 speakingMsgId={speakingMsgId}
                 onSpeak={handleSpeakMessage}
+                onReviewPlan={onReviewPlan}
                 onRetryLatest={canRetryLatest ? onRetryMessage : undefined}
                 onEdit={!busy && !stopping && !hasPendingTurn && !callOpen && !isRunActive ? onEditMessage : undefined}
               />
-
-              {latest?.metadata.plan_review === "rejected" && <p className="text-sm text-slate-400">Plano reprovado.</p>}
-              {latest?.metadata.plan_review === "pending" && (
-                <fieldset disabled={busy || stopping || hasPendingTurn || callOpen || isRunActive}
-                  className="ml-12 space-y-2 text-sm disabled:opacity-60">
-                  <legend className="mb-2 font-semibold">Revisão do plano</legend>
-                  {planEdit?.id === latest.id ? <>
-                    <textarea autoFocus aria-label="Texto do plano" rows={12} value={planEdit.text}
-                      className="w-full rounded-lg border border-tide-light/30 bg-abyss p-3"
-                      onChange={e => setPlanEdit({ id: latest.id, text: e.target.value })} />
-                    <button className="mr-4 text-tide-ready" disabled={!planEdit.text.trim()}
-                      onClick={async () => { if (await onReviewPlan(latest.id, planEdit.text, "save")) setPlanEdit(null); }}>Salvar alterações</button>
-                    <button onClick={() => setPlanEdit(null)}>Cancelar</button>
-                  </> : <div className="flex flex-wrap gap-4">
-                    <button className="text-tide-ready" onClick={() => void onReviewPlan(latest.id, undefined, "approve")}>Aprovar e executar</button>
-                    <button onClick={() => setPlanEdit({ id: latest.id, text: latest.content })}>Editar plano</button>
-                    <button onClick={() => void onReviewPlan(latest.id, undefined, "reject")}>Reprovar</button>
-                  </div>}
-                </fieldset>
-              )}
 
               {/* Optimistic User Bubble while awaiting response */}
               <AnimatePresence>

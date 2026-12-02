@@ -135,7 +135,7 @@ function buildDraftSnapshot(opts: {
 }
 
 export default function App() {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.matchMedia("(max-width: 600px)").matches);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
   const [addProjectModalOpen, setAddProjectModalOpen] = useState(false);
 

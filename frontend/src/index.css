@@ -353,3 +353,56 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(125, 211, 252, 0.32);
 }
+
+.plan-review {
+  min-width: 0;
+  margin: 1.25rem 0 .75rem;
+  padding: clamp(.8rem, 2vw, 1.2rem);
+  border: 1px solid #365057;
+  border-radius: .85rem;
+  background: linear-gradient(120deg, #142b35, #111f2d 70%);
+}
+.plan-review-heading, .plan-review-actions, .plan-review-actions button,
+.chat-diagram button { display: flex; align-items: center; gap: .5rem; }
+.plan-review-heading { gap: .75rem; }
+.plan-review-symbol {
+  display: grid; place-items: center; width: 2.4rem; height: 2.4rem;
+  border: 1px solid #365e61; border-radius: .65rem; color: #99e4d9; background: #19383e;
+}
+.plan-review-heading h3 { color: #edf7fa; font-size: 1rem; font-weight: 650; }
+.plan-review-heading p { color: #a6bbc5; font-size: .78rem; }
+.plan-review-actions { flex-wrap: wrap; margin-top: 1rem; }
+.plan-review-actions button {
+  justify-content: center; min-height: 2.6rem; padding: .45rem .85rem;
+  border: 1px solid #48616e; border-radius: .55rem; background: #192c39;
+  color: #e4edf1; font-size: .83rem; font-weight: 600;
+}
+.plan-review-actions .plan-primary { background: #93e5d6; color: #102a2c; border-color: transparent; }
+.plan-review-actions .plan-reject { margin-inline-start: auto; color: #e0b6b8; background: transparent; border-color: transparent; }
+.plan-review-actions button:enabled:hover { filter: brightness(1.14); border-color: currentColor; }
+.plan-review-actions button:disabled { opacity: .48; }
+.plan-review textarea {
+  display: block; width: 100%; min-height: min(45vh, 24rem); margin-top: 1rem; resize: vertical;
+  padding: .85rem; border: 1px solid #537580; border-radius: .55rem; background: #0a1520;
+  color: #e4edf1; font: .84rem/1.65 ui-monospace, monospace;
+}
+.plan-review :focus-visible, .chat-diagram :focus-visible { outline: 2px solid #93e5d6; outline-offset: 2px; }
+.chat-diagram { border: 1px solid #314552; border-radius: .7rem; background: #101a25; overflow: hidden; }
+.chat-diagram figcaption, .chat-diagram dialog header {
+  display: flex; align-items: center; justify-content: space-between; padding: .45rem .8rem;
+  color: #b8cbd5; border-bottom: 1px solid #293b49; font-size: .8rem; font-weight: 600;
+}
+.chat-diagram button { color: #b5e5df; padding: .4rem; border-radius: .35rem; }
+.chat-diagram button:hover { background: #223941; }
+.chat-diagram > img { display: block; width: auto; height: auto; max-width: 100%; max-height: min(17rem, 36vh); margin: .7rem auto; }
+.chat-diagram dialog {
+  margin: auto; width: max-content; max-width: 94vw; padding: 0;
+  border: 1px solid #405965; border-radius: .75rem; color: #dce8ee; background: #111c28;
+}
+.chat-diagram dialog::backdrop { background: rgb(2 8 14 / .84); }
+.diagram-scroll { max-height: 77vh; overflow: auto; padding: .8rem; }
+.diagram-scroll img { display: block; max-width: none; }
+@media (max-width: 600px) {
+  .plan-review-actions .plan-primary { width: 100%; }
+  .plan-review-actions .plan-reject { margin-inline-start: 0; }
+}
