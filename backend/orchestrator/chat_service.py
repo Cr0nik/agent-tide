@@ -448,6 +448,11 @@ class ChatService:
             if folder not in dirs:
                 dirs.append(folder)
             header += f"Histórico integral em `{transcript}`. Consulte o arquivo quando precisar de detalhes anteriores.\n"
+            if not recent and budget:
+                role, _, body = turns[-1].partition(": ")
+                label = f"{role} (trecho final): "
+                if budget > len(label):
+                    recent.append(label + body[-(budget - len(label)):])
         return header + "\n\n".join(reversed(recent)) + "\n\n", dirs
 
     def _invoke_chat_turn(
@@ -621,7 +626,7 @@ class ChatService:
                         and "read_file" in last.denied_actions and not (cancel_event and cancel_event.is_set())):
                     guidance = (
                         "[Uma leitura foi bloqueada. Responda agora em texto com as informações disponíveis. "
-                        "Não repita a ação bloqueada nem tente contorná-la. Diferencie sugestões de fatos "
+                        "Conclua esta resposta sem chamar ferramentas. Diferencie sugestões de fatos "
                         "verificados. Se faltar material indispensável, peça o arquivo ou URL específico.]\n"
                     )
                     original = last

@@ -186,7 +186,7 @@ class GeminiCLIAdapter(BaseCLIAdapter):
             cmd = [
                 executable,
                 "--output-format",
-                "stream-json" if stage in {"execute", "chat"} else "json",
+                "stream-json" if stage in {"execute", "chat", "plan"} else "json",
             ]
             if stage in {"plan", "cross_review"}:
                 cmd.extend(["--mode", "plan"])

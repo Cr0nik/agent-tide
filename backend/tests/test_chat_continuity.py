@@ -96,6 +96,7 @@ def test_plan_recovers_from_denied_read_once(chat_env, monkeypatch, session, ans
     command = gemini.build_command(executable="agy.exe", stage="plan", project_dir=retry["project_dir"],
                                    model="model", session_id=session)
     assert command[command.index("--mode") + 1] == "plan"
+    assert command[command.index("--output-format") + 1] == "stream-json"
     assert "--dangerously-skip-permissions" not in command
     if session:
         assert command[command.index("--conversation") + 1] == session
@@ -235,6 +236,10 @@ def test_long_history_keeps_complete_transcript_when_inline_budget_is_exceeded(c
     assert "Resposta mais recente" in context and "Decisão antiga" not in context
     transcript = dirs[0] / "historico-da-conversa.txt"
     assert "Decisão antiga" in transcript.read_text(encoding="utf-8")
+    store.add_chat_message(thread_id=tid, role="assistant", content="y" * 1000 + "Decisão final")
+    context, _ = client.app.state.chats._history_context(tid, store.list_chat_messages(tid), budget=60)
+    assert "Assistente (trecho final): " in context and "Decisão final" in context
+    assert "y" * 1000 in transcript.read_text(encoding="utf-8")
 
 
 def test_chat_failover_updates_thread_and_emits_live_target_immediately(chat_env, monkeypatch):
