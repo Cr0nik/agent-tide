@@ -47,7 +47,7 @@ const Diagram = memo(function Diagram({ source }: { source: string }) {
       const { default: mermaid } = await import("mermaid");
       if (cancelled) return;
       mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "dark",
-        flowchart: { htmlLabels: false }, suppressErrorRendering: true });
+        htmlLabels: false, suppressErrorRendering: true });
       const { svg } = await mermaid.render(`tide-diagram-${++nextDiagram}`, source);
       if (cancelled) return;
       const root = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement as unknown as SVGSVGElement;
