@@ -523,15 +523,29 @@ export default function App() {
             "";
           const toModel = typeof evt.payload?.to_model === "string" ? evt.payload.to_model : "";
           const toEffort = typeof evt.payload?.to_effort === "string" ? evt.payload.to_effort : "";
+          const reasonKind = typeof evt.payload?.reason_kind === "string" ? evt.payload.reason_kind : "";
           if (evtThreadId && toProvider) {
-            setThreadLiveActivity(
-              evtThreadId,
-              evt.payload?.image_fallback
-                ? `Tentando gerar a imagem com ${providerDisplayName(toProvider)}...`
-                : fromProvider
-                ? `Cota esgotada em ${providerDisplayName(fromProvider)} — continuando em ${providerDisplayName(toProvider)}...`
-                : `Continuando em ${providerDisplayName(toProvider)}...`
-            );
+            const fromLabel = fromProvider ? providerDisplayName(fromProvider) : "";
+            const toLabel = providerDisplayName(toProvider);
+            let activityText = `Continuando em ${toLabel}...`;
+            if (evt.payload?.image_fallback || reasonKind === "image_fallback") {
+              activityText = `Tentando gerar a imagem com ${toLabel}...`;
+            } else if (fromLabel) {
+              if (reasonKind === "transient_rate_limit") {
+                activityText = `Limite temporário em ${fromLabel} — continuando em ${toLabel}...`;
+              } else if (reasonKind === "auth_required") {
+                activityText = `${fromLabel} requer login OAuth — continuando em ${toLabel}...`;
+              } else if (
+                reasonKind === "not_installed" ||
+                reasonKind === "disabled" ||
+                reasonKind === "unavailable"
+              ) {
+                activityText = `${fromLabel} indisponível — continuando em ${toLabel}...`;
+              } else {
+                activityText = `Cota esgotada em ${fromLabel} — continuando em ${toLabel}...`;
+              }
+            }
+            setThreadLiveActivity(evtThreadId, activityText);
             setThreadLiveTurn(evtThreadId, {
               provider: toProvider,
               model: toModel || undefined,

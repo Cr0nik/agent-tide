@@ -8,6 +8,7 @@ import queue
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,7 +20,18 @@ from backend.orchestrator.adapters.codex_cli import CodexCLIAdapter
 from backend.orchestrator.adapters.gemini_cli import GeminiCLIAdapter
 from backend.orchestrator.adapters.mock_cli import MockCLIAdapter
 from backend.orchestrator.artifacts import collect_outputs, output_folder, output_instructions
-from backend.orchestrator.cooldown import CooldownManager
+from backend.orchestrator.cooldown import (
+    COOLDOWN_RECONCILE_GRACE_SECONDS,
+    COOLDOWN_RESET_BUFFER_SECONDS,
+    QUOTA_EXHAUSTED_THRESHOLD_PCT,
+    QUOTA_NEAR_EXHAUSTED_THRESHOLD_PCT,
+    TRANSIENT_RATE_LIMIT_COOLDOWN_SECONDS,
+    CooldownManager,
+    is_manual_cooldown,
+    is_transient_rate_limit_reason,
+    parse_iso_utc,
+    parse_rate_limit_reset_at,
+)
 from backend.orchestrator.critique_gate import CritiqueGateResult, validate_and_parse_plan
 from backend.orchestrator.git_guard import GitGuard
 from backend.orchestrator.models import _deep_merge, load_providers_config
@@ -193,15 +205,22 @@ class OrchestratorEngine:
         }
 
         quotas: dict[str, dict[str, Any]] = {}
+        explicit_quota_refresh = False
         if include_quota:
             force_q = refresh if refresh_quota is None else refresh_quota
+            explicit_quota_refresh = bool(force_q)
             quotas = self.quota.get_all_quotas(order, force_refresh=force_q)
 
         items: list[dict[str, Any]] = []
         for pname in order:
             pf = dict(self._provider_preflight(pname, refresh=refresh))
 
-            cd = self.cooldown.get_state(pname)
+            if include_quota and pname in quotas:
+                cd = self._reconcile_cooldown_with_quota(
+                    pname, quotas[pname], explicit_refresh=explicit_quota_refresh
+                )
+            else:
+                cd = self.cooldown.get_state(pname)
             # Combine preflight & cooldown truthfully
             if not pf["installed"]:
                 effective_status = "not_installed"
@@ -241,7 +260,8 @@ class OrchestratorEngine:
 
     def refresh_quotas(self, provider: str | None = None) -> list[dict[str, Any]]:
         if provider:
-            self.quota.get_quota(provider, force_refresh=True)
+            snap = self.quota.get_quota(provider, force_refresh=True)
+            self._reconcile_cooldown_with_quota(provider, snap, explicit_refresh=True)
             return self.list_providers_status(refresh=False, include_quota=True, refresh_quota=False)
         return self.list_providers_status(refresh=False, include_quota=True, refresh_quota=True)
 
@@ -586,15 +606,21 @@ class OrchestratorEngine:
                 return _handle_plan_cancelled()
 
             if res.rate_limited:
-                self.cooldown.trigger_cooldown(planner, res.rate_limit_reason)
-                self.quota.invalidate(planner)
+                cd_info = self.record_rate_limit(planner, res.rate_limit_reason, dry_run=dry_run)
                 exhausted.add(planner)
                 fallback = self._select_provider(order, dry_run=dry_run, exclude=exhausted)
                 self._emit(
                     "tide.failover",
                     run_id=run_id,
                     provider=planner,
-                    payload={"reason": res.rate_limit_reason, "stage": "plan", "from_provider": planner, "to_provider": fallback},
+                    payload={
+                        "reason": res.rate_limit_reason,
+                        "reason_kind": "transient_rate_limit" if cd_info.get("transient") else "rate_limited",
+                        "stage": "plan",
+                        "from_provider": planner,
+                        "to_provider": fallback,
+                        "cooldown_until": cd_info.get("cooldown_until"),
+                    },
                 )
                 if not fallback:
                     self.store.update_run(run_id, status="failed", last_error=res.error_summary)
@@ -769,13 +795,16 @@ class OrchestratorEngine:
                     break
 
                 if rev_res.rate_limited:
-                    self.cooldown.trigger_cooldown(reviewer, rev_res.rate_limit_reason)
-                    self.quota.invalidate(reviewer)
+                    cd_info = self.record_rate_limit(reviewer, rev_res.rate_limit_reason, dry_run=dry_run)
                     reviewed.add(reviewer)
                     next_reviewer = self._select_provider(order, dry_run=dry_run, exclude=reviewed)
                     self._emit("tide.failover", run_id=run_id, provider=next_reviewer or "", payload={
-                        "stage": "cross_review", "from_provider": reviewer, "to_provider": next_reviewer,
+                        "stage": "cross_review",
+                        "from_provider": reviewer,
+                        "to_provider": next_reviewer,
                         "reason": rev_res.rate_limit_reason,
+                        "reason_kind": "transient_rate_limit" if cd_info.get("transient") else "rate_limited",
+                        "cooldown_until": cd_info.get("cooldown_until"),
                     })
                     reviewer = next_reviewer
                     continue
@@ -1264,14 +1293,13 @@ class OrchestratorEngine:
                 )
                 return self.store.get_run_snapshot(run_id)  # type: ignore[return-value]
 
-            # Case B: Rate limit / 429 -> git stash + 5h cooldown + failover to next provider
+            # Case B: Rate limit / 429 -> git stash + real-quota-aware cooldown + failover to next provider
             if res.rate_limited:
                 self.store.update_run(run_id, status="failover")
                 stash_info = self.git_guard.stash_partial_work(
                     project_dir, run_id, next_cp["id"], active
                 )
-                cd_info = self.cooldown.trigger_cooldown(active, res.rate_limit_reason)
-                self.quota.invalidate(active)
+                cd_info = self.record_rate_limit(active, res.rate_limit_reason, dry_run=dry_run)
                 if not stash_info["stashed"] and stash_info["reason"] not in {"clean_tree", "not_a_git_repo"}:
                     error = f"Falha ao preservar o checkpoint #{next_cp['seq']}: {stash_info['reason']}"
                     self.store.update_checkpoint(next_cp["id"], status="paused_flaw", last_error=error)
@@ -1294,6 +1322,7 @@ class OrchestratorEngine:
                         "from_provider": active,
                         "to_provider": next_provider,
                         "reason": res.rate_limit_reason,
+                        "reason_kind": "transient_rate_limit" if cd_info.get("transient") else "rate_limited",
                         "cooldown_until": cd_info["cooldown_until"],
                         "stashed": stash_info.get("stashed", False),
                         "stash_ref": stash_info.get("stash_ref", ""),
@@ -1405,6 +1434,339 @@ class OrchestratorEngine:
             )
             timed_out_providers.clear()
 
+    # ---- Quota-aware Cooldown & Reconciliation ----
+    @staticmethod
+    def _quota_is_fresh(snap: dict[str, Any] | None) -> bool:
+        return bool(
+            isinstance(snap, dict)
+            and snap.get("status") == "fresh"
+            and not snap.get("stale")
+            and snap.get("windows")
+        )
+
+    @staticmethod
+    def _extract_primary_quota_windows(provider: str, snap: dict[str, Any]) -> list[dict[str, Any]]:
+        windows = [w for w in (snap.get("windows") or []) if isinstance(w, dict)]
+        if not windows:
+            return []
+        effective = [ea for ea in (snap.get("effective_availability") or []) if isinstance(ea, dict)]
+        primary_scope = "gemini" if provider == "gemini" else "all_models"
+        primary_avail = next(
+            (ea for ea in effective if ea.get("scope") == primary_scope),
+            effective[0] if effective else None,
+        )
+        bounded_ids = set(primary_avail.get("bounded_by") or []) if primary_avail else set()
+        if bounded_ids:
+            selected = [w for w in windows if w.get("id") in bounded_ids]
+            if selected:
+                return selected
+        return [w for w in windows if w.get("group") in {"primary", "credits"}] or windows
+
+    @classmethod
+    def _find_exhausted_reset_at(
+        cls,
+        provider: str,
+        snap: dict[str, Any],
+        *,
+        now: datetime,
+        threshold_pct: float,
+    ) -> datetime | None:
+        primary_wins = cls._extract_primary_quota_windows(provider, snap)
+        future_resets: list[datetime] = []
+        for w in primary_wins:
+            rem = w.get("percent_remaining")
+            if rem is None:
+                continue
+            try:
+                rem_val = float(rem)
+            except (TypeError, ValueError):
+                continue
+            if rem_val <= threshold_pct:
+                r_dt = parse_iso_utc(w.get("resets_at"))
+                if r_dt is not None and r_dt > now:
+                    future_resets.append(r_dt)
+        return max(future_resets) if future_resets else None
+
+    @classmethod
+    def _has_passed_exhausted_reset(
+        cls, provider: str, snap: dict[str, Any], *, now: datetime
+    ) -> bool:
+        for w in cls._extract_primary_quota_windows(provider, snap):
+            rem = w.get("percent_remaining")
+            if rem is None:
+                continue
+            try:
+                if float(rem) > QUOTA_EXHAUSTED_THRESHOLD_PCT:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            r_dt = parse_iso_utc(w.get("resets_at"))
+            if r_dt is not None and r_dt <= now:
+                return True
+        return False
+
+    def record_rate_limit(
+        self,
+        provider: str,
+        reason: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Record a CLI rate-limit signal using official quota reset times instead of blind 5h locks."""
+        if dry_run:
+            state = self.cooldown.trigger_cooldown(provider, reason)
+            return {**state, "transient": False, "source": "dry_run"}
+
+        self.quota.invalidate(provider)
+        snap: dict[str, Any] | None = None
+        try:
+            snap = self.quota.get_quota(provider, force_refresh=True)
+        except Exception:
+            snap = None
+
+        now = datetime.now(timezone.utc)
+        parsed_reset = parse_rate_limit_reset_at(reason, now=now)
+        transient_hint = is_transient_rate_limit_reason(reason)
+
+        if self._quota_is_fresh(snap):
+            assert snap is not None
+            raw_rem = snap.get("primary_percent_remaining")
+            primary_rem = float(raw_rem) if raw_rem is not None else None
+
+            if primary_rem is not None and primary_rem <= QUOTA_EXHAUSTED_THRESHOLD_PCT:
+                reset_dt = self._find_exhausted_reset_at(
+                    provider, snap, now=now, threshold_pct=QUOTA_EXHAUSTED_THRESHOLD_PCT
+                )
+                if reset_dt is not None:
+                    state = self.cooldown.trigger_cooldown(
+                        provider,
+                        reason,
+                        until=reset_dt + timedelta(seconds=COOLDOWN_RESET_BUFFER_SECONDS),
+                    )
+                    return {**state, "transient": False, "source": "quota_reset"}
+                if parsed_reset is not None:
+                    state = self.cooldown.trigger_cooldown(
+                        provider,
+                        reason,
+                        until=parsed_reset + timedelta(seconds=COOLDOWN_RESET_BUFFER_SECONDS),
+                    )
+                    return {**state, "transient": False, "source": "error_hint"}
+                state = self.cooldown.trigger_cooldown(
+                    provider, reason, seconds=TRANSIENT_RATE_LIMIT_COOLDOWN_SECONDS
+                )
+                return {**state, "transient": True, "source": "quota_reset_imminent"}
+
+            if (
+                primary_rem is not None
+                and primary_rem <= QUOTA_NEAR_EXHAUSTED_THRESHOLD_PCT
+                and not transient_hint
+            ):
+                max_window = timedelta(hours=self.cooldown.cooldown_hours)
+                reset_dt = self._find_exhausted_reset_at(
+                    provider, snap, now=now, threshold_pct=QUOTA_NEAR_EXHAUSTED_THRESHOLD_PCT
+                )
+                if reset_dt is not None and (reset_dt - now) <= max_window:
+                    state = self.cooldown.trigger_cooldown(
+                        provider,
+                        reason,
+                        until=reset_dt + timedelta(seconds=COOLDOWN_RESET_BUFFER_SECONDS),
+                    )
+                    return {**state, "transient": False, "source": "quota_reset"}
+                if parsed_reset is not None and (parsed_reset - now) <= max_window:
+                    state = self.cooldown.trigger_cooldown(
+                        provider,
+                        reason,
+                        until=parsed_reset + timedelta(seconds=COOLDOWN_RESET_BUFFER_SECONDS),
+                    )
+                    return {**state, "transient": False, "source": "error_hint"}
+                state = self.cooldown.trigger_cooldown(
+                    provider, reason, seconds=TRANSIENT_RATE_LIMIT_COOLDOWN_SECONDS
+                )
+                return {**state, "transient": True, "source": "transient"}
+
+            # Official quota is fresh and still shows > 5% remaining across primary windows:
+            # treat as transient burst/overload/model-limit and NEVER lock for 5 hours.
+            short_seconds = TRANSIENT_RATE_LIMIT_COOLDOWN_SECONDS
+            if parsed_reset is not None:
+                delta_s = int((parsed_reset - now).total_seconds()) + COOLDOWN_RESET_BUFFER_SECONDS
+                if 1 <= delta_s <= 300:
+                    short_seconds = delta_s
+            state = self.cooldown.trigger_cooldown(provider, reason, seconds=short_seconds)
+            return {**state, "transient": True, "source": "transient"}
+
+        # Official quota was unreachable/not fresh -> honor transient or explicit error reset hints.
+        if transient_hint:
+            short_seconds = TRANSIENT_RATE_LIMIT_COOLDOWN_SECONDS
+            if parsed_reset is not None:
+                delta_s = int((parsed_reset - now).total_seconds()) + COOLDOWN_RESET_BUFFER_SECONDS
+                if 1 <= delta_s <= 300:
+                    short_seconds = delta_s
+            state = self.cooldown.trigger_cooldown(provider, reason, seconds=short_seconds)
+            return {**state, "transient": True, "source": "transient"}
+
+        if parsed_reset is not None:
+            state = self.cooldown.trigger_cooldown(
+                provider,
+                reason,
+                until=parsed_reset + timedelta(seconds=COOLDOWN_RESET_BUFFER_SECONDS),
+            )
+            return {**state, "transient": False, "source": "error_hint"}
+
+        state = self.cooldown.trigger_cooldown(provider, reason)
+        return {**state, "transient": False, "source": "fallback"}
+
+    def _reconcile_cooldown_with_quota(
+        self,
+        provider: str,
+        quota_snapshot: dict[str, Any] | None,
+        *,
+        explicit_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Auto-unlock stale cooldowns or tighten overlong ones using fresh official quota."""
+        cd = self.cooldown.get_state(provider)
+        if cd["status"] != "cooldown" or cd["remaining_seconds"] <= 0:
+            return cd
+        if is_manual_cooldown(cd.get("reason", "")):
+            return cd
+        if not self._quota_is_fresh(quota_snapshot):
+            return cd
+        assert quota_snapshot is not None
+
+        now = datetime.now(timezone.utc)
+        raw_rem = quota_snapshot.get("primary_percent_remaining")
+        if raw_rem is None:
+            return cd
+        primary_rem = float(raw_rem)
+
+        # If quota is genuinely exhausted, still tighten an overlong blind cooldown down to real resets_at.
+        if primary_rem <= QUOTA_EXHAUSTED_THRESHOLD_PCT:
+            reset_dt = self._find_exhausted_reset_at(
+                provider, quota_snapshot, now=now, threshold_pct=QUOTA_EXHAUSTED_THRESHOLD_PCT
+            )
+            if reset_dt is not None:
+                return self.cooldown.tighten_cooldown(
+                    provider, reset_dt + timedelta(seconds=COOLDOWN_RESET_BUFFER_SECONDS)
+                )
+            return cd
+
+        refreshed_dt = parse_iso_utc(quota_snapshot.get("refreshed_at"))
+        updated_dt = parse_iso_utc(cd.get("updated_at"))
+        if updated_dt is not None and refreshed_dt is not None:
+            delta_after_cd = (refreshed_dt - updated_dt).total_seconds()
+        else:
+            delta_after_cd = float(COOLDOWN_RECONCILE_GRACE_SECONDS)
+
+        primary_wins = self._extract_primary_quota_windows(provider, quota_snapshot)
+        session_win = next((w for w in primary_wins if w.get("kind") == "session"), None)
+        session_rem = (
+            float(session_win["percent_remaining"])
+            if session_win and session_win.get("percent_remaining") is not None
+            else None
+        )
+        has_clear_quota = (
+            primary_rem >= QUOTA_NEAR_EXHAUSTED_THRESHOLD_PCT
+            or (
+                primary_rem > QUOTA_EXHAUSTED_THRESHOLD_PCT
+                and session_rem is not None
+                and session_rem >= 50.0
+            )
+        )
+
+        should_unlock = (
+            (explicit_refresh and delta_after_cd > 0 and has_clear_quota)
+            or (delta_after_cd >= COOLDOWN_RECONCILE_GRACE_SECONDS and has_clear_quota)
+            or (
+                delta_after_cd > 2
+                and session_rem is not None
+                and session_rem >= 95.0
+                and primary_rem > QUOTA_EXHAUSTED_THRESHOLD_PCT
+            )
+        )
+        if should_unlock:
+            unlocked = self.cooldown.unlock(provider)
+            self._emit(
+                "provider.unlocked",
+                provider=provider,
+                payload={
+                    **unlocked,
+                    "auto_reconciled": True,
+                    "primary_percent_remaining": primary_rem,
+                },
+            )
+            return unlocked
+        return cd
+
+    def _reconcile_provider_cooldown_before_use(
+        self, provider: str, cd: dict[str, Any]
+    ) -> dict[str, Any]:
+        if cd["status"] != "cooldown" or cd["remaining_seconds"] <= 0:
+            return cd
+        if is_manual_cooldown(cd.get("reason", "")):
+            return cd
+
+        now = datetime.now(timezone.utc)
+        updated_dt = parse_iso_utc(cd.get("updated_at"))
+        age_s = (
+            (now - updated_dt).total_seconds()
+            if updated_dt is not None
+            else float(COOLDOWN_RECONCILE_GRACE_SECONDS)
+        )
+
+        try:
+            snap = self.quota.get_quota(provider, force_refresh=False)
+        except Exception:
+            return cd
+
+        reconciled = self._reconcile_cooldown_with_quota(provider, snap, explicit_refresh=False)
+        if reconciled["status"] != "cooldown" or reconciled["remaining_seconds"] <= 0:
+            return reconciled
+
+        snap_fresh = self._quota_is_fresh(snap)
+        refreshed_dt = parse_iso_utc(snap.get("refreshed_at")) if snap_fresh else None
+        needs_live_probe = (
+            (snap_fresh and self._has_passed_exhausted_reset(provider, snap, now=now))
+            or (
+                age_s >= COOLDOWN_RECONCILE_GRACE_SECONDS
+                and (
+                    not snap_fresh
+                    or refreshed_dt is None
+                    or (
+                        updated_dt is not None
+                        and (refreshed_dt - updated_dt).total_seconds()
+                        < COOLDOWN_RECONCILE_GRACE_SECONDS
+                    )
+                )
+            )
+        )
+        if needs_live_probe:
+            try:
+                live_snap = self.quota.get_quota(provider, force_refresh=True)
+            except Exception:
+                return reconciled
+            return self._reconcile_cooldown_with_quota(provider, live_snap, explicit_refresh=False)
+        return reconciled
+
+    def get_provider_unavailability(
+        self, provider: str, *, dry_run: bool = False
+    ) -> tuple[str, str]:
+        """Return `(reason_kind, message)` explaining why a provider is currently unusable."""
+        if provider not in self.adapters:
+            return "unavailable", f"Provedor '{provider}' desconhecido."
+        cd = self.cooldown.get_state(provider)
+        if cd["status"] == "disabled":
+            return "disabled", cd.get("reason") or "Assinatura desativada."
+        if cd["status"] == "cooldown" and cd["remaining_seconds"] > 0:
+            reason = cd.get("reason") or "Cota da assinatura em cooldown."
+            kind = "transient_rate_limit" if is_transient_rate_limit_reason(reason) else "cooldown"
+            return kind, reason
+        if not dry_run:
+            info = self._provider_preflight(provider)
+            if not info.get("installed"):
+                return "not_installed", info.get("reason") or "CLI não instalado."
+            if not info.get("authenticated"):
+                return "auth_required", info.get("reason") or "Assinatura requer login OAuth."
+        return "unavailable", "Assinatura indisponível no momento."
+
     def _is_provider_usable(self, provider: str, *, dry_run: bool) -> bool:
         if provider not in self.adapters:
             return False
@@ -1412,7 +1774,11 @@ class OrchestratorEngine:
         if cd["status"] == "disabled":
             return False
         if cd["status"] == "cooldown" and cd["remaining_seconds"] > 0:
-            return False
+            if dry_run:
+                return False
+            cd = self._reconcile_provider_cooldown_before_use(provider, cd)
+            if cd["status"] == "cooldown" and cd["remaining_seconds"] > 0:
+                return False
         if dry_run:
             return True
         info = self._provider_preflight(provider)

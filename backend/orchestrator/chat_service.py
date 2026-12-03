@@ -474,6 +474,8 @@ class ChatService:
         cold_history: tuple[str, list[Path]] | None = None
         spoken = ""
         image_unavailable = False
+        failover_reason_kind = ""
+        failover_cooldown_until: str | None = None
         for provider in order:
             if cancel_event is not None and cancel_event.is_set():
                 return AdapterResult(
@@ -486,6 +488,18 @@ class ChatService:
                     error_summary="Execução interrompida pelo usuário.",
                 )
             if not self.engine._is_provider_usable(provider, dry_run=False):
+                if provider == preferred:
+                    skip_kind, skip_reason = self.engine.get_provider_unavailability(
+                        preferred, dry_run=False
+                    )
+                    failover_reason_kind = skip_kind
+                    last.error_summary = skip_reason
+                    if skip_kind in {"cooldown", "transient_rate_limit"}:
+                        last.rate_limited = True
+                        last.rate_limit_reason = skip_reason
+                        failover_cooldown_until = self.engine.cooldown.get_state(preferred).get(
+                            "cooldown_until"
+                        )
                 continue
             fallback = provider != preferred
             adapter = self.engine.adapters[provider]
@@ -511,6 +525,11 @@ class ChatService:
                     cli_session_id="",
                     service_tier="",
                 )
+                reason_kind = (
+                    "image_fallback"
+                    if image_unavailable
+                    else (failover_reason_kind or ("rate_limited" if last.rate_limited else "unavailable"))
+                )
                 self.engine._emit("tide.failover", provider=provider, payload={
                     "thread_id": thread["id"],
                     "stage": "voice" if voice_emit else stage,
@@ -520,6 +539,8 @@ class ChatService:
                     "to_model": model,
                     "to_effort": effort,
                     "reason": last.rate_limit_reason or last.error_summary,
+                    "reason_kind": reason_kind,
+                    "cooldown_until": failover_cooldown_until,
                     "image_fallback": image_unavailable,
                 })
             if not session_id and cold_history is None:
@@ -632,7 +653,13 @@ class ChatService:
             if last.cancelled:
                 return last
             if last.rate_limited:
-                self.engine.cooldown.trigger_cooldown(provider, last.rate_limit_reason)
+                cd_info = self.engine.record_rate_limit(
+                    provider, last.rate_limit_reason, dry_run=False
+                )
+                failover_reason_kind = (
+                    "transient_rate_limit" if cd_info.get("transient") else "rate_limited"
+                )
+                failover_cooldown_until = cd_info.get("cooldown_until")
                 continue
             # Agy can end a successful print turn with only its image subagent's waiting notice.
             pending_image = provider == "gemini" and re.fullmatch(

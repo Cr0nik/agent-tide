@@ -58,13 +58,18 @@ EXPLICIT_FORBIDDEN_ENV_KEYS = {
 }
 
 RATE_LIMIT_PATTERNS = [
-    re.compile(r"\b429\b", re.IGNORECASE),
+    re.compile(
+        r"(?:http[/\s]*[\d.]*\s*429\b|\b(?:status|error)(?:\s*code)?\s*[:=]?\s*429\b"
+        r"|\bcode\s*[:=]?\s*429\b|\"(?:status|code|statusCode|httpStatus)\"\s*:\s*429\b"
+        r"|\b429\s+(?:too\s+many|rate|quota|resource|error))",
+        re.IGNORECASE,
+    ),
     re.compile(r"rate[\s_-]*limit", re.IGNORECASE),
     re.compile(r"usage[\s_-]*limit", re.IGNORECASE),
     re.compile(r"quota[\s_-]*exceeded", re.IGNORECASE),
     re.compile(r"too many requests", re.IGNORECASE),
     re.compile(r"resource[\s_-]*exhausted", re.IGNORECASE),
-    re.compile(r"weekly[\s_-]*limit|session[\s_-]*limit|5[\s-]*hour", re.IGNORECASE),
+    re.compile(r"(?:weekly|session|5[\s-]*hour|five[\s-]*hour)[\s_-]*(?:usage[\s_-]*)?(?:limit|quota|cap)", re.IGNORECASE),
     re.compile(r"limit reached.*try again", re.IGNORECASE),
     re.compile(r"overloaded_error", re.IGNORECASE),
     re.compile(r"you(?:['’]ve| have) (?:hit|reached) your (?:rate |usage )?limit", re.IGNORECASE),
@@ -96,10 +101,36 @@ def build_sanitized_env(
     return sanitized
 
 
+def _extract_json_error_text(event: dict[str, Any], record: dict[str, Any], raw_line: str) -> str:
+    """Extract a readable error message from a CLI JSON event without truncating reset hints."""
+    candidates: list[Any] = [
+        record.get("error"),
+        event.get("error"),
+        record.get("message"),
+        event.get("message"),
+    ]
+    if record.get("is_error") or event.get("is_error"):
+        candidates.append(record.get("result"))
+        candidates.append(event.get("result"))
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return " ".join(cand.split())
+        if isinstance(cand, dict):
+            msg = cand.get("message") or cand.get("detail") or cand.get("error")
+            if isinstance(msg, str) and msg.strip():
+                return " ".join(msg.split())
+    return raw_line
+
+
 def detect_rate_limit(stdout: str, stderr: str, exit_code: int) -> tuple[bool, str]:
     """Detect subscription quota/rate-limit signals from CLI output."""
-    errors = [stderr]
+    json_errors: list[str] = []
     found_json = False
+    has_terminal_error = False
+    has_terminal_success = False
+    codex_turn_completed = False
+    codex_has_message = False
+
     for line in stdout.splitlines():
         if not line.lstrip().startswith("{"):
             continue
@@ -110,22 +141,61 @@ def detect_rate_limit(stdout: str, stderr: str, exit_code: int) -> tuple[bool, s
         if not isinstance(event, dict):
             continue
         found_json = True
+        etype = str(event.get("type") or "")
+        eevt = str(event.get("event") or "")
         result = event.get("result")
         record = result if isinstance(result, dict) else event
-        if (
-            record.get("error") or record.get("is_error")
-            or record.get("status") in ("ERROR", "FAILED", "RATE_LIMITED")
-            or event.get("type") in ("error", "turn.failed") or event.get("event") == "error"
-        ):
-            errors.append(line)
-    if exit_code and not found_json:
-        errors.append(stdout)
-    combined = "\n".join(errors)
-    for pattern in RATE_LIMIT_PATTERNS:
-        m = pattern.search(combined)
-        if m:
-            snippet = combined[max(0, m.start() - 40) : min(len(combined), m.end() + 100)]
-            return True, " ".join(snippet.split())
+        status = str(record.get("status") or "")
+
+        is_terminal_err = bool(
+            record.get("error")
+            or record.get("is_error")
+            or status in ("ERROR", "FAILED", "RATE_LIMITED")
+            or etype == "turn.failed"
+            or eevt == "error"
+        )
+        if is_terminal_err:
+            has_terminal_error = True
+            json_errors.append(_extract_json_error_text(event, record, line))
+            continue
+        if etype == "error":
+            # Codex emits `type: error` both for recoverable reconnects and fatal errors.
+            json_errors.append(_extract_json_error_text(event, record, line))
+            continue
+
+        if status == "SUCCESS":
+            has_terminal_success = True
+        elif etype == "result" and not event.get("is_error") and isinstance(result, str) and result.strip():
+            has_terminal_success = True
+        elif etype == "turn.completed":
+            codex_turn_completed = True
+        elif etype == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and str(item.get("text") or "").strip():
+                codex_has_message = True
+
+    if codex_turn_completed and codex_has_message:
+        has_terminal_success = True
+
+    # If the CLI exited 0 with a verified successful JSON turn and no terminal JSON error,
+    # ignore recoverable mid-turn retry warnings or noisy tool stderr.
+    if exit_code == 0 and has_terminal_success and not has_terminal_error:
+        return False, ""
+
+    candidates = list(json_errors)
+    if stderr and stderr.strip():
+        candidates.append(stderr)
+    if exit_code and not found_json and stdout and stdout.strip():
+        candidates.append(stdout)
+
+    for entry in candidates:
+        for pattern in RATE_LIMIT_PATTERNS:
+            m = pattern.search(entry)
+            if m:
+                if "\n" not in entry and len(entry) <= 360:
+                    return True, " ".join(entry.split())
+                snippet = entry[max(0, m.start() - 60) : min(len(entry), m.end() + 260)]
+                return True, " ".join(snippet.split())
     if exit_code == 429:
         return True, "Exit code 429"
     return False, ""

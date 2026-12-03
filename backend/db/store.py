@@ -443,6 +443,23 @@ class StateStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def update_provider_cooldown_until(
+        self, provider: str, cooldown_until: str
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE provider_cooldowns
+                SET cooldown_until = ?, last_checked_at = ?
+                WHERE provider = ? AND status = 'cooldown'
+                """,
+                (cooldown_until, utc_now(), provider),
+            )
+            row = conn.execute(
+                "SELECT * FROM provider_cooldowns WHERE provider = ?", (provider,)
+            ).fetchone()
+            return dict(row) if row else None
+
     def list_provider_cooldowns(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(

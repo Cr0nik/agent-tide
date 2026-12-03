@@ -142,9 +142,17 @@ export function OrchestratorSettingsView({
                     </div>
 
                     <div className="mt-3 flex items-center justify-between text-[11px]">
-                      <span className={p.authenticated ? "text-tide-ready" : "text-tide-amber"}>
+                      <span className={p.authenticated && p.status !== "cooldown" ? "text-tide-ready" : "text-tide-amber"}>
                         {p.status === "cooldown"
-                          ? "Em cooldown (5h)"
+                          ? p.remaining_seconds > 0
+                            ? `Em cooldown (${
+                                p.remaining_seconds >= 3600
+                                  ? `${Math.floor(p.remaining_seconds / 3600)}h ${Math.floor((p.remaining_seconds % 3600) / 60)}m`
+                                  : p.remaining_seconds >= 60
+                                  ? `${Math.floor(p.remaining_seconds / 60)}m`
+                                  : "<1m"
+                              })`
+                            : "Em cooldown"
                           : p.usage?.quota?.primary_percent_remaining != null
                           ? `${Math.round(p.usage.quota.primary_percent_remaining)}% livre${
                               p.usage.quota.stale ? " (cache)" : ""

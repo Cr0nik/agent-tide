@@ -643,12 +643,12 @@ def stream_agy_voice_turn(
 
     stderr_text = "".join(stderr_parts).strip()
     error_output = "\n".join(errors)
-    limited, reason = detect_rate_limit(error_output, stderr_text, proc.returncode or 0)
-    if limited:
-        yield {"type": "error", "error": reason, "rate_limited": True, "rate_limit_reason": reason}
-        return
     assembled = final_response or "".join(full_chunks).strip()
     if proc.returncode != 0 or errors or not assembled:
+        limited, reason = detect_rate_limit(error_output, stderr_text, proc.returncode or 0)
+        if limited:
+            yield {"type": "error", "error": reason, "rate_limited": True, "rate_limit_reason": reason}
+            return
         yield {
             "type": "error",
             "error": stderr_text
