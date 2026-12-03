@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import tomlkit
@@ -221,23 +223,26 @@ def test_sync_skills_propagates_bundled_skills_preserves_custom_and_is_idempoten
     bundled_names = {b["folder"] for b in bundled}
     assert {
         "browser-e2e-qa",
-        "caveman-economy",
+        "ponytail",
+        "headroom",
         "codegraph-economy",
         "context-mode-economy",
         "rtk-shell-economy",
         "token-economy-orchestrator",
     }.issubset(bundled_names)
 
+    assert "caveman-economy" not in bundled_names
+
     # Pre-seed an outdated copy to verify timestamped backup before update
-    stale = home / ".agents" / "skills" / "caveman-economy" / "SKILL.md"
+    stale = home / ".agents" / "skills" / "ponytail" / "SKILL.md"
     stale.parent.mkdir(parents=True)
     stale.write_text("# outdated version\n", encoding="utf-8")
 
     # 1st sync propagates to global_agents (~/.agents/skills for Antigravity/Gemini/Codex), Claude & Codex
     r1 = sync_all_skills(home_dir=home, backup_dir=backups)
     assert r1["bundled_count"] >= 5
-    assert r1["targets"]["global_agents"]["skills"]["caveman-economy"]["action"] == "updated"
-    assert r1["targets"]["global_agents"]["skills"]["caveman-economy"]["backup"] is not None
+    assert r1["targets"]["global_agents"]["skills"]["ponytail"]["action"] == "updated"
+    assert r1["targets"]["global_agents"]["skills"]["ponytail"]["backup"] is not None
     assert r1["targets"]["claude"]["changed"] == len(bundled)
     assert r1["targets"]["codex"]["changed"] == len(bundled)
     assert custom_skill.read_text(encoding="utf-8").startswith("---\nname: my-custom-skill")
@@ -251,6 +256,43 @@ def test_sync_skills_propagates_bundled_skills_preserves_custom_and_is_idempoten
     r2 = sync_all_skills(home_dir=home, backup_dir=backups)
     for target_name, info in r2["targets"].items():
         assert info["status"] == "unchanged", f"{target_name} was not idempotent"
+
+
+def test_economy_upgrade_and_resource_repair(tmp_path: Path, monkeypatch) -> None:
+    from backend.scripts import sync_skills
+
+    home = tmp_path / "home"
+    backups = tmp_path / "backups"
+    agents = home / ".agents" / "skills"
+    claude = home / ".claude" / "skills"
+    managed = agents / "caveman-economy" / "SKILL.md"
+    custom = claude / "caveman-economy" / "SKILL.md"
+    for file, content in ((managed, "original"), (custom, "personalized")):
+        file.parent.mkdir(parents=True)
+        file.write_text(content)
+    monkeypatch.setattr(sync_skills, "_LEGACY_CAVEMAN_HASH", sync_skills.compute_skill_hash("original"))
+
+    report = sync_all_skills(home_dir=home, backup_dir=backups)
+    migration = report["targets"]["global_agents"]["skills"]["caveman-economy"]
+    assert Path(migration["backup"]).read_text() == "original"
+    assert not managed.exists()
+    assert custom.read_text() == "personalized"
+
+    helper = claude / "headroom" / "scripts" / "log_compressor.py"
+    helper.unlink()
+    assert inspect_provider_skills("claude", home_dir=home) == "pending"
+    sync_all_skills(home_dir=home, backup_dir=backups)
+    assert inspect_provider_skills("claude", home_dir=home) == "active"
+    lines = ["progress " + str(i) for i in range(120)]
+    lines[50] = "ERROR: keep this exact diagnostic"
+    raw = "\n".join(lines) + "\n"
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", str(helper)], input=raw, cwd=tmp_path,
+        capture_output=True, encoding="utf-8", check=True,
+    )
+    assert lines[50] in result.stdout
+    assert len(result.stdout) < len(raw)
+    assert next((tmp_path / ".headroom-cache").glob("*.txt")).read_text() == raw
 
 
 def test_bootstrap_economy_end_to_end_and_mcp_repair_preserves_tokless(tmp_path: Path, monkeypatch) -> None:

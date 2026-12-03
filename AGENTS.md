@@ -1,4 +1,4 @@
-<!-- AGENT-TIDE:START hash:c5bb8c7a3929 -->
+<!-- AGENT-TIDE:START hash:c8766a5b8184 -->
 # Agent Tide — Contrato Unificado (Multi-Provedor)
 
 > As seções **1** e **2** (Rigor Epistêmico e Economia de Tokens/Contexto) são **sempre ativas em todas as sessões** (chats diretos, projetos/branches, runs orquestradas e CLIs/IDEs standalone). Quando `run_id` estiver ativo, a seção **3** também se aplica com precedência sobre regras interativas pessoais.
@@ -12,7 +12,8 @@
 - **Executor:** se encontrar contradição real no código ou premissa quebrada do plano, **não improvise gambiarra** — chame `flag_premise_flaw(run_id, checkpoint_id, finding, unverified_items)` e interrompa imediatamente.
 
 ## 2. Economia de Tokens & Contexto (Always-On · Todas as Sessões)
-- **Estilo conciso (Caveman · skill `caveman-economy`):** elimine saudações, preenchimentos, narração óbvia e resumos finais redundantes. Preserve integralmente blocos de código, comandos exatos, stack traces, erros e alertas de segurança/breaking changes.
+- Aplique `token-economy-orchestrator` automaticamente desde o primeiro turno. Use `ponytail` em tarefas de código: reutilize o que já existe e faça a menor mudança que resolva o pedido por inteiro.
+- Use `headroom` para compactar resultados extensos e contexto repetido. Preserve erros, comandos exatos e evidências recuperáveis. Responda de forma concisa.
 - **Leitura por grafo (CodeGraph · skill `codegraph-economy`):** priorize `codegraph_explore` antes de ler arquivos inteiros ou rodar loops de grep/leitura; carregue apenas os trechos necessários.
 - **Outputs grandes (Context Mode · skill `context-mode-economy` & RTK · skill `rtk-shell-economy`):** nunca despeje logs extensos, dumps ou arquivos gerados no contexto; use **RTK** (hooks de shell / flags compactas) e **Context Mode** (`ctx_execute`, `ctx_batch`, `ctx_index`, `ctx_search`).
 - **Edições cirúrgicas:** mostre apenas o trecho alterado/diff mínimo, nunca o arquivo inteiro.

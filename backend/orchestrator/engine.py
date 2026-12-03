@@ -463,7 +463,7 @@ class OrchestratorEngine:
         )
         return (
             f"Você é o Revisor Adversarial do Agent Tide (run_id={run['id']}).\n"
-            "Economia always-on: estilo Caveman, direto ao ponto.\n"
+            "Economia always-on: Ponytail para mudanças mínimas e completas, Headroom para resultados extensos, direto ao ponto.\n"
             f"{tool_guidance}"
             f"O provedor `{planner_provider}` propôs o plano abaixo. Sua função é:\n"
             "1. Contestar premissas frágeis, riscos ocultos e pontos cegos.\n"
@@ -480,7 +480,7 @@ class OrchestratorEngine:
     ) -> str:
         return (
             f"Agent Tide Executor — run_id={run['id']} | checkpoint_id={checkpoint['id']} (#{checkpoint['seq']})\n"
-            "Economia always-on: estilo Caveman, busca direcionada antes de ler arquivos inteiros, outputs compactos, diffs cirúrgicos.\n"
+            "Economia always-on: Ponytail para mudanças mínimas e completas, Headroom para resultados extensos, busca direcionada antes de ler arquivos inteiros, outputs compactos, diffs cirúrgicos.\n"
             "1. O Agent Tide já executou `read_state(run_id)` e forneceu o estado de handoff abaixo — não precisa repetir `read_state` se o MCP estiver lento ou bloqueado.\n"
             "2. Respeite todas as `active_decisions` abaixo (incluindo diretrizes do usuário); NÃO desfaça escolhas anteriores.\n"
             "3. Se encontrar contradição real no código ou premissa quebrada do plano, NÃO improvise gambiarra: "

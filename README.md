@@ -28,6 +28,8 @@ cd agent-tide
 ./start.sh
 ```
 
+As regras globais ativam a economia desde o primeiro turno nos clientes locais configurados. Ponytail orienta a menor mudança completa em tarefas de código. Headroom compacta resultados extensos e inclui os utilitários Python para recuperar os originais. Versões incorporadas: [Ponytail](https://github.com/DietrichGebert/ponytail/tree/ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10) e [Headroom Skill](https://github.com/roman-ryzenadvanced/headroom-skill/tree/118466d7737ebc42806c331e44bd251b5222d59b).
+
 - **Backend FastAPI + SSE:** `http://127.0.0.1:8420` (revalida e ressincroniza skills/regras/MCPs automaticamente ao iniciar)
 - **Interface "Calma e Ondas":** `http://127.0.0.1:5173`
 - **Setup explícito sem abrir servidor:** `.\setup.ps1` (Windows) ou `./setup.sh` (macOS/Linux).

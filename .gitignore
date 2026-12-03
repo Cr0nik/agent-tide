@@ -37,6 +37,7 @@ config/*.local.yaml
 *.log
 *.bak
 .agent-tide-sim/
+.headroom-cache/
 
 # OS / Editor
 .DS_Store

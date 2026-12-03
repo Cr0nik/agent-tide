@@ -27,6 +27,9 @@ if str(_REPO_ROOT) not in sys.path:
 from backend.paths import get_backup_dir, get_bundled_skills_dir, get_user_home
 
 
+_LEGACY_CAVEMAN_HASH = "764f6b07a04b"
+
+
 def compute_skill_hash(content: str) -> str:
     normalized = content.replace("\r\n", "\n").strip()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
@@ -36,8 +39,9 @@ def _backup_skill(target: Path, backup_dir: Path) -> Path | None:
     if not target.exists():
         return None
     backup_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    safe = f"{target.parent.parent.parent.name}_{target.parent.name}_SKILL.md.{ts}.bak"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path_id = hashlib.sha256(str(target).encode()).hexdigest()[:12]
+    safe = f"{path_id}_{target.name}.{ts}.bak"
     dest = backup_dir / safe
     shutil.copy2(target, dest)
     return dest
@@ -56,9 +60,17 @@ def list_bundled_skills(source_dir: Path | None = None) -> list[dict[str, Any]]:
         if not skill_md.exists():
             continue
         text = skill_md.read_text(encoding="utf-8", errors="replace")
+        resources = {}
+        for pattern in ("*.md", "LICENSE", "NOTICE", "scripts/*.py", "docs/*.md", "prompts/*.md", "examples/*.md"):
+            for resource in child.glob(pattern):
+                if resource == skill_md or not resource.is_file():
+                    continue
+                content = resource.read_text(encoding="utf-8")
+                resources[resource.relative_to(child)] = (content, compute_skill_hash(content))
         items.append(
             {
                 "folder": child.name,
+                "resources": resources,
                 "source_path": skill_md,
                 "content": text.replace("\r\n", "\n").rstrip() + "\n",
                 "hash": compute_skill_hash(text),
@@ -134,8 +146,26 @@ def _sync_root(
             item["hash"],
             backup_dir=backup_dir,
         )
+        resource_changes = []
+        for relative, (content, digest) in item["resources"].items():
+            detail = _sync_skill_file(target.parent / relative, content, digest, backup_dir=backup_dir)
+            if detail["action"] != "unchanged":
+                resource_changes.append(detail)
+        if resource_changes:
+            res["updated_resources"] = resource_changes
+            if res["action"] == "unchanged":
+                res["action"] = "updated"
         per_skill[item["folder"]] = res
         if res["action"] in {"created", "updated"}:
+            changed += 1
+
+    legacy = root / "caveman-economy" / "SKILL.md"
+    if "ponytail" in per_skill and legacy.is_file() and not legacy.is_symlink():
+        # Only retire the exact Agent Tide version shipped before Ponytail.
+        if compute_skill_hash(legacy.read_text(encoding="utf-8", errors="replace")) == _LEGACY_CAVEMAN_HASH:
+            backup = _backup_skill(legacy, backup_dir)
+            legacy.unlink(missing_ok=True)
+            per_skill["caveman-economy"] = {"action": "retired", "backup": str(backup)}
             changed += 1
 
     return {
@@ -218,6 +248,10 @@ def _root_has_all_bundled(root: Path, bundled: list[dict[str, Any]]) -> bool:
         existing = target.read_text(encoding="utf-8", errors="replace")
         if compute_skill_hash(existing) != item["hash"]:
             return False
+        for relative, (_, digest) in item["resources"].items():
+            resource = target.parent / relative
+            if not resource.is_file() or compute_skill_hash(resource.read_text(encoding="utf-8", errors="replace")) != digest:
+                return False
     return True
 
 
